@@ -33,7 +33,9 @@ module ariane_testharness #(
   parameter bit          InclSimDTM        = 1'b1,
   parameter int unsigned NUM_WORDS         = 2**25,         // memory size
   parameter bit          StallRandomOutput = 1'b0,
-  parameter bit          StallRandomInput  = 1'b0
+  parameter bit          StallRandomInput  = 1'b0,
+  parameter bit          ENABLE_COALESCE   = 1'b0,
+  parameter int unsigned WATCHDOG_CYCLES   = 3
 ) (
   input  logic                           clk_i,
   input  logic                           rtc_i,
@@ -667,17 +669,28 @@ module ariane_testharness #(
     .noc_resp_i           ( axi_ariane_resp     )
   );
 
+  logic [63:0] axi_merger_slv_ar_cnt;
+  logic [63:0] axi_merger_mst_ar_cnt;
+  logic [63:0] axi_merger_merged_ar_cnt;
+
   axi_burst_merger #(
-    .ENABLE_COALESCE ( 1'b0               ),
-    .axi_req_t       ( ariane_axi::req_t  ),
-    .axi_resp_t      ( ariane_axi::resp_t )
+    .ENABLE_COALESCE        ( ENABLE_COALESCE    ),
+    .WATCHDOG_CYCLES        ( WATCHDOG_CYCLES    ),
+    .ARID_COALESCE_MASK     ( 6'b10_0000         ),
+    .ARID_COALESCE_MATCH    ( 6'b10_0000         ),
+    .REQUIRE_FULL_CACHEABLE ( 1'b1               ),
+    .axi_req_t              ( ariane_axi::req_t  ),
+    .axi_resp_t             ( ariane_axi::resp_t )
   ) i_axi_burst_merger (
-    .clk_i      ( clk_i           ),
-    .rst_ni     ( ndmreset_n      ),
-    .slv_req_i  ( axi_ariane_req  ),
-    .slv_resp_o ( axi_ariane_resp ),
-    .mst_req_o  ( axi_merged_req  ),
-    .mst_resp_i ( axi_merged_resp )
+    .clk_i           ( clk_i                    ),
+    .rst_ni          ( ndmreset_n               ),
+    .slv_req_i       ( axi_ariane_req           ),
+    .slv_resp_o      ( axi_ariane_resp          ),
+    .mst_req_o       ( axi_merged_req           ),
+    .mst_resp_i      ( axi_merged_resp          ),
+    .slv_ar_cnt_o    ( axi_merger_slv_ar_cnt    ),
+    .mst_ar_cnt_o    ( axi_merger_mst_ar_cnt    ),
+    .merged_ar_cnt_o ( axi_merger_merged_ar_cnt )
   );
 
   `AXI_ASSIGN_FROM_REQ(slave[0], axi_merged_req)

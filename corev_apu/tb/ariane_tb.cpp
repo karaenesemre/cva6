@@ -400,6 +400,8 @@ done_processing:
   if (dtm) delete dtm;
   if (jtag) delete jtag;
 
+  top->final();
+
   std::clock_t c_end = std::clock();
   auto t_end = std::chrono::high_resolution_clock::now();
 
