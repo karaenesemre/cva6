@@ -44,7 +44,10 @@ module ariane import ariane_pkg::*; #(
   parameter type axi_aw_chan_t = ariane_axi::aw_chan_t,
   parameter type axi_w_chan_t  = ariane_axi::w_chan_t,
   parameter type noc_req_t = ariane_axi::req_t,
-  parameter type noc_resp_t = ariane_axi::resp_t
+  parameter type noc_resp_t = ariane_axi::resp_t,
+  // VLSU Coalescer parameters
+  parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
+  parameter int unsigned VLSU_COALESCE_WAIT   = 4
 ) (
   input  logic                         clk_i,
   input  logic                         rst_ni,
@@ -141,6 +144,8 @@ module ariane import ariane_pkg::*; #(
   if (CVA6Cfg.CvxifEn) begin: gen_cvxif
     if (CVA6Cfg.CoproType == config_pkg::COPRO_EXAMPLE) begin: gen_COPRO_EXAMPLE
       vlsu_top #(
+        .ENABLE_VLSU_COALESCE (ENABLE_VLSU_COALESCE),
+        .VLSU_COALESCE_WAIT (VLSU_COALESCE_WAIT),
         .NrRgprPorts (CVA6Cfg.NrRgprPorts),
         .XLEN (CVA6Cfg.XLEN),
         .PLEN (CVA6Cfg.PLEN),

@@ -34,8 +34,10 @@ module ariane_testharness #(
   parameter int unsigned NUM_WORDS         = 2**25,         // memory size
   parameter bit          StallRandomOutput = 1'b0,
   parameter bit          StallRandomInput  = 1'b0,
-  parameter bit          ENABLE_COALESCE   = 1'b0,
-  parameter int unsigned WATCHDOG_CYCLES   = 3
+  parameter bit          ENABLE_COALESCE      = 1'b0,
+  parameter int unsigned WATCHDOG_CYCLES      = 3,
+  parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
+  parameter int unsigned VLSU_COALESCE_WAIT   = 4
 ) (
   input  logic                           clk_i,
   input  logic                           rtc_i,
@@ -648,8 +650,10 @@ module ariane_testharness #(
     .rvfi_probes_instr_t  ( rvfi_probes_instr_t ),
     .rvfi_probes_csr_t    ( rvfi_probes_csr_t   ),
     .rvfi_probes_t        ( rvfi_probes_t       ),
-    .noc_req_t            ( ariane_axi::req_t   ),
-    .noc_resp_t           ( ariane_axi::resp_t  )
+    .noc_req_t            ( ariane_axi::req_t    ),
+    .noc_resp_t           ( ariane_axi::resp_t   ),
+    .ENABLE_VLSU_COALESCE ( ENABLE_VLSU_COALESCE ),
+    .VLSU_COALESCE_WAIT   ( VLSU_COALESCE_WAIT   )
   ) i_ariane (
     .clk_i                ( clk_i               ),
     .rst_ni               ( ndmreset_n          ),
