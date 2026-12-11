@@ -22,6 +22,12 @@ main:
 # core of the test
 
 start0:
+    li t0, 12
+    li t1, 30
+    cus_add t2, t0, t1
+    li t3, 42
+    bne t2, t3, fail
+
     li a0, 0x332211
     li a1, 0xDEADBEEF
     li a2, 0xDEADBEEF
@@ -60,7 +66,7 @@ branch2:
 
 fail:
   # Failure post-processing (messages, ecall setup etc.)
-  li a0, 0x0;
+  li a0, 0x1;
   jal exit;
 
 pass:

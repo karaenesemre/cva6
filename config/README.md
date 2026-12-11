@@ -92,6 +92,10 @@ does not run it. OpenPiton builds it with its own flow, from
 | `profile_rva22s64` | Profile RVA22S64, as close as the core supports |
 | `profile_rva23s64` | Profile RVA23S64, as close as the core supports |
 | `profile_perf64_axi` | The highest CoreMark on RV64 with Linux: superscalar with ALU bypass, private-history branch predictor of 256 entries, Sv39 with the shared TLB, write-back AXI HPDcache, no Zcb |
+| `profile_perf64_cvxif_axi` | RV64 superscalar AXI HPDcache reference with the CV-X-IF example coprocessor |
+
+Run the directed CV-X-IF tests on this target with
+`./cook.py uvm-run-testlist --simulator vcs --target profile_perf64_cvxif_axi --testlist verif/tests/testlist_cvxif.yaml`.
 
 #### Support of the RISC-V profiles
 
