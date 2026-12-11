@@ -120,6 +120,21 @@ module cva6_hpdcache_subsystem
     // Zcmt cache response - CACHES
     output ypb_zcmt_rsp_t ypb_zcmt_rsp_o,
 
+    // VLSU direct requester port - VLSU
+    input  logic                             vlsu_dcache_req_valid_i,
+    output logic                             vlsu_dcache_req_ready_o,
+    input  logic [CVA6Cfg.PLEN-1:0]          vlsu_dcache_req_paddr_i,
+    input  logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_req_tid_i,
+    input  logic [2:0]                       vlsu_dcache_req_size_i,
+    input  logic [CVA6Cfg.XLEN/8-1:0]        vlsu_dcache_req_be_i,
+    input  logic                             vlsu_dcache_req_cacheable_i,
+    input  logic                             vlsu_dcache_req_bufferable_i,
+    output logic                             vlsu_dcache_rsp_valid_o,
+    output logic [CVA6Cfg.XLEN-1:0]          vlsu_dcache_rsp_rdata_o,
+    output logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_rsp_tid_o,
+    output logic                             vlsu_dcache_rsp_error_o,
+    output logic                             vlsu_dcache_rsp_aborted_o,
+
     // Write buffer status to know if empty - EX_STAGE
     output logic wbuffer_empty_o,
     // Write buffer status to know if not non idempotent - EX_STAGE
@@ -306,7 +321,7 @@ module cva6_hpdcache_subsystem
   //    .
   //    .
   //    NumPorts: Hardware Memory Prefetcher (hwpf)
-  localparam int HPDCACHE_NREQUESTERS = 3 + (CVA6Cfg.MmuPresent ? 1 : 0) + (CVA6Cfg.RVZCMT ? 1 : 0);
+  localparam int HPDCACHE_NREQUESTERS = 4 + (CVA6Cfg.MmuPresent ? 1 : 0) + (CVA6Cfg.RVZCMT ? 1 : 0);
   localparam int NUM_SNOOP_PORTS = 2;
 
   localparam int MMU_PTW_INDEX = 0;
@@ -314,6 +329,7 @@ module cva6_hpdcache_subsystem
   localparam int LOAD_INDEX = (CVA6Cfg.RVZCMT ? ZCMT_INDEX + 1 : ZCMT_INDEX);
   localparam int STORE_AMO_INDEX = LOAD_INDEX + 1;
   localparam int HWPF_INDEX = STORE_AMO_INDEX + 1;
+  localparam int VLSU_INDEX = HWPF_INDEX + 1;
 
   function automatic hpdcache_pkg::hpdcache_user_cfg_t hpdcacheSetConfig();
     hpdcache_pkg::hpdcache_user_cfg_t userCfg = '0;
@@ -430,6 +446,7 @@ module cva6_hpdcache_subsystem
       .LOAD_INDEX          (LOAD_INDEX),
       .STORE_AMO_INDEX     (STORE_AMO_INDEX),
       .HWPF_INDEX          (HWPF_INDEX),
+      .VLSU_INDEX          (VLSU_INDEX),
 
       .NrHwPrefetchers        (NrHwPrefetchers),
       .hpdcache_mem_addr_t    (hpdcache_mem_addr_t),
@@ -475,6 +492,19 @@ module cva6_hpdcache_subsystem
       .ypb_mmu_ptw_rsp_o(ypb_mmu_ptw_rsp_o),
       .ypb_zcmt_req_i(ypb_zcmt_req_i),
       .ypb_zcmt_rsp_o(ypb_zcmt_rsp_o),
+      .vlsu_dcache_req_valid_i(vlsu_dcache_req_valid_i),
+      .vlsu_dcache_req_ready_o(vlsu_dcache_req_ready_o),
+      .vlsu_dcache_req_paddr_i(vlsu_dcache_req_paddr_i),
+      .vlsu_dcache_req_tid_i(vlsu_dcache_req_tid_i),
+      .vlsu_dcache_req_size_i(vlsu_dcache_req_size_i),
+      .vlsu_dcache_req_be_i(vlsu_dcache_req_be_i),
+      .vlsu_dcache_req_cacheable_i(vlsu_dcache_req_cacheable_i),
+      .vlsu_dcache_req_bufferable_i(vlsu_dcache_req_bufferable_i),
+      .vlsu_dcache_rsp_valid_o(vlsu_dcache_rsp_valid_o),
+      .vlsu_dcache_rsp_rdata_o(vlsu_dcache_rsp_rdata_o),
+      .vlsu_dcache_rsp_tid_o(vlsu_dcache_rsp_tid_o),
+      .vlsu_dcache_rsp_error_o(vlsu_dcache_rsp_error_o),
+      .vlsu_dcache_rsp_aborted_o(vlsu_dcache_rsp_aborted_o),
       .wbuffer_empty_o(wbuffer_empty_o),
       .wbuffer_not_ni_o(wbuffer_not_ni_o),
       .hwpf_base_set_i(hwpf_base_set_i),

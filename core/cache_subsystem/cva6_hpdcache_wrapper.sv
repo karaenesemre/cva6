@@ -35,6 +35,7 @@ module cva6_hpdcache_wrapper
     parameter int LOAD_INDEX,
     parameter int STORE_AMO_INDEX,
     parameter int HWPF_INDEX,
+    parameter int VLSU_INDEX,
     parameter int NrHwPrefetchers = 4,
 
     parameter type hpdcache_mem_addr_t = logic,
@@ -110,6 +111,21 @@ module cva6_hpdcache_wrapper
     // ZCMT cache request/response - ID_STAGE
     input  ypb_zcmt_req_t    ypb_zcmt_req_i,
     output ypb_zcmt_rsp_t    ypb_zcmt_rsp_o,
+
+    // VLSU direct physically-indexed requester port - VLSU
+    input  logic                             vlsu_dcache_req_valid_i,
+    output logic                             vlsu_dcache_req_ready_o,
+    input  logic [CVA6Cfg.PLEN-1:0]          vlsu_dcache_req_paddr_i,
+    input  logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_req_tid_i,
+    input  logic [2:0]                       vlsu_dcache_req_size_i,
+    input  logic [CVA6Cfg.XLEN/8-1:0]        vlsu_dcache_req_be_i,
+    input  logic                             vlsu_dcache_req_cacheable_i,
+    input  logic                             vlsu_dcache_req_bufferable_i,
+    output logic                             vlsu_dcache_rsp_valid_o,
+    output logic [CVA6Cfg.XLEN-1:0]          vlsu_dcache_rsp_rdata_o,
+    output logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_rsp_tid_o,
+    output logic                             vlsu_dcache_rsp_error_o,
+    output logic                             vlsu_dcache_rsp_aborted_o,
 
     // Write buffer status to know if empty - EX_STAGE
     output logic wbuffer_empty_o,
@@ -458,6 +474,36 @@ module cva6_hpdcache_wrapper
       .hpdcache_rsp_valid_i(dcache_rsp_valid[HWPF_INDEX]),
       .hpdcache_rsp_i      (dcache_rsp[HWPF_INDEX])
   );
+
+  //  Direct physically-indexed VLSU requester port (1-phase, no VIPT tag stage)
+  always_comb begin : vlsu_hpdcache_req_comb
+    dcache_req_valid[VLSU_INDEX]                  = vlsu_dcache_req_valid_i;
+    dcache_req[VLSU_INDEX]                        = '0;
+    dcache_req[VLSU_INDEX].addr_offset            = vlsu_dcache_req_paddr_i[HPDcacheCfg.reqOffsetWidth-1:0];
+    dcache_req[VLSU_INDEX].addr_tag               = vlsu_dcache_req_paddr_i[HPDcacheCfg.u.paWidth-1:HPDcacheCfg.reqOffsetWidth];
+    dcache_req[VLSU_INDEX].wdata                  = '0;
+    dcache_req[VLSU_INDEX].op                     = hpdcache_pkg::HPDCACHE_REQ_LOAD;
+    dcache_req[VLSU_INDEX].be                     = vlsu_dcache_req_be_i;
+    dcache_req[VLSU_INDEX].size                   = vlsu_dcache_req_size_i;
+    dcache_req[VLSU_INDEX].sid                    = hpdcache_req_sid_t'(VLSU_INDEX);
+    dcache_req[VLSU_INDEX].tid                    = vlsu_dcache_req_tid_i;
+    dcache_req[VLSU_INDEX].need_rsp               = 1'b1;
+    dcache_req[VLSU_INDEX].phys_indexed           = 1'b1;
+    dcache_req[VLSU_INDEX].pma.uncacheable        = ~vlsu_dcache_req_cacheable_i;
+    dcache_req[VLSU_INDEX].pma.bufferable         = vlsu_dcache_req_bufferable_i;
+    dcache_req[VLSU_INDEX].pma.io                 = 1'b0;
+    dcache_req[VLSU_INDEX].pma.wr_policy_hint     = hpdcache_pkg::HPDCACHE_WR_POLICY_AUTO;
+    dcache_req_abort[VLSU_INDEX]                  = 1'b0;
+    dcache_req_tag[VLSU_INDEX]                    = '0;
+    dcache_req_pma[VLSU_INDEX]                    = '0;
+  end
+
+  assign vlsu_dcache_req_ready_o   = dcache_req_ready[VLSU_INDEX];
+  assign vlsu_dcache_rsp_valid_o   = dcache_rsp_valid[VLSU_INDEX];
+  assign vlsu_dcache_rsp_rdata_o   = dcache_rsp[VLSU_INDEX].rdata;
+  assign vlsu_dcache_rsp_tid_o     = dcache_rsp[VLSU_INDEX].tid;
+  assign vlsu_dcache_rsp_error_o   = dcache_rsp[VLSU_INDEX].error;
+  assign vlsu_dcache_rsp_aborted_o = dcache_rsp[VLSU_INDEX].aborted;
 
   hpdcache #(
       .HPDcacheCfg          (HPDcacheCfg),

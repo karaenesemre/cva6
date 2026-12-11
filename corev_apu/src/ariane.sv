@@ -69,6 +69,21 @@ module ariane import ariane_pkg::*; #(
   cvxif_req_t  cvxif_req;
   cvxif_resp_t cvxif_resp;
 
+  // VLSU direct HPDcache requester port signals
+  logic                             vlsu_dcache_req_valid;
+  logic                             vlsu_dcache_req_ready;
+  logic [CVA6Cfg.PLEN-1:0]          vlsu_dcache_req_paddr;
+  logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_req_tid;
+  logic [2:0]                       vlsu_dcache_req_size;
+  logic [CVA6Cfg.XLEN/8-1:0]        vlsu_dcache_req_be;
+  logic                             vlsu_dcache_req_cacheable;
+  logic                             vlsu_dcache_req_bufferable;
+  logic                             vlsu_dcache_rsp_valid;
+  logic [CVA6Cfg.XLEN-1:0]          vlsu_dcache_rsp_rdata;
+  logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_rsp_tid;
+  logic                             vlsu_dcache_rsp_error;
+  logic                             vlsu_dcache_rsp_aborted;
+
   cva6 #(
     .CVA6Cfg ( CVA6Cfg ),
     //.rvfi_probes_instr_t ( rvfi_probes_instr_t ),
@@ -105,7 +120,20 @@ module ariane import ariane_pkg::*; #(
     .cvxif_req_o          ( cvxif_req                 ),
     .cvxif_resp_i         ( cvxif_resp                ),
     .noc_req_o            ( noc_req_o                 ),
-    .noc_resp_i           ( noc_resp_i                )
+    .noc_resp_i           ( noc_resp_i                ),
+    .vlsu_dcache_req_valid_i     ( vlsu_dcache_req_valid      ),
+    .vlsu_dcache_req_ready_o     ( vlsu_dcache_req_ready      ),
+    .vlsu_dcache_req_paddr_i     ( vlsu_dcache_req_paddr      ),
+    .vlsu_dcache_req_tid_i       ( vlsu_dcache_req_tid        ),
+    .vlsu_dcache_req_size_i      ( vlsu_dcache_req_size       ),
+    .vlsu_dcache_req_be_i        ( vlsu_dcache_req_be         ),
+    .vlsu_dcache_req_cacheable_i ( vlsu_dcache_req_cacheable  ),
+    .vlsu_dcache_req_bufferable_i( vlsu_dcache_req_bufferable ),
+    .vlsu_dcache_rsp_valid_o     ( vlsu_dcache_rsp_valid      ),
+    .vlsu_dcache_rsp_rdata_o     ( vlsu_dcache_rsp_rdata      ),
+    .vlsu_dcache_rsp_tid_o       ( vlsu_dcache_rsp_tid        ),
+    .vlsu_dcache_rsp_error_o     ( vlsu_dcache_rsp_error      ),
+    .vlsu_dcache_rsp_aborted_o   ( vlsu_dcache_rsp_aborted    )
   );
 
 
@@ -115,6 +143,8 @@ module ariane import ariane_pkg::*; #(
       vlsu_top #(
         .NrRgprPorts (CVA6Cfg.NrRgprPorts),
         .XLEN (CVA6Cfg.XLEN),
+        .PLEN (CVA6Cfg.PLEN),
+        .DcacheIdWidth (CVA6Cfg.DcacheIdWidth),
         .readregflags_t (readregflags_t),
         .writeregflags_t (writeregflags_t),
         .id_t (id_t),
@@ -129,10 +159,23 @@ module ariane import ariane_pkg::*; #(
         .cvxif_req_t (cvxif_req_t),
         .cvxif_resp_t (cvxif_resp_t)
       ) i_vlsu_top (
-        .clk_i                ( clk_i                          ),
-        .rst_ni               ( rst_ni                         ),
-        .cvxif_req_i          ( cvxif_req                      ),
-        .cvxif_resp_o         ( cvxif_resp                     )
+        .clk_i                       ( clk_i                      ),
+        .rst_ni                      ( rst_ni                     ),
+        .cvxif_req_i                 ( cvxif_req                  ),
+        .cvxif_resp_o                ( cvxif_resp                 ),
+        .vlsu_dcache_req_valid_o     ( vlsu_dcache_req_valid      ),
+        .vlsu_dcache_req_ready_i     ( vlsu_dcache_req_ready      ),
+        .vlsu_dcache_req_paddr_o     ( vlsu_dcache_req_paddr      ),
+        .vlsu_dcache_req_tid_o       ( vlsu_dcache_req_tid        ),
+        .vlsu_dcache_req_size_o      ( vlsu_dcache_req_size       ),
+        .vlsu_dcache_req_be_o        ( vlsu_dcache_req_be         ),
+        .vlsu_dcache_req_cacheable_o ( vlsu_dcache_req_cacheable  ),
+        .vlsu_dcache_req_bufferable_o( vlsu_dcache_req_bufferable ),
+        .vlsu_dcache_rsp_valid_i     ( vlsu_dcache_rsp_valid      ),
+        .vlsu_dcache_rsp_rdata_i     ( vlsu_dcache_rsp_rdata      ),
+        .vlsu_dcache_rsp_tid_i       ( vlsu_dcache_rsp_tid        ),
+        .vlsu_dcache_rsp_error_i     ( vlsu_dcache_rsp_error      ),
+        .vlsu_dcache_rsp_aborted_i   ( vlsu_dcache_rsp_aborted    )
       );
     end else begin: gen_COPRO_NONE
       assign cvxif_resp.compressed_resp = '0;
@@ -142,10 +185,24 @@ module ariane import ariane_pkg::*; #(
       assign cvxif_resp.compressed_ready = 1'b1;
       assign cvxif_resp.issue_ready = 1'b1;
       assign cvxif_resp.register_ready = 1'b1;
+      assign vlsu_dcache_req_valid      = 1'b0;
+      assign vlsu_dcache_req_paddr      = '0;
+      assign vlsu_dcache_req_tid        = '0;
+      assign vlsu_dcache_req_size       = '0;
+      assign vlsu_dcache_req_be         = '0;
+      assign vlsu_dcache_req_cacheable  = 1'b0;
+      assign vlsu_dcache_req_bufferable = 1'b0;
       
     end
   end else begin: gen_no_cvxif
     assign cvxif_resp = '0;
+    assign vlsu_dcache_req_valid      = 1'b0;
+    assign vlsu_dcache_req_paddr      = '0;
+    assign vlsu_dcache_req_tid        = '0;
+    assign vlsu_dcache_req_size       = '0;
+    assign vlsu_dcache_req_be         = '0;
+    assign vlsu_dcache_req_cacheable  = 1'b0;
+    assign vlsu_dcache_req_bufferable = 1'b0;
   end
 
 

@@ -78,6 +78,20 @@ module cva6
     output noc_req_t noc_req_o,
     // noc response, can be AXI or OpenPiton - SUBSYSTEM
     input noc_resp_t noc_resp_i,
+    // VLSU direct HPDcache requester port - SUBSYSTEM
+    input  logic                             vlsu_dcache_req_valid_i,
+    output logic                             vlsu_dcache_req_ready_o,
+    input  logic [CVA6Cfg.PLEN-1:0]          vlsu_dcache_req_paddr_i,
+    input  logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_req_tid_i,
+    input  logic [2:0]                       vlsu_dcache_req_size_i,
+    input  logic [CVA6Cfg.XLEN/8-1:0]        vlsu_dcache_req_be_i,
+    input  logic                             vlsu_dcache_req_cacheable_i,
+    input  logic                             vlsu_dcache_req_bufferable_i,
+    output logic                             vlsu_dcache_rsp_valid_o,
+    output logic [CVA6Cfg.XLEN-1:0]          vlsu_dcache_rsp_rdata_o,
+    output logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_rsp_tid_o,
+    output logic                             vlsu_dcache_rsp_error_o,
+    output logic                             vlsu_dcache_rsp_aborted_o,
     // DCLS
     input dcls_common_modules_data_t dcls_from_common_i,
     output dcls_common_modules_ctrl_t dcls_to_common_o
@@ -402,6 +416,12 @@ module cva6
     assign dcache_dat_unc_err = 1'b0;
     assign dcache_dir_cor_err = 1'b0;
     assign dcache_dir_unc_err = 1'b0;
+    assign vlsu_dcache_req_ready_o   = 1'b0;
+    assign vlsu_dcache_rsp_valid_o   = 1'b0;
+    assign vlsu_dcache_rsp_rdata_o   = '0;
+    assign vlsu_dcache_rsp_tid_o     = '0;
+    assign vlsu_dcache_rsp_error_o   = 1'b0;
+    assign vlsu_dcache_rsp_aborted_o = 1'b0;
 
   end else begin : gen_cache_subsystem
 
@@ -466,6 +486,21 @@ module cva6
         .ypb_mmu_ptw_rsp_o(ypb_mmu_ptw_rsp),
         .ypb_zcmt_req_i   (ypb_zcmt_req),
         .ypb_zcmt_rsp_o   (ypb_zcmt_rsp),
+
+        // VLSU direct HPDcache requester port
+        .vlsu_dcache_req_valid_i     (vlsu_dcache_req_valid_i),
+        .vlsu_dcache_req_ready_o     (vlsu_dcache_req_ready_o),
+        .vlsu_dcache_req_paddr_i     (vlsu_dcache_req_paddr_i),
+        .vlsu_dcache_req_tid_i       (vlsu_dcache_req_tid_i),
+        .vlsu_dcache_req_size_i      (vlsu_dcache_req_size_i),
+        .vlsu_dcache_req_be_i        (vlsu_dcache_req_be_i),
+        .vlsu_dcache_req_cacheable_i (vlsu_dcache_req_cacheable_i),
+        .vlsu_dcache_req_bufferable_i(vlsu_dcache_req_bufferable_i),
+        .vlsu_dcache_rsp_valid_o     (vlsu_dcache_rsp_valid_o),
+        .vlsu_dcache_rsp_rdata_o     (vlsu_dcache_rsp_rdata_o),
+        .vlsu_dcache_rsp_tid_o       (vlsu_dcache_rsp_tid_o),
+        .vlsu_dcache_rsp_error_o     (vlsu_dcache_rsp_error_o),
+        .vlsu_dcache_rsp_aborted_o   (vlsu_dcache_rsp_aborted_o),
 
         .wbuffer_empty_o (wbuffer_empty),
         .wbuffer_not_ni_o(wbuffer_not_ni),
