@@ -633,6 +633,8 @@ module ariane_testharness #(
   // ---------------
   ariane_axi::req_t    axi_ariane_req;
   ariane_axi::resp_t   axi_ariane_resp;
+  ariane_axi::req_t    axi_merged_req;
+  ariane_axi::resp_t   axi_merged_resp;
   rvfi_probes_t rvfi_probes;
   rvfi_csr_t rvfi_csr;
   rvfi_instr_t [CVA6Cfg.NrCommitPorts-1:0]  rvfi_instr;
@@ -665,8 +667,21 @@ module ariane_testharness #(
     .noc_resp_i           ( axi_ariane_resp     )
   );
 
-  `AXI_ASSIGN_FROM_REQ(slave[0], axi_ariane_req)
-  `AXI_ASSIGN_TO_RESP(axi_ariane_resp, slave[0])
+  axi_burst_merger #(
+    .ENABLE_COALESCE ( 1'b0               ),
+    .axi_req_t       ( ariane_axi::req_t  ),
+    .axi_resp_t      ( ariane_axi::resp_t )
+  ) i_axi_burst_merger (
+    .clk_i      ( clk_i           ),
+    .rst_ni     ( ndmreset_n      ),
+    .slv_req_i  ( axi_ariane_req  ),
+    .slv_resp_o ( axi_ariane_resp ),
+    .mst_req_o  ( axi_merged_req  ),
+    .mst_resp_i ( axi_merged_resp )
+  );
+
+  `AXI_ASSIGN_FROM_REQ(slave[0], axi_merged_req)
+  `AXI_ASSIGN_TO_RESP(axi_merged_resp, slave[0])
 
   // -------------
   // Simulation Helper Functions

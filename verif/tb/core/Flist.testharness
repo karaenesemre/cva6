@@ -46,6 +46,7 @@ ${CVA6_REPO_DIR}/corev_apu/tb/ariane_axi_soc_pkg.sv
 ${CVA6_REPO_DIR}/core/cva6_rvfi.sv
 
 ${CVA6_REPO_DIR}/corev_apu/src/ariane.sv
+${CVA6_REPO_DIR}/corev_apu/src/axi_burst_merger.sv
 ${CVA6_REPO_DIR}/corev_apu/bootrom/bootrom.sv
 ${CVA6_REPO_DIR}/corev_apu/clint/axi_lite_interface.sv
 ${CVA6_REPO_DIR}/corev_apu/clint/clint.sv
