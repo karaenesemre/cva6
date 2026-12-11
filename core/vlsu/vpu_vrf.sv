@@ -40,11 +40,13 @@ module vpu_vrf
     input  logic [VLENB-1:0]                valu_wr_be_i,
     input  logic [VLEN-1:0]                 valu_wr_data_i,
 
-    // VLSU read ports (store data / indexed offsets)
+    // VLSU read ports (rd0 = store data vs3, rd1 = load index vs2, rd2 = store index vs2)
     input  logic [4:0]                      vlsu_rd0_vreg_i,
     output logic [VLEN-1:0]                 vlsu_rd0_data_o,
     input  logic [4:0]                      vlsu_rd1_vreg_i,
     output logic [VLEN-1:0]                 vlsu_rd1_data_o,
+    input  logic [4:0]                      vlsu_rd2_vreg_i,
+    output logic [VLEN-1:0]                 vlsu_rd2_data_o,
 
     // Sequencer read port (vmv.x.s / legacy VEXT)
     input  logic [4:0]                      seq_rd_vreg_i,
@@ -103,6 +105,7 @@ module vpu_vrf
   // Combinational read ports (flattened 512-bit view, byte 0 in [7:0])
   assign vlsu_rd0_data_o = vrf_q[vlsu_rd0_vreg_i];
   assign vlsu_rd1_data_o = vrf_q[vlsu_rd1_vreg_i];
+  assign vlsu_rd2_data_o = vrf_q[vlsu_rd2_vreg_i];
   assign seq_rd_data_o   = vrf_q[seq_rd_vreg_i];
   assign valu_rd0_data_o = vrf_q[valu_rd0_vreg_i];
   assign valu_rd1_data_o = vrf_q[valu_rd1_vreg_i];

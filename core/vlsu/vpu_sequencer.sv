@@ -74,6 +74,9 @@ module vpu_sequencer
     // Completion notifications from vlsu_core (independent load & store pulses)
     input  logic                     vlsu_ld_done_valid_i,
     input  logic [VLSU_CMD_ID_W-1:0] vlsu_ld_done_cmd_id_i,
+    input  logic                     vlsu_ff_vl_valid_i,
+    input  logic [VL_W-1:0]          vlsu_ff_vl_i,
+    input  logic                     vlsu_ff_exc_i,
     input  logic                     vlsu_st_done_valid_i,
     input  logic [VLSU_CMD_ID_W-1:0] vlsu_st_done_cmd_id_i,
 
@@ -96,6 +99,7 @@ module vpu_sequencer
   vtype_t          vtype_q;
   logic [VL_W-1:0] vl_q;
   logic [VL_W-1:0] vstart_q;
+  logic [63:0]     ff_exc_cnt_q;
 
   // ---------------------------------------------------------------------------
   // 2. Centralized 32-Register VRF Scoreboard (cmd_id 0..7)
@@ -103,6 +107,7 @@ module vpu_sequencer
   typedef struct packed {
     logic                 valid;
     logic                 is_store;
+    logic                 is_ff;
     logic                 res_pending;
     logic [NUM_VREGS-1:0] wr_mask;
     logic [NUM_VREGS-1:0] rd_mask;
@@ -118,19 +123,24 @@ module vpu_sequencer
   logic [2:0]           sb_free_idx;
   logic                 sb_has_res;
   logic [2:0]           sb_res_idx;
+  logic                 sb_has_ff_inflight;
 
   always_comb begin
-    vreg_busy_write = '0;
-    vreg_busy_read  = '0;
-    sb_has_free     = 1'b0;
-    sb_free_idx     = 3'd0;
-    sb_has_res      = 1'b0;
-    sb_res_idx      = 3'd0;
+    vreg_busy_write    = '0;
+    vreg_busy_read     = '0;
+    sb_has_free        = 1'b0;
+    sb_free_idx        = 3'd0;
+    sb_has_res         = 1'b0;
+    sb_res_idx         = 3'd0;
+    sb_has_ff_inflight = 1'b0;
 
     for (int i = 0; i < SB_DEPTH; i++) begin
       if (sb_q[i].valid) begin
         vreg_busy_write = vreg_busy_write | sb_q[i].wr_mask;
         vreg_busy_read  = vreg_busy_read  | sb_q[i].rd_mask;
+        if (sb_q[i].is_ff && !sb_q[i].res_pending) begin
+          sb_has_ff_inflight = 1'b1;
+        end
         if (sb_q[i].res_pending && !sb_has_res) begin
           sb_has_res = 1'b1;
           sb_res_idx = 3'(i);
@@ -213,11 +223,29 @@ module vpu_sequencer
     unique case (nregs)
       4'd1:    base_mask = 32'h0000_0001;
       4'd2:    base_mask = 32'h0000_0003;
+      4'd3:    base_mask = 32'h0000_0007;
       4'd4:    base_mask = 32'h0000_000F;
+      4'd5:    base_mask = 32'h0000_001F;
+      4'd6:    base_mask = 32'h0000_003F;
+      4'd7:    base_mask = 32'h0000_007F;
       4'd8:    base_mask = 32'h0000_00FF;
       default: base_mask = 32'h0000_0001;
     endcase
     return base_mask << base_reg;
+  endfunction
+
+  function automatic logic [6:0] calc_seg_total_nregs(
+      input logic [2:0] nf,
+      input logic [3:0] rpf
+  );
+    automatic logic [3:0] nfields = {1'b0, nf} + 4'd1;
+    unique case (rpf)
+      4'd1:    return {3'b000, nfields};
+      4'd2:    return {2'b00,  nfields, 1'b0};
+      4'd4:    return {1'b0,   nfields, 2'b00};
+      4'd8:    return {        nfields, 3'b000};
+      default: return {3'b000, nfields};
+    endcase
   endfunction
 
   // ---------------------------------------------------------------------------
@@ -383,23 +411,36 @@ module vpu_sequencer
   end
 
   always_comb begin
-    automatic eew_e           ls_eew = EEW_8;
-    automatic logic [2:0]     nf_field = instr[31:29];
-    automatic logic [1:0]     mop = instr[27:26];
-    automatic logic signed [3:0] log2_eew = 4'sd0;
-    automatic logic signed [3:0] log2_sew = 4'sd0;
-    automatic logic signed [3:0] log2_emul = 4'sd0;
-    automatic logic [3:0]     nregs = 4'd1;
-    automatic logic           emul_legal = 1'b0;
-    automatic logic           reg_aligned = 1'b0;
-    automatic logic           mask_overlap_ok = 1'b1;
-    automatic logic [VL_W-1:0] mask_evl = 10'd0;
-    automatic logic [4:0]     leg_vreg = {2'b00, instr[27:25]};
-    automatic logic [4:0]     leg_vs2  = {2'b00, funct3};
-    automatic logic [3:0]     w_nregs  = 4'd1;
-    automatic logic           w_nf_ok  = 1'b0;
-    automatic logic           w_al_ok  = 1'b0;
-    automatic logic           w_st_ok  = 1'b0;
+    automatic eew_e                 ls_eew = EEW_8;
+    automatic eew_e                 data_eew = EEW_8;
+    automatic logic [2:0]           nf_field = instr[31:29];
+    automatic logic [1:0]           mop = instr[27:26];
+    automatic logic signed [3:0]    log2_eew = 4'sd0;
+    automatic logic signed [3:0]    log2_sew = 4'sd0;
+    automatic logic signed [3:0]    log2_emul = 4'sd0;
+    automatic logic [3:0]           nregs = 4'd1;
+    automatic logic [3:0]           data_nregs = 4'd1;
+    automatic logic [6:0]           seg_total_nregs = 7'd1;
+    automatic logic [6:0]           idx_seg_total_nregs = 7'd1;
+    automatic logic                 emul_legal = 1'b0;
+    automatic logic                 seg_nregs_legal = 1'b0;
+    automatic logic                 idx_seg_nregs_legal = 1'b0;
+    automatic logic                 reg_aligned = 1'b0;
+    automatic logic                 data_reg_aligned = 1'b0;
+    automatic logic                 idx_reg_aligned = 1'b0;
+    automatic logic                 mask_overlap_ok = 1'b1;
+    automatic logic                 idx_mask_overlap_ok = 1'b1;
+    automatic logic                 idx_vd_vs2_overlap_ok = 1'b1;
+    automatic logic [NUM_VREGS-1:0] seg_data_mask = '0;
+    automatic logic [NUM_VREGS-1:0] idx_data_mask = '0;
+    automatic logic [NUM_VREGS-1:0] idx_vs2_mask = '0;
+    automatic logic [VL_W-1:0]      mask_evl = 10'd0;
+    automatic logic [4:0]           leg_vreg = {2'b00, instr[27:25]};
+    automatic logic [4:0]           leg_vs2  = {2'b00, funct3};
+    automatic logic [3:0]           w_nregs  = 4'd1;
+    automatic logic                 w_nf_ok  = 1'b0;
+    automatic logic                 w_al_ok  = 1'b0;
+    automatic logic                 w_st_ok  = 1'b0;
 
     dec_accept         = 1'b0;
     dec_is_local       = 1'b0;
@@ -426,6 +467,21 @@ module vpu_sequencer
       default: begin ls_eew = EEW_8;  log2_eew = 4'sd0; end
     endcase
 
+    unique case (vtype_q.vsew[1:0])
+      2'b00:   data_eew = EEW_8;
+      2'b01:   data_eew = EEW_16;
+      2'b10:   data_eew = EEW_32;
+      2'b11:   data_eew = EEW_64;
+      default: data_eew = EEW_8;
+    endcase
+
+    unique case (vtype_q.vlmul)
+      3'b001:  data_nregs = 4'd2;
+      3'b010:  data_nregs = 4'd4;
+      3'b011:  data_nregs = 4'd8;
+      default: data_nregs = 4'd1;
+    endcase
+
     log2_sew  = {2'b00, vtype_q.vsew[1:0]};
     log2_emul = lmul_to_log2(vtype_q.vlmul) + log2_eew - log2_sew;
     emul_legal = !vtype_q.vill && (log2_emul >= -4'sd3) && (log2_emul <= 4'sd3);
@@ -434,8 +490,35 @@ module vpu_sequencer
     else if (log2_emul == 4'sd3) nregs = 4'd8;
     else                         nregs = 4'd1;
 
-    reg_aligned     = ((rd_idx & {1'b0, (nregs - 4'd1)}) == 5'd0);
-    mask_overlap_ok = vm_bit || (nregs == 4'd1) || (rd_idx != 5'd0);
+    seg_total_nregs     = calc_seg_total_nregs(nf_field, nregs);
+    idx_seg_total_nregs = calc_seg_total_nregs(nf_field, data_nregs);
+    seg_nregs_legal     = (seg_total_nregs     <= 7'd8) && (({2'b00, rd_idx} + seg_total_nregs)     <= 7'd32);
+    idx_seg_nregs_legal = (idx_seg_total_nregs <= 7'd8) && (({2'b00, rd_idx} + idx_seg_total_nregs) <= 7'd32);
+
+    reg_aligned         = ((rd_idx  & {1'b0, (nregs      - 4'd1)}) == 5'd0);
+    data_reg_aligned    = ((rd_idx  & {1'b0, (data_nregs - 4'd1)}) == 5'd0);
+    idx_reg_aligned     = ((rs2_idx & {1'b0, (nregs      - 4'd1)}) == 5'd0);
+    mask_overlap_ok     = vm_bit || (seg_total_nregs     == 7'd1) || (rd_idx != 5'd0);
+    idx_mask_overlap_ok = vm_bit || (idx_seg_total_nregs == 7'd1) || (rd_idx != 5'd0);
+    seg_data_mask       = make_vreg_mask(rd_idx,  seg_total_nregs[3:0]);
+    idx_data_mask       = make_vreg_mask(rd_idx,  idx_seg_total_nregs[3:0]);
+    idx_vs2_mask        = make_vreg_mask(rs2_idx, nregs);
+
+    // RVV 1.0 Section 5.2 / 7.6 / 7.8.3 destination vs index register overlap legality
+    if ((idx_data_mask & idx_vs2_mask) == 32'd0) begin
+      idx_vd_vs2_overlap_ok = 1'b1;
+    end else if (nf_field != 3'd0) begin
+      // RVV 1.0 Section 7.8.3: segmented indexed loads disallow any overlap between vd groups and vs2
+      idx_vd_vs2_overlap_ok = 1'b0;
+    end else if (data_eew == ls_eew) begin
+      idx_vd_vs2_overlap_ok = (rd_idx == rs2_idx);
+    end else if (data_eew < ls_eew) begin
+      idx_vd_vs2_overlap_ok = (rd_idx == rs2_idx);
+    end else begin
+      idx_vd_vs2_overlap_ok = (log2_emul >= 4'sd0) &&
+                              ({1'b0, rs2_idx} == ({1'b0, rd_idx} + {2'b00, data_nregs} - {2'b00, nregs}));
+    end
+
     mask_evl        = (vl_q + 10'd7) >> 3;
 
     // -------------------------------------------------------------------------
@@ -492,13 +575,14 @@ module vpu_sequencer
             dec_vlsu_uop.is_store  = is_rvv_store_op;
             dec_vlsu_uop.mode      = VLSU_WHOLE;
             // Whole-register moves NREGS * 64 B = NREGS * 8 x 64-bit chunks (unaligned gearbox handles any offset!)
-            dec_vlsu_uop.eew       = EEW_64;
-            dec_vlsu_uop.nf        = w_nregs;
-            dec_vlsu_uop.vl        = {3'd0, w_nregs, 3'b000}; // 8, 16, 32, or 64 x 8B
-            dec_vlsu_uop.vstart    = 10'd0;
-            dec_vlsu_uop.vm        = 1'b1;
-            dec_vlsu_uop.vd_vs3    = rd_idx;
-            dec_vlsu_uop.vreg_mask = make_vreg_mask(rd_idx, w_nregs);
+            dec_vlsu_uop.eew            = EEW_64;
+            dec_vlsu_uop.nf             = 3'd0;
+            dec_vlsu_uop.regs_per_field = 4'd1;
+            dec_vlsu_uop.vl             = {3'd0, w_nregs, 3'b000}; // 8, 16, 32, or 64 x 8B
+            dec_vlsu_uop.vstart         = 10'd0;
+            dec_vlsu_uop.vm             = 1'b1;
+            dec_vlsu_uop.vd_vs3         = rd_idx;
+            dec_vlsu_uop.vreg_mask      = make_vreg_mask(rd_idx, w_nregs);
             if (is_rvv_load_op) dec_vrf_wr_mask = dec_vlsu_uop.vreg_mask;
             else                dec_vrf_rd_mask = dec_vlsu_uop.vreg_mask;
           end
@@ -511,38 +595,40 @@ module vpu_sequencer
             if ((mask_evl == 10'd0) || (vstart_q >= mask_evl)) begin
               dec_is_local = 1'b1; // evl == 0 no-op
             end else begin
-              dec_is_vlsu            = 1'b1;
-              dec_vlsu_uop.is_store  = is_rvv_store_op;
-              dec_vlsu_uop.mode      = VLSU_MASK;
-              dec_vlsu_uop.eew       = EEW_8;
-              dec_vlsu_uop.nf        = 4'd1;
-              dec_vlsu_uop.vl        = mask_evl;
-              dec_vlsu_uop.vm        = 1'b1;
-              dec_vlsu_uop.vd_vs3    = rd_idx;
-              dec_vlsu_uop.vreg_mask = make_vreg_mask(rd_idx, 4'd1);
+              dec_is_vlsu                 = 1'b1;
+              dec_vlsu_uop.is_store       = is_rvv_store_op;
+              dec_vlsu_uop.mode           = VLSU_MASK;
+              dec_vlsu_uop.eew            = EEW_8;
+              dec_vlsu_uop.nf             = 3'd0;
+              dec_vlsu_uop.regs_per_field = 4'd1;
+              dec_vlsu_uop.vl             = mask_evl;
+              dec_vlsu_uop.vm             = 1'b1;
+              dec_vlsu_uop.vd_vs3         = rd_idx;
+              dec_vlsu_uop.vreg_mask      = make_vreg_mask(rd_idx, 4'd1);
               if (is_rvv_load_op) dec_vrf_wr_mask = dec_vlsu_uop.vreg_mask;
               else                dec_vrf_rd_mask = dec_vlsu_uop.vreg_mask;
             end
           end
 
-        // --- Unit-Stride Load/Store: vle/vse (00000) & vle*ff (10000, load only) ---
+        // --- Unit-Stride Load/Store (nf=0..7): vle/vse/vlseg/vsseg (00000) & vle*ff/vlseg*ff (10000) ---
         end else if ((rs2_idx == 5'b00000) || (is_rvv_load_op && (rs2_idx == 5'b10000))) begin
-          if ((nf_field == 3'b000) && emul_legal && reg_aligned && (is_rvv_store_op || mask_overlap_ok)) begin
+          if (emul_legal && seg_nregs_legal && reg_aligned && (is_rvv_store_op || mask_overlap_ok)) begin
             dec_accept   = 1'b1;
             dec_reg_read = 2'b01;
             if ((vl_q == 10'd0) || (vstart_q >= vl_q)) begin
               dec_is_local = 1'b1; // vl == 0 no-op
             end else begin
-              dec_is_vlsu            = 1'b1;
-              dec_vlsu_uop.is_store  = is_rvv_store_op;
-              dec_vlsu_uop.mode      = VLSU_UNIT;
-              dec_vlsu_uop.eew       = ls_eew;
-              dec_vlsu_uop.nf        = 4'd1;
-              dec_vlsu_uop.vl        = vl_q;
-              dec_vlsu_uop.vm        = vm_bit;
-              dec_vlsu_uop.is_ff     = (rs2_idx == 5'b10000);
-              dec_vlsu_uop.vd_vs3    = rd_idx;
-              dec_vlsu_uop.vreg_mask = make_vreg_mask(rd_idx, nregs);
+              dec_is_vlsu                 = 1'b1;
+              dec_vlsu_uop.is_store       = is_rvv_store_op;
+              dec_vlsu_uop.mode           = VLSU_UNIT;
+              dec_vlsu_uop.eew            = ls_eew;
+              dec_vlsu_uop.nf             = nf_field;
+              dec_vlsu_uop.regs_per_field = nregs;
+              dec_vlsu_uop.vl             = vl_q;
+              dec_vlsu_uop.vm             = vm_bit;
+              dec_vlsu_uop.is_ff          = (rs2_idx == 5'b10000);
+              dec_vlsu_uop.vd_vs3         = rd_idx;
+              dec_vlsu_uop.vreg_mask      = seg_data_mask;
               if (is_rvv_load_op) begin
                 dec_vrf_wr_mask = dec_vlsu_uop.vreg_mask;
                 dec_vrf_rd_mask = vm_bit ? 32'd0 : 32'h0000_0001; // v0 mask RAW
@@ -553,28 +639,62 @@ module vpu_sequencer
           end
         end
 
-      // --- Strided Load/Store: vlse/vsse (mop == 2'b10) ---
+      // --- Strided Load/Store (nf=0..7): vlse/vsse/vlsseg/vssseg (mop == 2'b10) ---
       end else if (mop == 2'b10) begin
-        if ((nf_field == 3'b000) && emul_legal && reg_aligned && (is_rvv_store_op || mask_overlap_ok)) begin
+        if (emul_legal && seg_nregs_legal && reg_aligned && (is_rvv_store_op || mask_overlap_ok)) begin
           dec_accept   = 1'b1;
           dec_reg_read = 2'b11;
           if ((vl_q == 10'd0) || (vstart_q >= vl_q)) begin
             dec_is_local = 1'b1; // vl == 0 no-op
           end else begin
-            dec_is_vlsu            = 1'b1;
-            dec_vlsu_uop.is_store  = is_rvv_store_op;
-            dec_vlsu_uop.mode      = VLSU_STRIDED;
-            dec_vlsu_uop.eew       = ls_eew;
-            dec_vlsu_uop.nf        = 4'd1;
-            dec_vlsu_uop.vl        = vl_q;
-            dec_vlsu_uop.vm        = vm_bit;
-            dec_vlsu_uop.vd_vs3    = rd_idx;
-            dec_vlsu_uop.vreg_mask = make_vreg_mask(rd_idx, nregs);
+            dec_is_vlsu                 = 1'b1;
+            dec_vlsu_uop.is_store       = is_rvv_store_op;
+            dec_vlsu_uop.mode           = VLSU_STRIDED;
+            dec_vlsu_uop.eew            = ls_eew;
+            dec_vlsu_uop.nf             = nf_field;
+            dec_vlsu_uop.regs_per_field = nregs;
+            dec_vlsu_uop.vl             = vl_q;
+            dec_vlsu_uop.vm             = vm_bit;
+            dec_vlsu_uop.vd_vs3         = rd_idx;
+            dec_vlsu_uop.vreg_mask      = seg_data_mask;
             if (is_rvv_load_op) begin
               dec_vrf_wr_mask = dec_vlsu_uop.vreg_mask;
               dec_vrf_rd_mask = vm_bit ? 32'd0 : 32'h0000_0001;
             end else begin
               dec_vrf_rd_mask = dec_vlsu_uop.vreg_mask | (vm_bit ? 32'd0 : 32'h0000_0001);
+            end
+          end
+        end
+
+      // --- Indexed Unordered (mop == 2'b01) & Ordered (mop == 2'b11) Load/Store (nf=0..7) ---
+      // vl{u,o}xei*, vs{u,o}xei*, vl{u,o}xseg*ei*, vs{u,o}xseg*ei*
+      end else if ((mop == 2'b01) || (mop == 2'b11)) begin
+        if (emul_legal && idx_seg_nregs_legal && data_reg_aligned && idx_reg_aligned &&
+            (is_rvv_store_op || (idx_mask_overlap_ok && idx_vd_vs2_overlap_ok))) begin
+          dec_accept   = 1'b1;
+          dec_reg_read = 2'b01;
+          if ((vl_q == 10'd0) || (vstart_q >= vl_q)) begin
+            dec_is_local = 1'b1; // vl == 0 no-op
+          end else begin
+            dec_is_vlsu                 = 1'b1;
+            dec_vlsu_uop.is_store       = is_rvv_store_op;
+            dec_vlsu_uop.mode           = (mop == 2'b11) ? VLSU_IDX_ORD : VLSU_IDX_UNORD;
+            dec_vlsu_uop.eew            = data_eew;
+            dec_vlsu_uop.idx_eew        = ls_eew;
+            dec_vlsu_uop.is_ordered     = (mop == 2'b11);
+            dec_vlsu_uop.nf             = nf_field;
+            dec_vlsu_uop.regs_per_field = data_nregs;
+            dec_vlsu_uop.vl             = vl_q;
+            dec_vlsu_uop.vm             = vm_bit;
+            dec_vlsu_uop.is_ff          = 1'b0;
+            dec_vlsu_uop.vd_vs3         = rd_idx;
+            dec_vlsu_uop.vs2            = rs2_idx;
+            dec_vlsu_uop.vreg_mask      = idx_data_mask;
+            if (is_rvv_load_op) begin
+              dec_vrf_wr_mask = idx_data_mask;
+              dec_vrf_rd_mask = idx_vs2_mask | (vm_bit ? 32'd0 : 32'h0000_0001);
+            end else begin
+              dec_vrf_rd_mask = idx_data_mask | idx_vs2_mask | (vm_bit ? 32'd0 : 32'h0000_0001);
             end
           end
         end
@@ -590,80 +710,85 @@ module vpu_sequencer
       dec_reg_read    = 2'b00;
       dec_vrf_rd_mask = make_vreg_mask(leg_vreg, 4'd1);
     end else if (is_leg_vld64) begin
-      dec_accept             = 1'b1;
-      dec_is_vlsu            = 1'b1;
-      dec_reg_read           = 2'b01;
-      dec_vlsu_uop.is_store  = 1'b0;
-      dec_vlsu_uop.mode      = VLSU_UNIT;
-      dec_vlsu_uop.eew       = EEW_64;
-      dec_vlsu_uop.nf        = 4'd1;
-      dec_vlsu_uop.vl        = 10'd8;
-      dec_vlsu_uop.vstart    = 10'd0;
-      dec_vlsu_uop.vm        = 1'b1;
-      dec_vlsu_uop.vd_vs3    = leg_vreg;
-      dec_vlsu_uop.vreg_mask = make_vreg_mask(leg_vreg, 4'd1);
-      dec_vrf_wr_mask        = dec_vlsu_uop.vreg_mask;
+      dec_accept                  = 1'b1;
+      dec_is_vlsu                 = 1'b1;
+      dec_reg_read                = 2'b01;
+      dec_vlsu_uop.is_store       = 1'b0;
+      dec_vlsu_uop.mode           = VLSU_UNIT;
+      dec_vlsu_uop.eew            = EEW_64;
+      dec_vlsu_uop.nf             = 3'd0;
+      dec_vlsu_uop.regs_per_field = 4'd1;
+      dec_vlsu_uop.vl             = 10'd8;
+      dec_vlsu_uop.vstart         = 10'd0;
+      dec_vlsu_uop.vm             = 1'b1;
+      dec_vlsu_uop.vd_vs3         = leg_vreg;
+      dec_vlsu_uop.vreg_mask      = make_vreg_mask(leg_vreg, 4'd1);
+      dec_vrf_wr_mask             = dec_vlsu_uop.vreg_mask;
     end else if (is_leg_vlse32) begin
-      dec_accept             = 1'b1;
-      dec_is_vlsu            = 1'b1;
-      dec_reg_read           = 2'b11;
-      dec_legacy_zero_hi     = 1'b1;
-      dec_vlsu_uop.is_store  = 1'b0;
-      dec_vlsu_uop.mode      = VLSU_STRIDED;
-      dec_vlsu_uop.eew       = EEW_32;
-      dec_vlsu_uop.nf        = 4'd1;
-      dec_vlsu_uop.vl        = 10'd8;
-      dec_vlsu_uop.vstart    = 10'd0;
-      dec_vlsu_uop.vm        = 1'b1;
-      dec_vlsu_uop.vd_vs3    = leg_vreg;
-      dec_vlsu_uop.vreg_mask = make_vreg_mask(leg_vreg, 4'd1);
-      dec_vrf_wr_mask        = dec_vlsu_uop.vreg_mask;
+      dec_accept                  = 1'b1;
+      dec_is_vlsu                 = 1'b1;
+      dec_reg_read                = 2'b11;
+      dec_legacy_zero_hi          = 1'b1;
+      dec_vlsu_uop.is_store       = 1'b0;
+      dec_vlsu_uop.mode           = VLSU_STRIDED;
+      dec_vlsu_uop.eew            = EEW_32;
+      dec_vlsu_uop.nf             = 3'd0;
+      dec_vlsu_uop.regs_per_field = 4'd1;
+      dec_vlsu_uop.vl             = 10'd8;
+      dec_vlsu_uop.vstart         = 10'd0;
+      dec_vlsu_uop.vm             = 1'b1;
+      dec_vlsu_uop.vd_vs3         = leg_vreg;
+      dec_vlsu_uop.vreg_mask      = make_vreg_mask(leg_vreg, 4'd1);
+      dec_vrf_wr_mask             = dec_vlsu_uop.vreg_mask;
     end else if (is_leg_vlxe32) begin
-      dec_accept             = 1'b1;
-      dec_is_vlsu            = 1'b1;
-      dec_reg_read           = 2'b01;
-      dec_legacy_zero_hi     = 1'b1;
-      dec_vlsu_uop.is_store  = 1'b0;
-      dec_vlsu_uop.mode      = VLSU_IDX_UNORD;
-      dec_vlsu_uop.eew       = EEW_32;
-      dec_vlsu_uop.idx_eew   = EEW_32;
-      dec_vlsu_uop.nf        = 4'd1;
-      dec_vlsu_uop.vl        = 10'd8;
-      dec_vlsu_uop.vstart    = 10'd0;
-      dec_vlsu_uop.vm        = 1'b1;
-      dec_vlsu_uop.vd_vs3    = leg_vreg;
-      dec_vlsu_uop.vs2       = leg_vs2;
-      dec_vlsu_uop.vreg_mask = make_vreg_mask(leg_vreg, 4'd1);
-      dec_vrf_wr_mask        = dec_vlsu_uop.vreg_mask;
-      dec_vrf_rd_mask        = make_vreg_mask(leg_vs2, 4'd1);
+      dec_accept                  = 1'b1;
+      dec_is_vlsu                 = 1'b1;
+      dec_reg_read                = 2'b01;
+      dec_legacy_zero_hi          = 1'b1;
+      dec_vlsu_uop.is_store       = 1'b0;
+      dec_vlsu_uop.mode           = VLSU_IDX_UNORD;
+      dec_vlsu_uop.eew            = EEW_32;
+      dec_vlsu_uop.idx_eew        = EEW_32;
+      dec_vlsu_uop.nf             = 3'd0;
+      dec_vlsu_uop.regs_per_field = 4'd1;
+      dec_vlsu_uop.vl             = 10'd8;
+      dec_vlsu_uop.vstart         = 10'd0;
+      dec_vlsu_uop.vm             = 1'b1;
+      dec_vlsu_uop.vd_vs3         = leg_vreg;
+      dec_vlsu_uop.vs2            = leg_vs2;
+      dec_vlsu_uop.vreg_mask      = make_vreg_mask(leg_vreg, 4'd1);
+      dec_vrf_wr_mask             = dec_vlsu_uop.vreg_mask;
+      dec_vrf_rd_mask             = make_vreg_mask(leg_vs2, 4'd1);
     end else if (is_leg_vst64) begin
-      dec_accept             = 1'b1;
-      dec_is_vlsu            = 1'b1;
-      dec_reg_read           = 2'b01;
-      dec_vlsu_uop.is_store  = 1'b1;
-      dec_vlsu_uop.mode      = VLSU_UNIT;
-      dec_vlsu_uop.eew       = EEW_64;
-      dec_vlsu_uop.nf        = 4'd1;
-      dec_vlsu_uop.vl        = 10'd8;
-      dec_vlsu_uop.vstart    = 10'd0;
-      dec_vlsu_uop.vm        = 1'b1;
-      dec_vlsu_uop.vd_vs3    = leg_vreg;
-      dec_vlsu_uop.vreg_mask = make_vreg_mask(leg_vreg, 4'd1);
-      dec_vrf_rd_mask        = dec_vlsu_uop.vreg_mask;
+      dec_accept                  = 1'b1;
+      dec_is_vlsu                 = 1'b1;
+      dec_reg_read                = 2'b01;
+      dec_vlsu_uop.is_store       = 1'b1;
+      dec_vlsu_uop.mode           = VLSU_UNIT;
+      dec_vlsu_uop.eew            = EEW_64;
+      dec_vlsu_uop.nf             = 3'd0;
+      dec_vlsu_uop.regs_per_field = 4'd1;
+      dec_vlsu_uop.vl             = 10'd8;
+      dec_vlsu_uop.vstart         = 10'd0;
+      dec_vlsu_uop.vm             = 1'b1;
+      dec_vlsu_uop.vd_vs3         = leg_vreg;
+      dec_vlsu_uop.vreg_mask      = make_vreg_mask(leg_vreg, 4'd1);
+      dec_vrf_rd_mask             = dec_vlsu_uop.vreg_mask;
     end else if (is_leg_vsse32) begin
-      dec_accept             = 1'b1;
-      dec_is_vlsu            = 1'b1;
-      dec_reg_read           = 2'b11;
-      dec_vlsu_uop.is_store  = 1'b1;
-      dec_vlsu_uop.mode      = VLSU_STRIDED;
-      dec_vlsu_uop.eew       = EEW_32;
-      dec_vlsu_uop.nf        = 4'd1;
-      dec_vlsu_uop.vl        = 10'd8;
-      dec_vlsu_uop.vstart    = 10'd0;
-      dec_vlsu_uop.vm        = 1'b1;
-      dec_vlsu_uop.vd_vs3    = leg_vreg;
-      dec_vlsu_uop.vreg_mask = make_vreg_mask(leg_vreg, 4'd1);
-      dec_vrf_rd_mask        = dec_vlsu_uop.vreg_mask;
+      dec_accept                  = 1'b1;
+      dec_is_vlsu                 = 1'b1;
+      dec_reg_read                = 2'b11;
+      dec_vlsu_uop.is_store       = 1'b1;
+      dec_vlsu_uop.mode           = VLSU_STRIDED;
+      dec_vlsu_uop.eew            = EEW_32;
+      dec_vlsu_uop.nf             = 3'd0;
+      dec_vlsu_uop.regs_per_field = 4'd1;
+      dec_vlsu_uop.vl             = 10'd8;
+      dec_vlsu_uop.vstart         = 10'd0;
+      dec_vlsu_uop.vm             = 1'b1;
+      dec_vlsu_uop.vd_vs3         = leg_vreg;
+      dec_vlsu_uop.vreg_mask      = make_vreg_mask(leg_vreg, 4'd1);
+      dec_vrf_rd_mask             = dec_vlsu_uop.vreg_mask;
     end
 
     // Required scalar operands valid check
@@ -687,8 +812,8 @@ module vpu_sequencer
   logic local_can_accept;
   logic vlsu_can_accept;
 
-  assign local_can_accept = dec_is_local && !seq_res_valid_q && dec_rs_ready && !vrf_hazard;
-  assign vlsu_can_accept  = dec_is_vlsu  && sb_has_free && vlsu_disp_ready_i && dec_rs_ready && !vrf_hazard;
+  assign local_can_accept = dec_is_local && !seq_res_valid_q && dec_rs_ready && !vrf_hazard && !sb_has_ff_inflight;
+  assign vlsu_can_accept  = dec_is_vlsu  && sb_has_free && vlsu_disp_ready_i && dec_rs_ready && !vrf_hazard && !sb_has_ff_inflight;
 
   // Same-cycle commit/kill detection on CV-X-IF
   logic same_cyc_commit;
@@ -838,6 +963,7 @@ module vpu_sequencer
       vtype_q          <= '{vill: 1'b1, vma: 1'b0, vta: 1'b0, vsew: 3'b000, vlmul: 3'b000};
       vl_q             <= 10'd0;
       vstart_q         <= 10'd0;
+      ff_exc_cnt_q     <= 64'd0;
       seq_res_valid_q  <= 1'b0;
       seq_res_data_q   <= '0;
       seq_res_rd_q     <= 5'd0;
@@ -856,6 +982,7 @@ module vpu_sequencer
       // 2) Scoreboard CV-X-IF result completion
       if (use_sb_res && cvxif_req_i.result_ready) begin
         sb_q[sb_res_idx].valid       <= 1'b0;
+        sb_q[sb_res_idx].is_ff       <= 1'b0;
         sb_q[sb_res_idx].res_pending <= 1'b0;
         sb_q[sb_res_idx].wr_mask     <= '0;
         sb_q[sb_res_idx].rd_mask     <= '0;
@@ -864,6 +991,7 @@ module vpu_sequencer
       // 3) Deferred commit_kill clears scoreboard entry immediately (no result returned)
       if (def_commit_hit && def_commit_kill) begin
         sb_q[def_commit_idx].valid       <= 1'b0;
+        sb_q[def_commit_idx].is_ff       <= 1'b0;
         sb_q[def_commit_idx].res_pending <= 1'b0;
         sb_q[def_commit_idx].wr_mask     <= '0;
         sb_q[def_commit_idx].rd_mask     <= '0;
@@ -876,6 +1004,12 @@ module vpu_sequencer
           sb_q[lidx].wr_mask     <= '0;
           sb_q[lidx].rd_mask     <= '0;
           sb_q[lidx].res_pending <= 1'b1;
+        end
+        if (vlsu_ff_vl_valid_i) begin
+          vl_q <= vlsu_ff_vl_i;
+        end
+        if (vlsu_ff_exc_i) begin
+          ff_exc_cnt_q <= ff_exc_cnt_q + 64'd1;
         end
       end
       if (vlsu_st_done_valid_i) begin
@@ -917,6 +1051,7 @@ module vpu_sequencer
         if (!same_cyc_kill) begin
           sb_q[sb_free_idx].valid       <= 1'b1;
           sb_q[sb_free_idx].is_store    <= dec_vlsu_uop.is_store;
+          sb_q[sb_free_idx].is_ff       <= dec_vlsu_uop.is_ff;
           sb_q[sb_free_idx].res_pending <= 1'b0;
           sb_q[sb_free_idx].wr_mask     <= dec_vrf_wr_mask;
           sb_q[sb_free_idx].rd_mask     <= dec_vrf_rd_mask;

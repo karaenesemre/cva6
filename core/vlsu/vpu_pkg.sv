@@ -51,18 +51,20 @@ package vpu_pkg;
     vlsu_mode_e               mode;
     eew_e                     eew;
     eew_e                     idx_eew;
-    logic [3:0]               nf;          // 1..8 (whole-reg count or segment fields)
-    logic [VL_W-1:0]          vl;          // effective element count (evl, 0..512)
-    logic [VL_W-1:0]          vstart;      // starting element index
-    logic                     vm;          // 1 = unmasked, 0 = masked by v0.t
-    logic                     is_ff;       // fault-only-first flag
-    logic [PLEN_MAX-1:0]      base_addr;   // physical base address
-    logic [63:0]              stride;      // signed 64-bit byte stride
-    logic [4:0]               vd_vs3;      // base dest (load) or data src (store) reg
-    logic [4:0]               vs2;         // index register group (for indexed ops)
-    logic [NUM_VREGS-1:0]     vreg_mask;   // VRF register group bitmask (wr for load, rd for store)
-    logic [VLSU_CMD_ID_W-1:0] cmd_id;      // sequencer-assigned internal ID
-    logic [7:0]               xif_id;      // CV-X-IF transaction ID
+    logic                     is_ordered;     // 1 = indexed-ordered (vloxei/vsoxei/vloxseg/vsoxseg)
+    logic [2:0]               nf;             // 0..7 (NFIELDS = nf + 1, 1..8)
+    logic [3:0]               regs_per_field; // 1, 2, 4, or 8 (max(EMUL, 1))
+    logic [VL_W-1:0]          vl;             // effective element count (evl, 0..512)
+    logic [VL_W-1:0]          vstart;         // starting element index
+    logic                     vm;             // 1 = unmasked, 0 = masked by v0.t
+    logic                     is_ff;          // fault-only-first flag (vle*ff.v / vlseg*ff.v)
+    logic [PLEN_MAX-1:0]      base_addr;      // physical base address
+    logic [63:0]              stride;         // signed 64-bit byte stride
+    logic [4:0]               vd_vs3;         // base dest (load) or data src (store) reg
+    logic [4:0]               vs2;            // index register group (for indexed ops)
+    logic [NUM_VREGS-1:0]     vreg_mask;      // VRF register group bitmask (wr for load, rd for store)
+    logic [VLSU_CMD_ID_W-1:0] cmd_id;         // sequencer-assigned internal ID
+    logic [7:0]               xif_id;         // CV-X-IF transaction ID
   } vlsu_uop_t;
 
   // Skeleton micro-op for future Vector ALU (VALU) dispatch from vpu_sequencer

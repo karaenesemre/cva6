@@ -88,6 +88,8 @@ module vlsu_top
   logic [VLEN-1:0]                vrf_vlsu_rd0_data;
   logic [4:0]                     vrf_vlsu_rd1_vreg;
   logic [VLEN-1:0]                vrf_vlsu_rd1_data;
+  logic [4:0]                     vrf_vlsu_rd2_vreg;
+  logic [VLEN-1:0]                vrf_vlsu_rd2_data;
   logic [VLEN-1:0]                vrf_v0_mask;
 
   // Sequencer <-> VLSU Core
@@ -101,6 +103,9 @@ module vlsu_top
   logic                     vlsu_commit_kill;
   logic                     vlsu_ld_done_valid;
   logic [VLSU_CMD_ID_W-1:0] vlsu_ld_done_cmd_id;
+  logic                     vlsu_ff_vl_valid;
+  logic [VL_W-1:0]          vlsu_ff_vl;
+  logic                     vlsu_ff_exc;
   logic                     vlsu_st_done_valid;
   logic [VLSU_CMD_ID_W-1:0] vlsu_st_done_cmd_id;
 
@@ -152,6 +157,9 @@ module vlsu_top
       .vlsu_commit_kill_o   (vlsu_commit_kill),
       .vlsu_ld_done_valid_i (vlsu_ld_done_valid),
       .vlsu_ld_done_cmd_id_i(vlsu_ld_done_cmd_id),
+      .vlsu_ff_vl_valid_i   (vlsu_ff_vl_valid),
+      .vlsu_ff_vl_i         (vlsu_ff_vl),
+      .vlsu_ff_exc_i        (vlsu_ff_exc),
       .vlsu_st_done_valid_i (vlsu_st_done_valid),
       .vlsu_st_done_cmd_id_i(vlsu_st_done_cmd_id),
       .valu_disp_valid_o    (valu_disp_valid_unused),
@@ -184,6 +192,8 @@ module vlsu_top
       .vlsu_rd0_data_o (vrf_vlsu_rd0_data),
       .vlsu_rd1_vreg_i (vrf_vlsu_rd1_vreg),
       .vlsu_rd1_data_o (vrf_vlsu_rd1_data),
+      .vlsu_rd2_vreg_i (vrf_vlsu_rd2_vreg),
+      .vlsu_rd2_data_o (vrf_vlsu_rd2_data),
       .seq_rd_vreg_i   (vrf_seq_rd_vreg),
       .seq_rd_data_o   (vrf_seq_rd_data),
       .valu_rd0_vreg_i (5'd0),
@@ -215,6 +225,9 @@ module vlsu_top
       .vlsu_commit_kill_i          (vlsu_commit_kill),
       .vlsu_ld_done_valid_o        (vlsu_ld_done_valid),
       .vlsu_ld_done_cmd_id_o       (vlsu_ld_done_cmd_id),
+      .vlsu_ff_vl_valid_o          (vlsu_ff_vl_valid),
+      .vlsu_ff_vl_o                (vlsu_ff_vl),
+      .vlsu_ff_exc_o               (vlsu_ff_exc),
       .vlsu_st_done_valid_o        (vlsu_st_done_valid),
       .vlsu_st_done_cmd_id_o       (vlsu_st_done_cmd_id),
       .vrf_wr_en_o                 (vrf_vlsu_wr_en),
@@ -226,6 +239,8 @@ module vlsu_top
       .vrf_rd0_data_i              (vrf_vlsu_rd0_data),
       .vrf_rd1_vreg_o              (vrf_vlsu_rd1_vreg),
       .vrf_rd1_data_i              (vrf_vlsu_rd1_data),
+      .vrf_rd2_vreg_o              (vrf_vlsu_rd2_vreg),
+      .vrf_rd2_data_i              (vrf_vlsu_rd2_data),
       .v0_mask_i                   (vrf_v0_mask),
       .vlsu_dcache_req_valid_o     (vlsu_dcache_req_valid_o),
       .vlsu_dcache_req_ready_i     (vlsu_dcache_req_ready_i),
