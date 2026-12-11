@@ -80,10 +80,19 @@ module vpu_sequencer
     input  logic                     vlsu_st_done_valid_i,
     input  logic [VLSU_CMD_ID_W-1:0] vlsu_st_done_cmd_id_i,
 
-    // Future VALU dispatch hook (skeleton, ready for Phase 3)
+    // VALU dispatch, commit/kill, and completion interface
     output logic                     valu_disp_valid_o,
     input  logic                     valu_disp_ready_i,
-    output valu_uop_t                valu_disp_uop_o
+    output valu_uop_t                valu_disp_uop_o,
+    output logic                     valu_disp_kill_o,
+    output logic                     valu_commit_valid_o,
+    output logic [VLSU_CMD_ID_W-1:0] valu_commit_cmd_id_o,
+    output logic                     valu_commit_kill_o,
+    input  logic                     valu_done_valid_i,
+    input  logic [VLSU_CMD_ID_W-1:0] valu_done_cmd_id_i,
+
+    // Performance telemetry
+    output logic                     perf_issue_stall_o
 );
 
   localparam logic [6:0]  OPCODE_CUSTOM0  = 7'b0001011; // 0x0b (legacy Phase 2A-2C)
@@ -384,6 +393,7 @@ module vpu_sequencer
   logic                 dec_accept;
   logic                 dec_is_local;    // vset*, vmv.x.s, vmv.s.x, VEXT, or vl==0 no-op
   logic                 dec_is_vlsu;     // dispatches to vlsu_core
+  logic                 dec_is_valu;     // dispatches to vpu_valu_behav
   logic                 dec_writeback;
   logic [1:0]           dec_reg_read;
   logic                 dec_rs_ready;
@@ -391,6 +401,7 @@ module vpu_sequencer
   logic [NUM_VREGS-1:0] dec_vrf_rd_mask;
   logic                 dec_legacy_zero_hi;
   vlsu_uop_t            dec_vlsu_uop;
+  valu_uop_t            dec_valu_uop;
 
   // VRF read port selection (combinational) for vmv.x.s and legacy VEXT
   assign vrf_seq_rd_vreg_o = is_leg_vext ? {2'b00, instr[27:25]} : rs2_idx;
@@ -441,16 +452,27 @@ module vpu_sequencer
     automatic logic                 w_nf_ok  = 1'b0;
     automatic logic                 w_al_ok  = 1'b0;
     automatic logic                 w_st_ok  = 1'b0;
+    automatic logic                 valu_match     = 1'b0;
+    automatic valu_op_e             valu_op        = VALU_ADD;
+    automatic valu_src_e            valu_src       = VALU_SRC_VV;
+    automatic logic                 valu_reads_vs2 = 1'b0;
+    automatic logic                 valu_reads_vs1 = 1'b0;
+    automatic logic                 valu_reads_vd  = 1'b0;
+    automatic logic                 valu_vs2_al    = 1'b1;
+    automatic logic                 valu_vs1_al    = 1'b1;
+    automatic logic                 valu_mask_ok   = 1'b1;
 
     dec_accept         = 1'b0;
     dec_is_local       = 1'b0;
     dec_is_vlsu        = 1'b0;
+    dec_is_valu        = 1'b0;
     dec_writeback      = 1'b0;
     dec_reg_read       = 2'b00;
     dec_vrf_wr_mask    = '0;
     dec_vrf_rd_mask    = '0;
     dec_legacy_zero_hi = 1'b0;
     dec_vlsu_uop       = '0;
+    dec_valu_uop       = '0;
 
     // Common fields for vlsu_uop
     dec_vlsu_uop.base_addr = cvxif_req_i.register.rs[0][PLEN-1:0];
@@ -458,6 +480,18 @@ module vpu_sequencer
     dec_vlsu_uop.vstart    = vstart_q;
     dec_vlsu_uop.cmd_id    = {1'b0, sb_free_idx};
     dec_vlsu_uop.xif_id    = 8'(cvxif_req_i.issue_req.id);
+
+    // Common fields for valu_uop
+    dec_valu_uop.vd        = rd_idx;
+    dec_valu_uop.vs1       = rs1_idx;
+    dec_valu_uop.vs2       = rs2_idx;
+    dec_valu_uop.imm5      = rs1_idx;
+    dec_valu_uop.rs1_data  = cvxif_req_i.register.rs[0];
+    dec_valu_uop.vl        = vl_q;
+    dec_valu_uop.vstart    = vstart_q;
+    dec_valu_uop.vm        = vm_bit;
+    dec_valu_uop.cmd_id    = {1'b0, sb_free_idx};
+    dec_valu_uop.xif_id    = 8'(cvxif_req_i.issue_req.id);
 
     unique case (funct3)
       3'b000:  begin ls_eew = EEW_8;  log2_eew = 4'sd0; end
@@ -554,6 +588,97 @@ module vpu_sequencer
         dec_writeback   = 1'b0;
         dec_reg_read    = 2'b01;
         dec_vrf_wr_mask = (vl_q != 10'd0) ? make_vreg_mask(rd_idx, 4'd1) : 32'd0;
+      end
+
+    // -------------------------------------------------------------------------
+    // B2. RVV 1.0 Integer VALU (OP-V 0x57, Phase 3A behavioral VALU)
+    //     vadd.{vv,vx,vi}, vsub.{vv,vx}, vmul.{vv,vx}, vmacc.{vv,vx},
+    //     vsrl.{vi,vx}, vsll.{vi,vx}, vand.{vv,vx}, vor.{vv,vx},
+    //     vmv.v.{v,x,i}
+    // -------------------------------------------------------------------------
+    end else if (opcode == OPCODE_OP_V) begin
+      unique case (funct3)
+        3'b000: begin // OPIVV
+          unique case (funct6)
+            6'b000000: begin valu_match = 1'b1; valu_op = VALU_ADD; valu_src = VALU_SRC_VV; valu_reads_vs2 = 1'b1; valu_reads_vs1 = 1'b1; end
+            6'b000010: begin valu_match = 1'b1; valu_op = VALU_SUB; valu_src = VALU_SRC_VV; valu_reads_vs2 = 1'b1; valu_reads_vs1 = 1'b1; end
+            6'b001001: begin valu_match = 1'b1; valu_op = VALU_AND; valu_src = VALU_SRC_VV; valu_reads_vs2 = 1'b1; valu_reads_vs1 = 1'b1; end
+            6'b001010: begin valu_match = 1'b1; valu_op = VALU_OR;  valu_src = VALU_SRC_VV; valu_reads_vs2 = 1'b1; valu_reads_vs1 = 1'b1; end
+            6'b010111: begin
+              if (vm_bit && (rs2_idx == 5'd0)) begin
+                valu_match = 1'b1; valu_op = VALU_MV; valu_src = VALU_SRC_VV; valu_reads_vs1 = 1'b1;
+              end
+            end
+            default: ;
+          endcase
+        end
+        3'b100: begin // OPIVX
+          unique case (funct6)
+            6'b000000: begin valu_match = 1'b1; valu_op = VALU_ADD; valu_src = VALU_SRC_VX; valu_reads_vs2 = 1'b1; end
+            6'b000010: begin valu_match = 1'b1; valu_op = VALU_SUB; valu_src = VALU_SRC_VX; valu_reads_vs2 = 1'b1; end
+            6'b001001: begin valu_match = 1'b1; valu_op = VALU_AND; valu_src = VALU_SRC_VX; valu_reads_vs2 = 1'b1; end
+            6'b001010: begin valu_match = 1'b1; valu_op = VALU_OR;  valu_src = VALU_SRC_VX; valu_reads_vs2 = 1'b1; end
+            6'b100101: begin valu_match = 1'b1; valu_op = VALU_SLL; valu_src = VALU_SRC_VX; valu_reads_vs2 = 1'b1; end
+            6'b101000: begin valu_match = 1'b1; valu_op = VALU_SRL; valu_src = VALU_SRC_VX; valu_reads_vs2 = 1'b1; end
+            6'b010111: begin
+              if (vm_bit && (rs2_idx == 5'd0)) begin
+                valu_match = 1'b1; valu_op = VALU_MV; valu_src = VALU_SRC_VX;
+              end
+            end
+            default: ;
+          endcase
+        end
+        3'b011: begin // OPIVI
+          unique case (funct6)
+            6'b000000: begin valu_match = 1'b1; valu_op = VALU_ADD; valu_src = VALU_SRC_VI; valu_reads_vs2 = 1'b1; end
+            6'b100101: begin valu_match = 1'b1; valu_op = VALU_SLL; valu_src = VALU_SRC_VI; valu_reads_vs2 = 1'b1; end
+            6'b101000: begin valu_match = 1'b1; valu_op = VALU_SRL; valu_src = VALU_SRC_VI; valu_reads_vs2 = 1'b1; end
+            6'b010111: begin
+              if (vm_bit && (rs2_idx == 5'd0)) begin
+                valu_match = 1'b1; valu_op = VALU_MV; valu_src = VALU_SRC_VI;
+              end
+            end
+            default: ;
+          endcase
+        end
+        3'b010: begin // OPMVV
+          unique case (funct6)
+            6'b100101: begin valu_match = 1'b1; valu_op = VALU_MUL;  valu_src = VALU_SRC_VV; valu_reads_vs2 = 1'b1; valu_reads_vs1 = 1'b1; end
+            6'b101101: begin valu_match = 1'b1; valu_op = VALU_MACC; valu_src = VALU_SRC_VV; valu_reads_vs2 = 1'b1; valu_reads_vs1 = 1'b1; valu_reads_vd = 1'b1; end
+            default: ;
+          endcase
+        end
+        3'b110: begin // OPMVX
+          unique case (funct6)
+            6'b100101: begin valu_match = 1'b1; valu_op = VALU_MUL;  valu_src = VALU_SRC_VX; valu_reads_vs2 = 1'b1; end
+            6'b101101: begin valu_match = 1'b1; valu_op = VALU_MACC; valu_src = VALU_SRC_VX; valu_reads_vs2 = 1'b1; valu_reads_vd = 1'b1; end
+            default: ;
+          endcase
+        end
+        default: ;
+      endcase
+
+      valu_vs2_al  = !valu_reads_vs2 || ((rs2_idx & {1'b0, (data_nregs - 4'd1)}) == 5'd0);
+      valu_vs1_al  = !valu_reads_vs1 || ((rs1_idx & {1'b0, (data_nregs - 4'd1)}) == 5'd0);
+      valu_mask_ok = vm_bit || (data_nregs == 4'd1) || (rd_idx != 5'd0);
+
+      if (valu_match && !vtype_q.vill && data_reg_aligned && valu_vs2_al && valu_vs1_al && valu_mask_ok) begin
+        dec_accept   = 1'b1;
+        dec_reg_read = (valu_src == VALU_SRC_VX) ? 2'b01 : 2'b00;
+        if ((vl_q == 10'd0) || (vstart_q >= vl_q)) begin
+          dec_is_local = 1'b1; // vl == 0 no-op
+        end else begin
+          dec_is_valu           = 1'b1;
+          dec_valu_uop.op       = valu_op;
+          dec_valu_uop.src_mode = valu_src;
+          dec_valu_uop.sew      = data_eew;
+          dec_valu_uop.nregs    = data_nregs;
+          dec_vrf_wr_mask       = make_vreg_mask(rd_idx, data_nregs);
+          dec_vrf_rd_mask       = (valu_reads_vs2 ? make_vreg_mask(rs2_idx, data_nregs) : 32'd0)
+                                | (valu_reads_vs1 ? make_vreg_mask(rs1_idx, data_nregs) : 32'd0)
+                                | (valu_reads_vd  ? make_vreg_mask(rd_idx,  data_nregs) : 32'd0)
+                                | (vm_bit         ? 32'd0                               : 32'h0000_0001);
+        end
       end
 
     // -------------------------------------------------------------------------
@@ -811,9 +936,11 @@ module vpu_sequencer
 
   logic local_can_accept;
   logic vlsu_can_accept;
+  logic valu_can_accept;
 
   assign local_can_accept = dec_is_local && !seq_res_valid_q && dec_rs_ready && !vrf_hazard && !sb_has_ff_inflight;
   assign vlsu_can_accept  = dec_is_vlsu  && sb_has_free && vlsu_disp_ready_i && dec_rs_ready && !vrf_hazard && !sb_has_ff_inflight;
+  assign valu_can_accept  = dec_is_valu  && sb_has_free && valu_disp_ready_i && dec_rs_ready && !vrf_hazard && !sb_has_ff_inflight;
 
   // Same-cycle commit/kill detection on CV-X-IF
   logic same_cyc_commit;
@@ -853,6 +980,10 @@ module vpu_sequencer
   assign vlsu_commit_cmd_id_o = {1'b0, def_commit_idx};
   assign vlsu_commit_kill_o   = def_commit_kill;
 
+  assign valu_commit_valid_o  = def_commit_hit;
+  assign valu_commit_cmd_id_o = {1'b0, def_commit_idx};
+  assign valu_commit_kill_o   = def_commit_kill;
+
   // Result channel arbitration: copro_alu > local sequencer op > vlsu completion
   logic use_copro_res;
   logic use_seq_res;
@@ -872,7 +1003,9 @@ module vpu_sequencer
         cvxif_resp_o.issue_resp.accept        = 1'b1;
         cvxif_resp_o.issue_resp.writeback     = dec_writeback ? writeregflags_t'(1) : '0;
         cvxif_resp_o.issue_resp.register_read = readregflags_t'(dec_reg_read);
-        cvxif_resp_o.issue_ready              = dec_is_local ? local_can_accept : vlsu_can_accept;
+        cvxif_resp_o.issue_ready              = dec_is_local ? local_can_accept
+                                              : dec_is_valu  ? valu_can_accept
+                                                             : vlsu_can_accept;
         cvxif_resp_o.register_ready           = cvxif_resp_o.issue_ready;
       end else begin
         // Illegal RVV instruction: reject immediately so CVA6 raises ILLEGAL_INSTR
@@ -912,9 +1045,12 @@ module vpu_sequencer
 
   logic local_issue_hs;
   logic vlsu_issue_hs;
+  logic valu_issue_hs;
 
-  assign local_issue_hs = cvxif_req_i.issue_valid && is_vpu_opcode && dec_accept && dec_is_local && cvxif_resp_o.issue_ready;
-  assign vlsu_issue_hs  = cvxif_req_i.issue_valid && is_vpu_opcode && dec_accept && dec_is_vlsu  && cvxif_resp_o.issue_ready;
+  assign local_issue_hs     = cvxif_req_i.issue_valid && is_vpu_opcode && dec_accept && dec_is_local && cvxif_resp_o.issue_ready;
+  assign vlsu_issue_hs      = cvxif_req_i.issue_valid && is_vpu_opcode && dec_accept && dec_is_vlsu  && cvxif_resp_o.issue_ready;
+  assign valu_issue_hs      = cvxif_req_i.issue_valid && is_vpu_opcode && dec_accept && dec_is_valu  && cvxif_resp_o.issue_ready;
+  assign perf_issue_stall_o = cvxif_req_i.issue_valid && is_vpu_opcode && dec_accept && !cvxif_resp_o.issue_ready;
 
   // VLSU dispatch outputs
   assign vlsu_disp_valid_o  = vlsu_issue_hs;
@@ -922,11 +1058,10 @@ module vpu_sequencer
   assign vlsu_disp_commit_o = same_cyc_commit;
   assign vlsu_disp_kill_o   = same_cyc_kill;
 
-  // Future VALU dispatch hook (idle in Phase 2D; silence unused ready cleanly)
-  logic valu_ready_unused;
-  assign valu_ready_unused = valu_disp_ready_i;
-  assign valu_disp_valid_o = 1'b0;
-  assign valu_disp_uop_o   = '0;
+  // VALU dispatch outputs
+  assign valu_disp_valid_o  = valu_issue_hs;
+  assign valu_disp_uop_o    = dec_valu_uop;
+  assign valu_disp_kill_o   = same_cyc_kill;
 
   // Sequencer VRF write port (vmv.s.x element-0 write OR legacy VLSE32/VLXE32 upper-256b zero)
   always_comb begin
@@ -1020,6 +1155,14 @@ module vpu_sequencer
           sb_q[sidx].res_pending <= 1'b1;
         end
       end
+      if (valu_done_valid_i) begin
+        automatic logic [2:0] vidx = valu_done_cmd_id_i[2:0];
+        if (sb_q[vidx].valid) begin
+          sb_q[vidx].wr_mask     <= '0;
+          sb_q[vidx].rd_mask     <= '0;
+          sb_q[vidx].res_pending <= 1'b1;
+        end
+      end
 
       // 5) Local sequencer instruction execution (vset*, vmv.x.s, vmv.s.x, VEXT, vl==0)
       if (local_issue_hs && !same_cyc_kill) begin
@@ -1046,12 +1189,12 @@ module vpu_sequencer
         end
       end
 
-      // 6) VLSU dispatch scoreboard allocation (discard if same-cycle kill)
-      if (vlsu_issue_hs) begin
+      // 6) VLSU or VALU dispatch scoreboard allocation (discard if same-cycle kill)
+      if (vlsu_issue_hs || valu_issue_hs) begin
         if (!same_cyc_kill) begin
           sb_q[sb_free_idx].valid       <= 1'b1;
-          sb_q[sb_free_idx].is_store    <= dec_vlsu_uop.is_store;
-          sb_q[sb_free_idx].is_ff       <= dec_vlsu_uop.is_ff;
+          sb_q[sb_free_idx].is_store    <= vlsu_issue_hs ? dec_vlsu_uop.is_store : 1'b0;
+          sb_q[sb_free_idx].is_ff       <= vlsu_issue_hs ? dec_vlsu_uop.is_ff    : 1'b0;
           sb_q[sb_free_idx].res_pending <= 1'b0;
           sb_q[sb_free_idx].wr_mask     <= dec_vrf_wr_mask;
           sb_q[sb_free_idx].rd_mask     <= dec_vrf_rd_mask;

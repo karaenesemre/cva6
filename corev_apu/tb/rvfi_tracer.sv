@@ -73,11 +73,15 @@ module rvfi_tracer #(
 
 
   final begin
+    real cpi;
+    cpi = (instret > 0) ? (real'(cycles) / real'(instret)) : 0.0;
     $display("*** [rvfi_tracer] INFO: Simulation terminated after %d cycles!\n", cycles);
+    $display("[perf_cpi] cycles=%0d instret=%0d cpi=%0.4f", cycles, instret, cpi);
     $fclose(f);
   end
 
   logic [31:0] cycles;
+  logic [63:0] instret;
   // Generate the trace based on RVFI
   logic [63:0] pc64;
   string cause;
@@ -216,10 +220,19 @@ module rvfi_tracer #(
       end
     end
 
-    if (~rst_ni)
-      cycles <= 0;
-    else
-      cycles <= cycles+1;
+    if (~rst_ni) begin
+      cycles  <= 0;
+      instret <= 64'd0;
+    end else begin
+      automatic logic [63:0] retired_cyc = 64'd0;
+      for (int i = 0; i < CVA6Cfg.NrCommitPorts; i++) begin
+        if (rvfi_i[i].valid && !rvfi_i[i].intr[2]) begin
+          retired_cyc = retired_cyc + 64'd1;
+        end
+      end
+      cycles  <= cycles + 1;
+      instret <= instret + retired_cyc;
+    end
     if (cycles > SIM_FINISH)
       end_of_test_q <= 32'hffff_ffff;
 

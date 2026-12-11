@@ -52,11 +52,13 @@ module vpu_vrf
     input  logic [4:0]                      seq_rd_vreg_i,
     output logic [VLEN-1:0]                 seq_rd_data_o,
 
-    // Future VALU read ports
+    // VALU read ports (rd0 = vs2, rd1 = vs1, rd2 = vd accumulator for vmacc)
     input  logic [4:0]                      valu_rd0_vreg_i,
     output logic [VLEN-1:0]                 valu_rd0_data_o,
     input  logic [4:0]                      valu_rd1_vreg_i,
     output logic [VLEN-1:0]                 valu_rd1_data_o,
+    input  logic [4:0]                      valu_rd2_vreg_i,
+    output logic [VLEN-1:0]                 valu_rd2_data_o,
 
     // Dedicated v0 mask register output
     output logic [VLEN-1:0]                 v0_mask_o
@@ -109,6 +111,7 @@ module vpu_vrf
   assign seq_rd_data_o   = vrf_q[seq_rd_vreg_i];
   assign valu_rd0_data_o = vrf_q[valu_rd0_vreg_i];
   assign valu_rd1_data_o = vrf_q[valu_rd1_vreg_i];
+  assign valu_rd2_data_o = vrf_q[valu_rd2_vreg_i];
   assign v0_mask_o       = vrf_q[0];
 
 endmodule

@@ -19,9 +19,10 @@
 module vlsu_top
   import vpu_pkg::*;
 #(
-    // VLSU Coalescer Parameters
+    // VLSU Coalescer & Behavioral VALU Parameters
     parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
     parameter int unsigned VLSU_COALESCE_WAIT   = 4,
+    parameter int unsigned VALU_LATENCY         = 1,
     // CVXIF Types
     parameter int unsigned NrRgprPorts          = 2,
     parameter int unsigned XLEN                 = 64,
@@ -109,11 +110,32 @@ module vlsu_top
   logic                     vlsu_st_done_valid;
   logic [VLSU_CMD_ID_W-1:0] vlsu_st_done_cmd_id;
 
-  // Future VALU skeleton signals (tied off cleanly in Phase 2D)
-  logic            valu_disp_valid_unused;
-  valu_uop_t       valu_disp_uop_unused;
-  logic [VLEN-1:0] valu_rd0_data_unused;
-  logic [VLEN-1:0] valu_rd1_data_unused;
+  // Sequencer <-> VALU & VALU <-> VRF interconnects
+  logic                     valu_disp_valid;
+  logic                     valu_disp_ready;
+  valu_uop_t                valu_disp_uop;
+  logic                     valu_disp_kill;
+  logic                     valu_commit_valid;
+  logic [VLSU_CMD_ID_W-1:0] valu_commit_cmd_id;
+  logic                     valu_commit_kill;
+  logic                     valu_done_valid;
+  logic [VLSU_CMD_ID_W-1:0] valu_done_cmd_id;
+
+  logic                     vrf_valu_wr_en;
+  logic [4:0]               vrf_valu_wr_vreg;
+  logic [VLENB-1:0]         vrf_valu_wr_be;
+  logic [VLEN-1:0]          vrf_valu_wr_data;
+  logic [4:0]               vrf_valu_rd0_vreg;
+  logic [VLEN-1:0]          vrf_valu_rd0_data;
+  logic [4:0]               vrf_valu_rd1_vreg;
+  logic [VLEN-1:0]          vrf_valu_rd1_data;
+  logic [4:0]               vrf_valu_rd2_vreg;
+  logic [VLEN-1:0]          vrf_valu_rd2_data;
+
+  // Performance telemetry taps
+  logic perf_issue_stall;
+  logic vlsu_busy;
+  logic valu_busy;
 
   // ---------------------------------------------------------------------------
   // 1. Centralized VPU Sequencer & Scoreboard
@@ -162,9 +184,16 @@ module vlsu_top
       .vlsu_ff_exc_i        (vlsu_ff_exc),
       .vlsu_st_done_valid_i (vlsu_st_done_valid),
       .vlsu_st_done_cmd_id_i(vlsu_st_done_cmd_id),
-      .valu_disp_valid_o    (valu_disp_valid_unused),
-      .valu_disp_ready_i    (1'b0),
-      .valu_disp_uop_o      (valu_disp_uop_unused)
+      .valu_disp_valid_o    (valu_disp_valid),
+      .valu_disp_ready_i    (valu_disp_ready),
+      .valu_disp_uop_o      (valu_disp_uop),
+      .valu_disp_kill_o     (valu_disp_kill),
+      .valu_commit_valid_o  (valu_commit_valid),
+      .valu_commit_cmd_id_o (valu_commit_cmd_id),
+      .valu_commit_kill_o   (valu_commit_kill),
+      .valu_done_valid_i    (valu_done_valid),
+      .valu_done_cmd_id_i   (valu_done_cmd_id),
+      .perf_issue_stall_o   (perf_issue_stall)
   );
 
   // ---------------------------------------------------------------------------
@@ -184,10 +213,10 @@ module vlsu_top
       .seq_wr_vreg_i   (vrf_seq_wr_vreg),
       .seq_wr_be_i     (vrf_seq_wr_be),
       .seq_wr_data_i   (vrf_seq_wr_data),
-      .valu_wr_en_i    (1'b0),
-      .valu_wr_vreg_i  (5'd0),
-      .valu_wr_be_i    ('0),
-      .valu_wr_data_i  ('0),
+      .valu_wr_en_i    (vrf_valu_wr_en),
+      .valu_wr_vreg_i  (vrf_valu_wr_vreg),
+      .valu_wr_be_i    (vrf_valu_wr_be),
+      .valu_wr_data_i  (vrf_valu_wr_data),
       .vlsu_rd0_vreg_i (vrf_vlsu_rd0_vreg),
       .vlsu_rd0_data_o (vrf_vlsu_rd0_data),
       .vlsu_rd1_vreg_i (vrf_vlsu_rd1_vreg),
@@ -196,10 +225,12 @@ module vlsu_top
       .vlsu_rd2_data_o (vrf_vlsu_rd2_data),
       .seq_rd_vreg_i   (vrf_seq_rd_vreg),
       .seq_rd_data_o   (vrf_seq_rd_data),
-      .valu_rd0_vreg_i (5'd0),
-      .valu_rd0_data_o (valu_rd0_data_unused),
-      .valu_rd1_vreg_i (5'd0),
-      .valu_rd1_data_o (valu_rd1_data_unused),
+      .valu_rd0_vreg_i (vrf_valu_rd0_vreg),
+      .valu_rd0_data_o (vrf_valu_rd0_data),
+      .valu_rd1_vreg_i (vrf_valu_rd1_vreg),
+      .valu_rd1_data_o (vrf_valu_rd1_data),
+      .valu_rd2_vreg_i (vrf_valu_rd2_vreg),
+      .valu_rd2_data_o (vrf_valu_rd2_data),
       .v0_mask_o       (vrf_v0_mask)
   );
 
@@ -230,6 +261,7 @@ module vlsu_top
       .vlsu_ff_exc_o               (vlsu_ff_exc),
       .vlsu_st_done_valid_o        (vlsu_st_done_valid),
       .vlsu_st_done_cmd_id_o       (vlsu_st_done_cmd_id),
+      .vlsu_busy_o                 (vlsu_busy),
       .vrf_wr_en_o                 (vrf_vlsu_wr_en),
       .vrf_wr_vreg_o               (vrf_vlsu_wr_vreg),
       .vrf_wr_boff_o               (vrf_vlsu_wr_boff),
@@ -260,7 +292,38 @@ module vlsu_top
   );
 
   // ---------------------------------------------------------------------------
-  // 4. Wrapped Example Coprocessor (preserves CUS_ADD / CUS_NOP / compressed)
+  // 4. Minimal Behavioral Integer VALU (Phase 3A)
+  // ---------------------------------------------------------------------------
+  vpu_valu_behav #(
+      .VALU_LATENCY (VALU_LATENCY)
+  ) i_vpu_valu_behav (
+      .clk_i               (clk_i),
+      .rst_ni              (rst_ni),
+      .valu_disp_valid_i   (valu_disp_valid),
+      .valu_disp_ready_o   (valu_disp_ready),
+      .valu_disp_uop_i     (valu_disp_uop),
+      .valu_disp_kill_i    (valu_disp_kill),
+      .valu_commit_valid_i (valu_commit_valid),
+      .valu_commit_cmd_id_i(valu_commit_cmd_id),
+      .valu_commit_kill_i  (valu_commit_kill),
+      .valu_done_valid_o   (valu_done_valid),
+      .valu_done_cmd_id_o  (valu_done_cmd_id),
+      .valu_busy_o         (valu_busy),
+      .vrf_rd0_vreg_o      (vrf_valu_rd0_vreg),
+      .vrf_rd0_data_i      (vrf_valu_rd0_data),
+      .vrf_rd1_vreg_o      (vrf_valu_rd1_vreg),
+      .vrf_rd1_data_i      (vrf_valu_rd1_data),
+      .vrf_rd2_vreg_o      (vrf_valu_rd2_vreg),
+      .vrf_rd2_data_i      (vrf_valu_rd2_data),
+      .v0_mask_i           (vrf_v0_mask),
+      .vrf_wr_en_o         (vrf_valu_wr_en),
+      .vrf_wr_vreg_o       (vrf_valu_wr_vreg),
+      .vrf_wr_be_o         (vrf_valu_wr_be),
+      .vrf_wr_data_o       (vrf_valu_wr_data)
+  );
+
+  // ---------------------------------------------------------------------------
+  // 5. Wrapped Example Coprocessor (preserves CUS_ADD / CUS_NOP / compressed)
   // ---------------------------------------------------------------------------
   cvxif_example_coprocessor #(
       .NrRgprPorts         (NrRgprPorts),
@@ -284,5 +347,31 @@ module vlsu_top
       .cvxif_req_i  (copro_cvxif_req),
       .cvxif_resp_o (copro_cvxif_resp)
   );
+
+`ifndef SYNTHESIS
+  logic [63:0] cvxif_issue_stall_cycles_q;
+  logic [63:0] vlsu_busy_cycles_q;
+  logic [63:0] valu_busy_cycles_q;
+  logic [63:0] vlsu_valu_overlap_cycles_q;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      cvxif_issue_stall_cycles_q <= 64'd0;
+      vlsu_busy_cycles_q         <= 64'd0;
+      valu_busy_cycles_q         <= 64'd0;
+      vlsu_valu_overlap_cycles_q <= 64'd0;
+    end else begin
+      if (perf_issue_stall)       cvxif_issue_stall_cycles_q <= cvxif_issue_stall_cycles_q + 64'd1;
+      if (vlsu_busy)              vlsu_busy_cycles_q         <= vlsu_busy_cycles_q         + 64'd1;
+      if (valu_busy)              valu_busy_cycles_q         <= valu_busy_cycles_q         + 64'd1;
+      if (vlsu_busy && valu_busy) vlsu_valu_overlap_cycles_q <= vlsu_valu_overlap_cycles_q + 64'd1;
+    end
+  end
+
+  final begin
+    $display("[vpu_perf] cvxif_issue_stall_cycles=%0d vlsu_busy_cycles=%0d valu_busy_cycles=%0d vlsu_valu_overlap_cycles=%0d",
+             cvxif_issue_stall_cycles_q, vlsu_busy_cycles_q, valu_busy_cycles_q, vlsu_valu_overlap_cycles_q);
+  end
+`endif
 
 endmodule

@@ -133,6 +133,7 @@ ${CVA6_REPO_DIR}/core/vlsu/vpu_pkg.sv
 ${CVA6_REPO_DIR}/core/vlsu/vpu_vrf.sv
 ${CVA6_REPO_DIR}/core/vlsu/vpu_sequencer.sv
 ${CVA6_REPO_DIR}/core/vlsu/vlsu_core.sv
+${CVA6_REPO_DIR}/core/vlsu/vpu_valu_behav.sv
 ${CVA6_REPO_DIR}/core/vlsu/vlsu_top.sv
 ${CVA6_REPO_DIR}/core/cvxif_example/instr_decoder.sv
 ${CVA6_REPO_DIR}/core/cvxif_example/compressed_instr_decoder.sv

@@ -67,21 +67,39 @@ package vpu_pkg;
     logic [7:0]               xif_id;         // CV-X-IF transaction ID
   } vlsu_uop_t;
 
-  // Skeleton micro-op for future Vector ALU (VALU) dispatch from vpu_sequencer
+  // Behavioral Vector ALU operation & source mode enums (Phase 3A)
+  typedef enum logic [3:0] {
+    VALU_ADD  = 4'd0,
+    VALU_SUB  = 4'd1,
+    VALU_MUL  = 4'd2,
+    VALU_MACC = 4'd3,
+    VALU_SRL  = 4'd4,
+    VALU_SLL  = 4'd5,
+    VALU_AND  = 4'd6,
+    VALU_OR   = 4'd7,
+    VALU_MV   = 4'd8
+  } valu_op_e;
+
+  typedef enum logic [1:0] {
+    VALU_SRC_VV = 2'd0,
+    VALU_SRC_VX = 2'd1,
+    VALU_SRC_VI = 2'd2
+  } valu_src_e;
+
+  // Decoded micro-op for Vector ALU (VALU) dispatch from vpu_sequencer
   typedef struct packed {
-    logic [5:0]               funct6;
-    logic [2:0]               funct3;
-    logic                     vm;
+    valu_op_e                 op;
+    valu_src_e                src_mode;
+    eew_e                     sew;
+    logic [3:0]               nregs;       // 1, 2, 4, or 8
+    logic                     vm;          // 1 = unmasked, 0 = masked by v0.t
     logic [4:0]               vd;
     logic [4:0]               vs1;
     logic [4:0]               vs2;
+    logic [4:0]               imm5;        // raw 5-bit immediate (simm5 or uimm5)
     logic [63:0]              rs1_data;
-    logic [2:0]               vsew;
-    logic [2:0]               vlmul;
     logic [VL_W-1:0]          vl;
     logic [VL_W-1:0]          vstart;
-    logic [NUM_VREGS-1:0]     vreg_wr_mask;
-    logic [NUM_VREGS-1:0]     vreg_rd_mask;
     logic [VLSU_CMD_ID_W-1:0] cmd_id;
     logic [7:0]               xif_id;
   } valu_uop_t;

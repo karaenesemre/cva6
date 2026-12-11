@@ -55,6 +55,7 @@ module vlsu_core
     output logic                            vlsu_ff_exc_o,
     output logic                            vlsu_st_done_valid_o,
     output logic [VLSU_CMD_ID_W-1:0]        vlsu_st_done_cmd_id_o,
+    output logic                            vlsu_busy_o,
 
     // Shared VRF byte-granular scatter write ports (EARTH fan-out)
     output logic [VLSU_WR_PORTS-1:0]        vrf_wr_en_o,
@@ -208,6 +209,22 @@ module vlsu_core
   cq_entry_t    cq_q [CQ_DEPTH];
   sq_entry_t    sq_q [SQ_DEPTH];
   st_inflight_t st_inflight_q [ST_MAX_INFLIGHT];
+
+  always_comb begin
+    vlsu_busy_o = 1'b0;
+    for (int i = 0; i < IQ_DEPTH; i++) begin
+      if (iq_q[i].valid && !iq_q[i].killed) vlsu_busy_o = 1'b1;
+    end
+    for (int s = 0; s < SQ_DEPTH; s++) begin
+      if (sq_q[s].valid && !sq_q[s].killed) vlsu_busy_o = 1'b1;
+    end
+    for (int c = 0; c < CQ_DEPTH; c++) begin
+      if (cq_q[c].state != CQ_FREE) vlsu_busy_o = 1'b1;
+    end
+    for (int t = 0; t < ST_MAX_INFLIGHT; t++) begin
+      if (st_inflight_q[t].valid) vlsu_busy_o = 1'b1;
+    end
+  end
 
   logic [1:0]        rr_iq_ptr_q;
   logic [1:0]        sq_alloc_ptr_q;
