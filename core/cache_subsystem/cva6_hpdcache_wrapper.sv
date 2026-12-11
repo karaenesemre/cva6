@@ -115,10 +115,12 @@ module cva6_hpdcache_wrapper
     // VLSU direct physically-indexed requester port - VLSU
     input  logic                             vlsu_dcache_req_valid_i,
     output logic                             vlsu_dcache_req_ready_o,
+    input  logic                             vlsu_dcache_req_we_i,
     input  logic [CVA6Cfg.PLEN-1:0]          vlsu_dcache_req_paddr_i,
     input  logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_req_tid_i,
     input  logic [2:0]                       vlsu_dcache_req_size_i,
     input  logic [CVA6Cfg.XLEN/8-1:0]        vlsu_dcache_req_be_i,
+    input  logic [CVA6Cfg.XLEN-1:0]          vlsu_dcache_req_wdata_i,
     input  logic                             vlsu_dcache_req_cacheable_i,
     input  logic                             vlsu_dcache_req_bufferable_i,
     output logic                             vlsu_dcache_rsp_valid_o,
@@ -481,8 +483,10 @@ module cva6_hpdcache_wrapper
     dcache_req[VLSU_INDEX]                        = '0;
     dcache_req[VLSU_INDEX].addr_offset            = vlsu_dcache_req_paddr_i[HPDcacheCfg.reqOffsetWidth-1:0];
     dcache_req[VLSU_INDEX].addr_tag               = vlsu_dcache_req_paddr_i[HPDcacheCfg.u.paWidth-1:HPDcacheCfg.reqOffsetWidth];
-    dcache_req[VLSU_INDEX].wdata                  = '0;
-    dcache_req[VLSU_INDEX].op                     = hpdcache_pkg::HPDCACHE_REQ_LOAD;
+    dcache_req[VLSU_INDEX].wdata                  = vlsu_dcache_req_wdata_i;
+    dcache_req[VLSU_INDEX].op                     = vlsu_dcache_req_we_i
+                                                    ? hpdcache_pkg::HPDCACHE_REQ_STORE
+                                                    : hpdcache_pkg::HPDCACHE_REQ_LOAD;
     dcache_req[VLSU_INDEX].be                     = vlsu_dcache_req_be_i;
     dcache_req[VLSU_INDEX].size                   = vlsu_dcache_req_size_i;
     dcache_req[VLSU_INDEX].sid                    = hpdcache_req_sid_t'(VLSU_INDEX);
