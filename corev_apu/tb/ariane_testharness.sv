@@ -36,6 +36,7 @@ module ariane_testharness #(
   parameter bit          StallRandomInput  = 1'b0,
   parameter bit          ENABLE_COALESCE      = 1'b0,
   parameter int unsigned WATCHDOG_CYCLES      = 3,
+  parameter int unsigned AW_WATCHDOG_CYCLES   = 18,
   parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
   parameter int unsigned VLSU_COALESCE_WAIT   = 4
 ) (
@@ -676,12 +677,18 @@ module ariane_testharness #(
   logic [63:0] axi_merger_slv_ar_cnt;
   logic [63:0] axi_merger_mst_ar_cnt;
   logic [63:0] axi_merger_merged_ar_cnt;
+  logic [63:0] axi_merger_slv_aw_cnt;
+  logic [63:0] axi_merger_mst_aw_cnt;
+  logic [63:0] axi_merger_merged_aw_cnt;
 
   axi_burst_merger #(
     .ENABLE_COALESCE        ( ENABLE_COALESCE    ),
     .WATCHDOG_CYCLES        ( WATCHDOG_CYCLES    ),
+    .AW_WATCHDOG_CYCLES     ( AW_WATCHDOG_CYCLES ),
     .ARID_COALESCE_MASK     ( 6'b10_0000         ),
     .ARID_COALESCE_MATCH    ( 6'b10_0000         ),
+    .AWID_COALESCE_MASK     ( 6'b10_0000         ),
+    .AWID_COALESCE_MATCH    ( 6'b10_0000         ),
     .REQUIRE_FULL_CACHEABLE ( 1'b1               ),
     .axi_req_t              ( ariane_axi::req_t  ),
     .axi_resp_t             ( ariane_axi::resp_t )
@@ -694,7 +701,10 @@ module ariane_testharness #(
     .mst_resp_i      ( axi_merged_resp          ),
     .slv_ar_cnt_o    ( axi_merger_slv_ar_cnt    ),
     .mst_ar_cnt_o    ( axi_merger_mst_ar_cnt    ),
-    .merged_ar_cnt_o ( axi_merger_merged_ar_cnt )
+    .merged_ar_cnt_o ( axi_merger_merged_ar_cnt ),
+    .slv_aw_cnt_o    ( axi_merger_slv_aw_cnt    ),
+    .mst_aw_cnt_o    ( axi_merger_mst_aw_cnt    ),
+    .merged_aw_cnt_o ( axi_merger_merged_aw_cnt )
   );
 
   `AXI_ASSIGN_FROM_REQ(slave[0], axi_merged_req)
