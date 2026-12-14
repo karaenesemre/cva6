@@ -148,3 +148,35 @@ bench_rvv_transpose,VLSU-Only,1,0,40,34530,34520,17868,1.9319,0.11,3297,13584,32
 bench_rvv_transpose,AXI-Only,0,1,40,32831,32821,17868,1.8369,5.29,3545,14096,32,28,1024,1024,0,1024,2947,129,900,133,3847,262,14.66,896,128,896,128,323,323,0,132,76,56,0
 bench_rvv_transpose,Full 3-Tier,1,1,40,32768,32758,17868,1.8333,5.50,3502,14044,32,32,1024,471,553,1024,2394,129,900,133,3294,262,14.66,343,128,896,128,323,323,0,132,76,56,0
 ```
+
+---
+
+## 6. Verification & Fresh-Clone Setup
+
+### 6.1 Submodule Patch Requirement (`hpdcache` Bufferable Attribute)
+
+Reproducing the `AWCACHE = 4'b1111` AXI4 writeback burst-merging setup on a fresh clone of `feat/vlsu-axi-coalescer` requires the tracked submodule patch `verif/patches/hpdcache-bufferable-attribute.patch` (registered in `flows/repo_config/dependencies.yml`):
+
+```bash
+# Preferred (applies all dependency patches automatically):
+./cook.py git-dependencies
+
+# Or apply the hpdcache patch directly on a fresh submodule checkout:
+git -C core/cache_subsystem/hpdcache apply ../../verif/patches/hpdcache-bufferable-attribute.patch
+```
+
+**Why it is required:** Upstream HPDcache carries only the `cacheable` bit into its AXI adapters. This patch propagates the `bufferable` PMA attribute across HPDcache's request/write-buffer interfaces so cacheable writebacks emit `AWCACHE = 4'b1111` (bufferable, cacheable, read/write allocate), enabling `axi_burst_merger` to legally coalesce adjacent writeback bursts.
+
+### 6.2 32-Run VLSU Stress Suite (`S1–S8`) & RVV 1.0 Section 5.3 Fix
+
+- **Harness & Golden Model (`verif/tb/vlsu_stress/`):** Standalone Verilator testbench (`tb_vlsu_stress_wrap.sv`, `tb_vlsu_stress.cpp`, `run_vlsu_stress.py`) checked bit-exactly against an independent pure-Python RVV 1.0 reference model (`rvv_golden_model.py`) over all 32 VRF registers (including tail elements) and full memory buffers with 64 B pre/post guard bytes (negative self-check verified).
+- **Stress Matrix — 32 / 32 PASS (`S1–S8` × 4 seeds):** Zero-gap dependent vector sequences run under 4 deterministic randomized memory backpressure/latency seeds (`seed101_uni1to25_bp35`, `seed202_bimodal_bp50`, `seed303_inverted_bp40`, `seed404_bimodal_defcom`; 1–25 cycle variable latencies plus deferred CV-X-IF commit):
+  - `S1` Unaligned memory aliasing + RMW chaining (`vse32` → overlapping `vle32` → `vmacc.vv`).
+  - `S2` `LMUL=4` → `LMUL=2` sub-register overlap (`v4..v7` / `v6..v7`).
+  - `S3` Tail-undisturbed (`tu`) preservation & `vl=0` invalid-address safety.
+  - `S4` WAW race (slow negative odd-strided `vlse32` vs. fast `vmv.v.i`).
+  - `S5` 64 B guard-byte & full-VRF state integrity.
+  - `S6` Deep torture edge cases (segmented, indexed, strided, and unaligned mixes).
+  - `S7` **RVV 1.0 Section 5.3 `vd == v0` Decode Fix:** Removed the non-compliant `(nregs == 1)` exemption in `core/vlsu/vpu_sequencer.sv` (`mask_overlap_ok`, `idx_mask_overlap_ok`, `valu_mask_ok`) so masked `vd == v0` loads and VALU ops (`vle32.v`/`vlse32.v`/`vadd.vv` with `v0.t`) are rejected with `cvxif_resp.issue_resp.accept == 0` (`ILLEGAL_INSTR`), leaving `v0` and memory untouched.
+  - `S8` **Legal Zero-Gap `v0` Mask Hazards:** Verified mask WAR (`vle32`/`vlse32`/`vse32` masked → `vmv.v.i v0` and local 1-cycle `vmv.s.x v0`) and mask RAW (slow `vle32`/`vlse32` to `v0` → masked load/store/VALU), backed by a full live-mask scoreboard audit of `vpu_sequencer.sv`.
+- **Full-CVA6 Regression Gate:** **20 / 20 PASS** across the 10-test CV-X-IF regression suite (`ENABLE_VLSU_COALESCE=0` and `1`), **0 Verilator `-Wall` warnings** in `core/vlsu/`, and **zero cycle regressions** on `bench_rvv_iaxpy` (`Full 3-Tier`: `15,124` cycles at `+dram_latency=0`, `35,925` cycles at `+dram_latency=40`).
