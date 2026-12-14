@@ -707,8 +707,201 @@ module ariane_testharness #(
     .merged_aw_cnt_o ( axi_merger_merged_aw_cnt )
   );
 
-  `AXI_ASSIGN_FROM_REQ(slave[0], axi_merged_req)
-  `AXI_ASSIGN_TO_RESP(axi_merged_resp, slave[0])
+  // ---------------------------------------------------------------------------
+  // Configurable Behavioral AXI4 Main-Memory Latency Model (+dram_latency=<N>)
+  // ---------------------------------------------------------------------------
+  // Inserted between i_axi_burst_merger (axi_merged_req/resp) and slave[0].
+  //   - dram_latency == 0: 0-cycle combinational bypass (bit-identical behavior).
+  //   - dram_latency  > 0: pipelined multi-ID per-transaction DDR latency model:
+  //       * AR/R path: accepts pipelined multi-ID AR requests up to R-FIFO beat
+  //         credit capacity, drains SRAM R beats immediately into r_fifo_q
+  //         (preserving multi-ID ordering & RLAST with zero WAR/RAW hazards),
+  //         and delays beat 0 of each burst by dram_latency cycles while
+  //         streaming subsequent beats back-to-back at 1 beat/cycle.
+  //       * AW/W/B path: drains SRAM B responses into b_fifo_q and delays each
+  //         B delivery by dram_latency cycles per write burst.
+  int unsigned dram_latency;
+  initial begin
+    if (!$value$plusargs("dram_latency=%d", dram_latency)) dram_latency = 0;
+  end
+
+  ariane_axi::req_t  axi_dram_req;
+  ariane_axi::resp_t axi_dram_resp;
+
+  localparam int unsigned DRAM_LAT_R_DEPTH = 256;
+  localparam int unsigned DRAM_LAT_R_PTR_W = $clog2(DRAM_LAT_R_DEPTH);
+  localparam int unsigned DRAM_LAT_B_DEPTH = 32;
+  localparam int unsigned DRAM_LAT_B_PTR_W = $clog2(DRAM_LAT_B_DEPTH);
+
+  ariane_axi::r_chan_t         dram_lat_r_fifo_q [DRAM_LAT_R_DEPTH];
+  logic [DRAM_LAT_R_PTR_W-1:0] dram_lat_r_wptr_q;
+  logic [DRAM_LAT_R_PTR_W-1:0] dram_lat_r_rptr_q;
+  logic [DRAM_LAT_R_PTR_W:0]   dram_lat_r_cnt_q;
+  logic [DRAM_LAT_R_PTR_W:0]   dram_lat_r_credits_q;
+  logic                        dram_lat_r_active_q;
+  logic [31:0]                 dram_lat_r_delay_q;
+
+  ariane_axi::b_chan_t         dram_lat_b_fifo_q [DRAM_LAT_B_DEPTH];
+  logic [DRAM_LAT_B_PTR_W-1:0] dram_lat_b_wptr_q;
+  logic [DRAM_LAT_B_PTR_W-1:0] dram_lat_b_rptr_q;
+  logic [DRAM_LAT_B_PTR_W:0]   dram_lat_b_cnt_q;
+  logic [DRAM_LAT_B_PTR_W:0]   dram_lat_b_credits_q;
+  logic [31:0]                 dram_lat_b_delay_q;
+
+  logic [DRAM_LAT_R_PTR_W:0]   dram_lat_ar_beats;
+  logic                        dram_lat_r_can_accept_ar;
+  logic                        dram_lat_b_can_accept_aw;
+  logic                        dram_lat_r_fifo_empty;
+  logic                        dram_lat_b_fifo_empty;
+  logic                        dram_lat_r_release;
+  logic                        dram_lat_b_release;
+  logic                        dram_lat_ar_hs;
+  logic                        dram_lat_aw_hs;
+  logic                        dram_lat_r_push;
+  logic                        dram_lat_r_pop;
+  logic                        dram_lat_b_push;
+  logic                        dram_lat_b_pop;
+
+  assign dram_lat_ar_beats        = (DRAM_LAT_R_PTR_W+1)'({1'b0, axi_merged_req.ar.len}) + (DRAM_LAT_R_PTR_W+1)'(1);
+  assign dram_lat_r_can_accept_ar = ({1'b0, dram_lat_r_credits_q} + {1'b0, dram_lat_ar_beats}) <= (DRAM_LAT_R_PTR_W+2)'(DRAM_LAT_R_DEPTH);
+  assign dram_lat_b_can_accept_aw = (dram_lat_b_credits_q < (DRAM_LAT_B_PTR_W+1)'(DRAM_LAT_B_DEPTH));
+
+  assign dram_lat_r_fifo_empty = (dram_lat_r_cnt_q == '0);
+  assign dram_lat_b_fifo_empty = (dram_lat_b_cnt_q == '0);
+
+  assign dram_lat_r_release = !dram_lat_r_fifo_empty &&
+                              (dram_lat_r_active_q || (dram_lat_r_delay_q >= (dram_latency - 32'd1)));
+  assign dram_lat_b_release = !dram_lat_b_fifo_empty &&
+                              (dram_lat_b_delay_q >= (dram_latency - 32'd1));
+
+  always_comb begin
+    if (dram_latency == 0) begin
+      // 0-cycle combinational pass-through
+      axi_dram_req    = axi_merged_req;
+      axi_merged_resp = axi_dram_resp;
+    end else begin
+      axi_dram_req    = axi_merged_req;
+      axi_merged_resp = axi_dram_resp;
+
+      // AR channel: credit-gated pass-through so r_fifo_q can never overflow
+      if (!dram_lat_r_can_accept_ar) begin
+        axi_dram_req.ar_valid    = 1'b0;
+        axi_merged_resp.ar_ready = 1'b0;
+      end
+
+      // AW channel: credit-gated pass-through so b_fifo_q can never overflow
+      if (!dram_lat_b_can_accept_aw) begin
+        axi_dram_req.aw_valid    = 1'b0;
+        axi_merged_resp.aw_ready = 1'b0;
+      end
+
+      // R channel: drain SRAM beats immediately into r_fifo_q; release beat 0
+      // after dram_latency cycles and stream remaining beats through RLAST
+      axi_dram_req.r_ready    = 1'b1;
+      axi_merged_resp.r_valid = dram_lat_r_release;
+      axi_merged_resp.r       = dram_lat_r_fifo_q[dram_lat_r_rptr_q];
+
+      // B channel: drain SRAM B responses immediately into b_fifo_q; release
+      // each B after dram_latency cycles
+      axi_dram_req.b_ready    = 1'b1;
+      axi_merged_resp.b_valid = dram_lat_b_release;
+      axi_merged_resp.b       = dram_lat_b_fifo_q[dram_lat_b_rptr_q];
+    end
+  end
+
+  assign dram_lat_ar_hs  = (dram_latency != 0) && axi_dram_req.ar_valid && axi_dram_resp.ar_ready;
+  assign dram_lat_aw_hs  = (dram_latency != 0) && axi_dram_req.aw_valid && axi_dram_resp.aw_ready;
+  assign dram_lat_r_push = (dram_latency != 0) && axi_dram_resp.r_valid && axi_dram_req.r_ready;
+  assign dram_lat_r_pop  = (dram_latency != 0) && axi_merged_resp.r_valid && axi_merged_req.r_ready;
+  assign dram_lat_b_push = (dram_latency != 0) && axi_dram_resp.b_valid && axi_dram_req.b_ready;
+  assign dram_lat_b_pop  = (dram_latency != 0) && axi_merged_resp.b_valid && axi_merged_req.b_ready;
+
+  always_ff @(posedge clk_i or negedge ndmreset_n) begin : p_dram_latency_shim
+    if (!ndmreset_n) begin
+      dram_lat_r_wptr_q    <= '0;
+      dram_lat_r_rptr_q    <= '0;
+      dram_lat_r_cnt_q     <= '0;
+      dram_lat_r_credits_q <= '0;
+      dram_lat_r_active_q  <= 1'b0;
+      dram_lat_r_delay_q   <= 32'd0;
+      dram_lat_b_wptr_q    <= '0;
+      dram_lat_b_rptr_q    <= '0;
+      dram_lat_b_cnt_q     <= '0;
+      dram_lat_b_credits_q <= '0;
+      dram_lat_b_delay_q   <= 32'd0;
+      for (int unsigned i = 0; i < DRAM_LAT_R_DEPTH; i++) begin
+        dram_lat_r_fifo_q[i] <= '0;
+      end
+      for (int unsigned i = 0; i < DRAM_LAT_B_DEPTH; i++) begin
+        dram_lat_b_fifo_q[i] <= '0;
+      end
+    end else if (dram_latency != 0) begin
+      // R-beat FIFO push / pop & credit tracking
+      if (dram_lat_r_push) begin
+        dram_lat_r_fifo_q[dram_lat_r_wptr_q] <= axi_dram_resp.r;
+        dram_lat_r_wptr_q                    <= dram_lat_r_wptr_q + DRAM_LAT_R_PTR_W'(1);
+      end
+      if (dram_lat_r_pop) begin
+        dram_lat_r_rptr_q <= dram_lat_r_rptr_q + DRAM_LAT_R_PTR_W'(1);
+      end
+      unique case ({dram_lat_r_push, dram_lat_r_pop})
+        2'b10:   dram_lat_r_cnt_q <= dram_lat_r_cnt_q + (DRAM_LAT_R_PTR_W+1)'(1);
+        2'b01:   dram_lat_r_cnt_q <= dram_lat_r_cnt_q - (DRAM_LAT_R_PTR_W+1)'(1);
+        default: ;
+      endcase
+      dram_lat_r_credits_q <= dram_lat_r_credits_q
+                            + (dram_lat_ar_hs ? dram_lat_ar_beats : '0)
+                            - (dram_lat_r_pop ? (DRAM_LAT_R_PTR_W+1)'(1) : '0);
+
+      // Read burst per-transaction latency FSM
+      if (!dram_lat_r_active_q) begin
+        if (dram_lat_r_pop) begin
+          dram_lat_r_delay_q  <= 32'd0;
+          dram_lat_r_active_q <= !dram_lat_r_fifo_q[dram_lat_r_rptr_q].last;
+        end else if (!dram_lat_r_fifo_empty && (dram_lat_r_delay_q < (dram_latency - 32'd1))) begin
+          dram_lat_r_delay_q <= dram_lat_r_delay_q + 32'd1;
+        end
+      end else begin
+        if (dram_lat_r_pop && dram_lat_r_fifo_q[dram_lat_r_rptr_q].last) begin
+          dram_lat_r_active_q <= 1'b0;
+          dram_lat_r_delay_q  <= 32'd0;
+        end
+      end
+
+      // B-response FIFO push / pop & credit tracking
+      if (dram_lat_b_push) begin
+        dram_lat_b_fifo_q[dram_lat_b_wptr_q] <= axi_dram_resp.b;
+        dram_lat_b_wptr_q                    <= dram_lat_b_wptr_q + DRAM_LAT_B_PTR_W'(1);
+      end
+      if (dram_lat_b_pop) begin
+        dram_lat_b_rptr_q <= dram_lat_b_rptr_q + DRAM_LAT_B_PTR_W'(1);
+      end
+      unique case ({dram_lat_b_push, dram_lat_b_pop})
+        2'b10:   dram_lat_b_cnt_q <= dram_lat_b_cnt_q + (DRAM_LAT_B_PTR_W+1)'(1);
+        2'b01:   dram_lat_b_cnt_q <= dram_lat_b_cnt_q - (DRAM_LAT_B_PTR_W+1)'(1);
+        default: ;
+      endcase
+      dram_lat_b_credits_q <= dram_lat_b_credits_q
+                            + (dram_lat_aw_hs ? (DRAM_LAT_B_PTR_W+1)'(1) : '0)
+                            - (dram_lat_b_pop ? (DRAM_LAT_B_PTR_W+1)'(1) : '0);
+
+      // Write B-response per-transaction latency counter
+      if (dram_lat_b_pop) begin
+        dram_lat_b_delay_q <= 32'd0;
+      end else if (!dram_lat_b_fifo_empty && (dram_lat_b_delay_q < (dram_latency - 32'd1))) begin
+        dram_lat_b_delay_q <= dram_lat_b_delay_q + 32'd1;
+      end
+    end
+  end
+
+  // pragma translate_off
+  final begin
+    $display("[dram_latency] dram_latency=%0d", dram_latency);
+  end
+  // pragma translate_on
+
+  `AXI_ASSIGN_FROM_REQ(slave[0], axi_dram_req)
+  `AXI_ASSIGN_TO_RESP(axi_dram_resp, slave[0])
 
   // -------------
   // Simulation Helper Functions

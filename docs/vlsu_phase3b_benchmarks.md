@@ -79,3 +79,69 @@ bench_rvv_transpose,VLSU-Only,1,0,19461,19451,17867,1.0887,2.03,1241,4048,32,32,
 bench_rvv_transpose,AXI-Only,0,1,20383,20373,17867,1.1403,-2.59,1494,4924,32,24,1024,1024,0,1024,323,323,0,132,70,62,0
 bench_rvv_transpose,Full 3-Tier,1,1,19996,19986,17867,1.1186,-0.70,1133,4560,32,32,1024,477,547,1024,323,323,0,132,70,62,0
 ```
+
+---
+
+## 5. Realistic DRAM Latency Sweep (`+dram_latency=40`)
+
+- **Latency Model:** Configurable behavioral AXI4 main-memory latency shim in `corev_apu/tb/ariane_testharness.sv` between `i_axi_burst_merger` (`axi_merged_req`/`axi_merged_resp`) and `slave[0]`, controlled via `+dram_latency=<cycles>` (default `0` = 0-cycle combinational bypass).
+  - Pipelined multi-ID AR/AW acceptance via credit-gated R-beat (`256`-beat) and B-response (`32`-entry) delay FIFOs preserving exact ID ordering, `RLAST`, and RAW/WAR safety.
+  - Per-transaction DDR row/CAS latency: delays beat 0 of each read burst by `dram_latency` cycles while streaming consecutive beats of a burst back-to-back at 1 beat/cycle through `RLAST`, and delays each write `B` response by `dram_latency` cycles per write burst.
+- **`+dram_latency=0` Sanity Check (`bench_rvv_iaxpy`, `Full 3-Tier`):** Default (no plusarg) and `+dram_latency=0` produce bit-identical results (`tohost = 0`, `vlsu_busy = 6,056`, `issue_stall = 528`, `l1d_req = 2048 -> 1046`, `slv_ar = 577 -> 514 (63 merged)`, `slv_aw = 260 -> 134 (126 merged)`, `15,124` cycles / `6,584` instret with Debian `riscv64-unknown-elf-gcc 13.2.0` vs `15,128` cycles / `6,583` instret in the original GCC build).
+- **Verification Verdict (`+dram_latency=40`):** **16 / 16 PASS (`tohost = 0`)**
+
+### 5.1 2×2 Configuration Matrix (`+dram_latency=40`)
+
+*(Speedup vs Base = `(Baseline_Cycles / Config_Cycles - 1) × 100%`; VLSU→3-Tier Δ = `(VLSU-Only_Cycles / Full_3-Tier_Cycles - 1) × 100%`.)*
+
+| Benchmark | Config | Cycles | Speedup vs Base | VLSU→3-Tier Δ | CPI | Issue Stall | VLSU Busy | VLSU∩VALU Overlap | L1D Load Req (`elem -> l1d`, Red.) | AXI AR (`slv -> mst`, Merged) | AXI AW (`slv -> mst`, Merged) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | :---: |
+| `bench_rvv_iaxpy` | Baseline | 39,674 | +0.00% | — | 6.0243 | 2,265 | 22,123 | 62 / 64 | 2048 → 2048 (-0.0%) | 577 → 577 (-0.0%) | 260 → 260 (-0.0%) |
+| `bench_rvv_iaxpy` | VLSU-Only | 39,200 | +1.21% | ref | 5.9523 | 2,159 | 21,649 | 62 / 64 | **2048 → 1024 (-50.0%)** | 577 → 577 (-0.0%) | 260 → 260 (-0.0%) |
+| `bench_rvv_iaxpy` | AXI-Only | 37,821 | +4.90% | — | 5.7429 | 2,231 | 21,651 | 62 / 64 | 2048 → 2048 (-0.0%) | 577 → 562 (-2.6%) | **260 → 225 (-13.5%)** |
+| `bench_rvv_iaxpy` | Full 3-Tier | **35,925** | **+10.44%** | **+9.12%** | **5.4549** | **2,040** | **19,755** | 62 / 64 | **2048 → 1024 (-50.0%)** | **577 → 527 (-8.7%)** | **260 → 225 (-13.5%)** |
+| `bench_rvv_rgb2gray` | Baseline | 18,410 | +0.00% | — | 2.0499 | 1,407 | 8,259 | 43 / 48 | 1536 → 1536 (-0.0%) | 200 → 200 (-0.0%) | 36 → 36 (-0.0%) |
+| `bench_rvv_rgb2gray` | VLSU-Only | 16,307 | +12.90% | ref | 1.8156 | 1,149 | 6,126 | 31 / 48 | **1536 → 192 (-87.5%)** | 200 → 200 (-0.0%) | 36 → 36 (-0.0%) |
+| `bench_rvv_rgb2gray` | AXI-Only | 18,207 | +1.11% | — | 2.0273 | 1,435 | 8,595 | 43 / 48 | 1536 → 1536 (-0.0%) | 200 → 200 (-0.0%) | **36 → 22 (-38.9%)** |
+| `bench_rvv_rgb2gray` | Full 3-Tier | **15,311** | **+20.24%** | **+6.51%** | **1.7047** | **1,113** | **5,659** | 25 / 48 | **1536 → 192 (-87.5%)** | **200 → 187 (-6.5%)** | **36 → 22 (-38.9%)** |
+| `bench_rvv_sparse_gcs` | Baseline | 37,481 | +0.00% | — | 4.3939 | 22,654 | 22,860 | 39 / 64 | 1536 → 1536 (-0.0%) | 578 → 578 (-0.0%) | 132 → 132 (-0.0%) |
+| `bench_rvv_sparse_gcs` | VLSU-Only | 37,374 | +0.29% | ref | 4.3813 | **22,454** | 22,787 | **60 / 64** | **1536 → 768 (-50.0%)** | 578 → 578 (-0.0%) | 132 → 132 (-0.0%) |
+| `bench_rvv_sparse_gcs` | AXI-Only | 35,781 | +4.75% | — | 4.1945 | 23,172 | 23,378 | 39 / 64 | 1536 → 1536 (-0.0%) | 578 → 577 (-0.2%) | **132 → 76 (-42.4%)** |
+| `bench_rvv_sparse_gcs` | Full 3-Tier | **35,148** | **+6.64%** | **+6.33%** | **4.1203** | 22,526 | **22,780** | **60 / 64** | **1536 → 768 (-50.0%)** | **578 → 565 (-2.2%)** | **132 → 76 (-42.4%)** |
+| `bench_rvv_transpose` | Baseline | 34,569 | +0.00% | — | 1.9341 | 3,315 | 13,614 | 29 / 32 | 1024 → 1024 (-0.0%) | 323 → 323 (-0.0%) | 132 → 132 (-0.0%) |
+| `bench_rvv_transpose` | VLSU-Only | 34,530 | +0.11% | ref | 1.9319 | **3,297** | **13,584** | **32 / 32** | 1024 → 472 (-53.9%) | 323 → 323 (-0.0%) | 132 → 132 (-0.0%) |
+| `bench_rvv_transpose` | AXI-Only | 32,831 | +5.29% | — | 1.8369 | 3,545 | 14,096 | 28 / 32 | 1024 → 1024 (-0.0%) | 323 → 323 (-0.0%) | **132 → 76 (-42.4%)** |
+| `bench_rvv_transpose` | Full 3-Tier | **32,768** | **+5.50%** | **+5.38%** | **1.8333** | 3,502 | 14,044 | **32 / 32** | **1024 → 471 (-54.0%)** | 323 → 323 (-0.0%) | **132 → 76 (-42.4%)** |
+
+### 5.2 Key Architectural Takeaways (`+dram_latency=40`)
+
+1. **Full 3-Tier Wins All 4 Workloads Under Realistic DRAM Latency:**
+   - Whereas 0-latency SRAM penalized `WATCHDOG_CYCLES=3` (making `Full 3-Tier` 0.9%–5.4% slower than `VLSU-Only`), at `+dram_latency=40` **`Full 3-Tier` beats `Baseline` by +5.50% to +20.24%** and **beats `VLSU-Only` by +5.38% to +9.12%** on every benchmark.
+2. **Super-Additive Cross-Tier Synergy:**
+   - On 3 of 4 workloads, `Full 3-Tier` outperforms the sum of `VLSU-Only` and `AXI-Only` speedups (`iaxpy`: **+10.44%** vs `1.21% + 4.90%`; `rgb2gray`: **+20.24%** vs `12.90% + 1.11%`; `sparse_gcs`: **+6.64%** vs `0.29% + 4.75%`) because VLSU coalescing multiplies AXI4 AR burst merging by **3.3× to 13×** (`15 → 50`, `0 → 13`, `1 → 13`), converting each merged AR into a full ~40-cycle DRAM row/CAS savings.
+3. **Peak VLSU Coalescing Efficiency Under Memory Pressure:**
+   - Longer DRAM stall windows allow VLSU's 14-entry Load CQ to achieve the exact theoretical maximum L1D load reduction on `iaxpy` (**-50.0%**, `2048 → 1024`), `rgb2gray` (**-87.5%**, `1536 → 192`), and `sparse_gcs` (**-50.0%**, `1536 → 768`).
+4. **WBUF Credit Pacing vs `AW_WATCHDOG_CYCLES=18`:**
+   - Under 40-cycle write `B` latency, HPDcache's 7-entry write buffer occasionally frees single slots faster than `AW_WATCHDOG_CYCLES=18 < 40`, moderating `iaxpy` AW merges from `126` (`0`-latency) to `35` (`-13.5%`), while `rgb2gray`, `sparse_gcs`, and `transpose` still merge **38.9%–42.4%** of writeback AWs.
+
+### 5.3 Raw CSV Summary (`+dram_latency=40`)
+
+```csv
+benchmark,config,enable_vlsu_coalesce,enable_axi_coalesce,dram_latency,total_cycles,active_cycles,instret,cpi,speedup_pct,issue_stall_cycles,vlsu_busy_cycles,valu_busy_cycles,overlap_cycles,elem_req,l1d_req,coalesced_cnt,store_req,slv_ar,mst_ar,merged_ar,slv_aw,mst_aw,merged_aw,tohost
+bench_rvv_iaxpy,Baseline,0,0,40,39674,39664,6584,6.0243,0.00,2265,22123,64,62,2048,2048,0,1024,577,577,0,260,260,0,0
+bench_rvv_iaxpy,VLSU-Only,1,0,40,39200,39190,6584,5.9523,1.21,2159,21649,64,62,2048,1024,1024,1024,577,577,0,260,260,0,0
+bench_rvv_iaxpy,AXI-Only,0,1,40,37821,37811,6584,5.7429,4.90,2231,21651,64,62,2048,2048,0,1024,577,562,15,260,225,35,0
+bench_rvv_iaxpy,Full 3-Tier,1,1,40,35925,35915,6584,5.4549,10.44,2040,19755,64,62,2048,1024,1024,1024,577,527,50,260,225,35,0
+bench_rvv_rgb2gray,Baseline,0,0,40,18410,18400,8976,2.0499,0.00,1407,8259,48,43,1536,1536,0,512,200,200,0,36,36,0,0
+bench_rvv_rgb2gray,VLSU-Only,1,0,40,16307,16297,8976,1.8156,12.90,1149,6126,48,31,1536,192,1344,512,200,200,0,36,36,0,0
+bench_rvv_rgb2gray,AXI-Only,0,1,40,18207,18197,8976,2.0273,1.11,1435,8595,48,43,1536,1536,0,512,200,200,0,36,22,14,0
+bench_rvv_rgb2gray,Full 3-Tier,1,1,40,15311,15301,8976,1.7047,20.24,1113,5659,48,25,1536,192,1344,512,200,187,13,36,22,14,0
+bench_rvv_sparse_gcs,Baseline,0,0,40,37481,37471,8528,4.3939,0.00,22654,22860,64,39,1536,1536,0,512,578,578,0,132,132,0,0
+bench_rvv_sparse_gcs,VLSU-Only,1,0,40,37374,37364,8528,4.3813,0.29,22454,22787,64,60,1536,768,768,512,578,578,0,132,132,0,0
+bench_rvv_sparse_gcs,AXI-Only,0,1,40,35781,35771,8528,4.1945,4.75,23172,23378,64,39,1536,1536,0,512,578,577,1,132,76,56,0
+bench_rvv_sparse_gcs,Full 3-Tier,1,1,40,35148,35138,8528,4.1203,6.64,22526,22780,64,60,1536,768,768,512,578,565,13,132,76,56,0
+bench_rvv_transpose,Baseline,0,0,40,34569,34559,17868,1.9341,0.00,3315,13614,32,29,1024,1024,0,1024,323,323,0,132,132,0,0
+bench_rvv_transpose,VLSU-Only,1,0,40,34530,34520,17868,1.9319,0.11,3297,13584,32,32,1024,472,552,1024,323,323,0,132,132,0,0
+bench_rvv_transpose,AXI-Only,0,1,40,32831,32821,17868,1.8369,5.29,3545,14096,32,28,1024,1024,0,1024,323,323,0,132,76,56,0
+bench_rvv_transpose,Full 3-Tier,1,1,40,32768,32758,17868,1.8333,5.50,3502,14044,32,32,1024,471,553,1024,323,323,0,132,76,56,0
+```
