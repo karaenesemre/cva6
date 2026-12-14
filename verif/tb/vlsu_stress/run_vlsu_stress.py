@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""
+End-to-end build & execution runner for the RVV 1.0 VLSU Stress Verification Suite.
+
+1. Compiles RVV 1.0 assembly stress tests with riscv64-unknown-elf-gcc (-march=rv64gcv).
+2. Runs the standalone pure-Python RVV 1.0 Golden Reference Model to generate
+   independent expected memory (including 64B pre/post guard bands) and full 32x64B VRF state.
+3. Verilates tb_vlsu_stress_wrap.sv + core/vlsu/* + core/cvxif_example/* (ZERO RTL edits).
+4. Executes every scenario across multiple deterministic memory-latency/backpressure seeds.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_DIR = SCRIPT_DIR.parents[2]
+TESTS_DIR = SCRIPT_DIR / "tests"
+BUILD_DIR = REPO_DIR / "build" / "vlsu_stress"
+
+sys.path.insert(0, str(SCRIPT_DIR))
+from rvv_golden_model import RVV10GoldenModel, parse_elf64_sections  # noqa: E402
+
+MEM_BASE = 0x80010000
+MEM_SIZE = 0x4000  # 16 KiB
+
+# Memory layout: 64-byte guard bands immediately before and after every data buffer
+DATA_BUFFERS = [
+    ("Buf_A", 0x0040, 0x0140),  # 256 B (Pre-guard: 0x0000..0x003F, Post-guard: 0x0140..0x017F)
+    ("Buf_B", 0x0180, 0x0280),  # 256 B (Pre-guard: 0x0140..0x017F, Post-guard: 0x0280..0x02BF)
+    ("Buf_C", 0x02C0, 0x03C0),  # 256 B (Pre-guard: 0x0280..0x02BF, Post-guard: 0x03C0..0x03FF)
+    ("Buf_D", 0x0400, 0x0600),  # 512 B (Pre-guard: 0x03C0..0x03FF, Post-guard: 0x0600..0x063F)
+    ("Buf_E", 0x0640, 0x0740),  # 256 B (Pre-guard: 0x0600..0x063F, Post-guard: 0x0740..0x077F)
+]
+
+TEST_LIST = [
+    ("S1_unaligned_alias_rmw", "t1_unaligned_alias_rmw.S"),
+    ("S2_lmul_subreg_overlap", "t2_lmul_subreg_overlap.S"),
+    ("S3_tu_and_vl0_safety", "t3_tu_and_vl0_safety.S"),
+    ("S4_waw_race", "t4_waw_race.S"),
+    ("S5_guard_fullstate_stress", "t5_guard_fullstate_stress.S"),
+    ("S6_deep_torture_edge_cases", "t6_deep_torture_edge_cases.S"),
+    ("S7_masked_v0_dest_hazard", "t7_masked_v0_dest_hazard.S"),
+    ("S8_legal_v0_mask_hazards", "t8_legal_v0_mask_hazards.S"),
+]
+
+# (seed, profile, commit_delay, label)
+SEED_CONFIGS = [
+    (101, 0, 0, "seed101_uni1to25_bp35"),
+    (202, 1, 0, "seed202_bimodal_bp50"),
+    (303, 2, 0, "seed303_inverted_bp40"),
+    (404, 1, 5, "seed404_bimodal_defcom"),
+]
+
+
+def make_initial_memory() -> bytes:
+    """Create 16 KiB initial memory with distinct non-zero 64B guard bands and data patterns."""
+    mem = bytearray(MEM_SIZE)
+    # Fill entire memory with unique non-zero guard-byte pattern first
+    for off in range(MEM_SIZE):
+        mem[off] = (0xA5 ^ ((off * 37 + 13) & 0xFF)) | 0x01
+    # Populate data buffers with deterministic non-zero pseudo-random bytes
+    for _name, start, end in DATA_BUFFERS:
+        for off in range(start, end):
+            val = ((off * 73 + 0x5B) ^ ((off >> 4) * 19)) & 0xFF
+            mem[off] = val if val != 0 else 0xC3
+    return bytes(mem)
+
+
+def run_cmd(cmd: List[str], cwd: Path = REPO_DIR) -> str:
+    res = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if res.returncode != 0:
+        print(f"COMMAND FAILED ({res.returncode}): {' '.join(cmd)}")
+        print(res.stdout)
+        sys.exit(res.returncode)
+    return res.stdout
+
+
+def assemble_and_disasm(asm_path: Path, out_dir: Path) -> Tuple[Path, Dict[int, str]]:
+    elf_path = out_dir / (asm_path.stem + ".elf")
+    run_cmd([
+        "riscv64-unknown-elf-gcc",
+        "-march=rv64imafdv",
+        "-mabi=lp64d",
+        "-nostdlib",
+        "-nostartfiles",
+        "-Wl,-Ttext=0x80000000",
+        "-o",
+        str(elf_path),
+        str(asm_path),
+    ])
+    dasm_out = run_cmd(["riscv64-unknown-elf-objdump", "-d", str(elf_path)])
+    disasm_map: Dict[int, str] = {}
+    line_re = re.compile(r"^\s*([0-9a-fA-F]+):\s+[0-9a-fA-F]+\s+(.+)$")
+    for line in dasm_out.splitlines():
+        m = line_re.match(line)
+        if m:
+            pc = int(m.group(1), 16)
+            mnemonic = " ".join(m.group(2).split())
+            disasm_map[pc] = mnemonic
+    return elf_path, disasm_map
+
+
+def build_verilator(build_dir: Path, rebuild: bool = False) -> Path:
+    obj_dir = build_dir / "obj_dir"
+    exe = obj_dir / "Vtb_vlsu_stress_wrap"
+    if exe.exists() and not rebuild:
+        return exe
+
+    sv_files = [
+        REPO_DIR / "core" / "cvxif_example" / "include" / "cvxif_instr_pkg.sv",
+        REPO_DIR / "core" / "cvxif_example" / "compressed_instr_decoder.sv",
+        REPO_DIR / "core" / "cvxif_example" / "instr_decoder.sv",
+        REPO_DIR / "core" / "cvxif_example" / "copro_alu.sv",
+        REPO_DIR / "core" / "cvxif_example" / "cvxif_example_coprocessor.sv",
+        REPO_DIR / "core" / "vlsu" / "vpu_pkg.sv",
+        REPO_DIR / "core" / "vlsu" / "vpu_vrf.sv",
+        REPO_DIR / "core" / "vlsu" / "vpu_valu_behav.sv",
+        REPO_DIR / "core" / "vlsu" / "vlsu_core.sv",
+        REPO_DIR / "core" / "vlsu" / "vpu_sequencer.sv",
+        REPO_DIR / "core" / "vlsu" / "vlsu_top.sv",
+        SCRIPT_DIR / "tb_vlsu_stress_wrap.sv",
+    ]
+    cpp_file = SCRIPT_DIR / "tb_vlsu_stress.cpp"
+
+    cmd = [
+        "verilator",
+        "--cc",
+        "--exe",
+        "--build",
+        "-j",
+        str(os.cpu_count() or 4),
+        "--Mdir",
+        str(obj_dir),
+        "--top-module",
+        "tb_vlsu_stress_wrap",
+        f"-I{REPO_DIR / 'core' / 'include'}",
+        "-Wno-WIDTH",
+        "-Wno-WIDTHEXPAND",
+        "-Wno-WIDTHTRUNC",
+        "-Wno-UNUSEDSIGNAL",
+        "-Wno-UNUSEDPARAM",
+        "-Wno-PINCONNECTEMPTY",
+        "-Wno-CASEINCOMPLETE",
+        "-Wno-UNSIGNED",
+        "-Wno-SELRANGE",
+        "-Wno-UNOPTFLAT",
+        "-CFLAGS",
+        "-O2 -std=c++17",
+    ] + [str(f) for f in sv_files] + [str(cpp_file)]
+
+    print("[BUILD] Compiling Verilator testbench Vtb_vlsu_stress_wrap ...")
+    run_cmd(cmd)
+    return exe
+
+
+def generate_golden_artifacts(
+    test_label: str, asm_file: str, init_mem: bytes, out_dir: Path
+) -> Tuple[Path, Path, Path, Path]:
+    asm_path = TESTS_DIR / asm_file
+    elf_path, disasm_map = assemble_and_disasm(asm_path, out_dir)
+    text_addr, instrs, _syms = parse_elf64_sections(str(elf_path))
+
+    model = RVV10GoldenModel(MEM_BASE, MEM_SIZE, init_mem=init_mem)
+    vec_ops = model.step_program(text_addr, instrs, disasm_map=disasm_map)
+
+    # Assert golden model itself never touched any guard band
+    init_bytes = init_mem
+    for off in range(MEM_SIZE):
+        in_data = any(s <= off < e for _n, s, e in DATA_BUFFERS)
+        if not in_data and model.mem[off] != init_bytes[off]:
+            raise RuntimeError(
+                f"Test bug: golden model modified guard byte at 0x{MEM_BASE + off:08x} in {test_label}"
+            )
+
+    ops_path = out_dir / f"{test_label}.ops.txt"
+    init_path = out_dir / f"{test_label}.init_mem.bin"
+    gold_mem_path = out_dir / f"{test_label}.gold_mem.bin"
+    gold_vrf_path = out_dir / f"{test_label}.gold_vrf.bin"
+
+    init_path.write_bytes(init_mem)
+    gold_mem_path.write_bytes(bytes(model.mem))
+    gold_vrf_path.write_bytes(model.dump_vrf_bytes())
+
+    with open(ops_path, "w", encoding="utf-8") as f:
+        f.write("# seq pc instr rs1 rs2 rs1_v rs2_v exp_wb rd exp_rd zero_mem exp_ill desc\n")
+        for op in vec_ops:
+            f.write(
+                f"{op.seq_idx} {op.pc:08x} {op.instr:08x} {op.rs1_val:016x} {op.rs2_val:016x} "
+                f"{op.rs1_valid} {op.rs2_valid} {op.expect_rd_wb} {op.rd_idx} "
+                f"{op.expect_rd_val:016x} {op.expect_zero_mem_txns} {op.expect_illegal} {op.desc}\n"
+            )
+    return ops_path, init_path, gold_mem_path, gold_vrf_path
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run RVV 1.0 VLSU Stress Verification Suite")
+    parser.add_argument("--rebuild", action="store_true", help="Force Verilator rebuild")
+    parser.add_argument("--only", type=str, default="", help="Filter test label substring")
+    args = parser.parse_args()
+
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    exe = build_verilator(BUILD_DIR, rebuild=args.rebuild)
+    init_mem = make_initial_memory()
+
+    results: List[Tuple[str, str, str, str]] = []
+    any_fail = False
+
+    for test_label, asm_file in TEST_LIST:
+        if args.only and args.only not in test_label:
+            continue
+        ops_p, init_p, gmem_p, gvrf_p = generate_golden_artifacts(
+            test_label, asm_file, init_mem, BUILD_DIR
+        )
+        for seed, profile, commit_delay, seed_lbl in SEED_CONFIGS:
+            cmd = [
+                str(exe),
+                "--name",
+                test_label,
+                "--ops",
+                str(ops_p),
+                "--init-mem",
+                str(init_p),
+                "--gold-mem",
+                str(gmem_p),
+                "--gold-vrf",
+                str(gvrf_p),
+                "--mem-base",
+                hex(MEM_BASE),
+                "--seed",
+                str(seed),
+                "--profile",
+                str(profile),
+                "--commit-delay",
+                str(commit_delay),
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            print(res.stdout, end="")
+            verdict = "PASS" if res.returncode == 0 else "FAIL"
+            if verdict == "FAIL":
+                any_fail = True
+            results.append((test_label, seed_lbl, verdict, res.stdout.strip()))
+
+    print("\n================ VLSU STRESS SUMMARY TABLE ================")
+    print(f"{'Scenario':<28} | {'Seed / Profile':<24} | {'Verdict'}")
+    print("-" * 65)
+    for t_lbl, s_lbl, verdict, _out in results:
+        print(f"{t_lbl:<28} | {s_lbl:<24} | {verdict}")
+    print("===========================================================")
+
+    return 1 if any_fail else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

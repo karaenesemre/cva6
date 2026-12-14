@@ -532,8 +532,8 @@ module vpu_sequencer
     reg_aligned         = ((rd_idx  & {1'b0, (nregs      - 4'd1)}) == 5'd0);
     data_reg_aligned    = ((rd_idx  & {1'b0, (data_nregs - 4'd1)}) == 5'd0);
     idx_reg_aligned     = ((rs2_idx & {1'b0, (nregs      - 4'd1)}) == 5'd0);
-    mask_overlap_ok     = vm_bit || (seg_total_nregs     == 7'd1) || (rd_idx != 5'd0);
-    idx_mask_overlap_ok = vm_bit || (idx_seg_total_nregs == 7'd1) || (rd_idx != 5'd0);
+    mask_overlap_ok     = vm_bit || (rd_idx != 5'd0);
+    idx_mask_overlap_ok = vm_bit || (rd_idx != 5'd0);
     seg_data_mask       = make_vreg_mask(rd_idx,  seg_total_nregs[3:0]);
     idx_data_mask       = make_vreg_mask(rd_idx,  idx_seg_total_nregs[3:0]);
     idx_vs2_mask        = make_vreg_mask(rs2_idx, nregs);
@@ -660,7 +660,7 @@ module vpu_sequencer
 
       valu_vs2_al  = !valu_reads_vs2 || ((rs2_idx & {1'b0, (data_nregs - 4'd1)}) == 5'd0);
       valu_vs1_al  = !valu_reads_vs1 || ((rs1_idx & {1'b0, (data_nregs - 4'd1)}) == 5'd0);
-      valu_mask_ok = vm_bit || (data_nregs == 4'd1) || (rd_idx != 5'd0);
+      valu_mask_ok = vm_bit || (rd_idx != 5'd0);
 
       if (valu_match && !vtype_q.vill && data_reg_aligned && valu_vs2_al && valu_vs1_al && valu_mask_ok) begin
         dec_accept   = 1'b1;

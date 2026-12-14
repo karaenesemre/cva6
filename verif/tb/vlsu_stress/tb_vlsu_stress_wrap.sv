@@ -1,0 +1,258 @@
+// Copyright 2026
+// Standalone Verilator Testbench Wrapper for vlsu_top (RVV 1.0 VLSU + Sequencer + VRF + VALU)
+// NOTE: Strictly testbench-only wrapper; zero RTL files are modified.
+
+module tb_vlsu_stress_wrap
+  import vpu_pkg::*;
+#(
+    parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
+    parameter int unsigned VLSU_COALESCE_WAIT   = 4,
+    parameter int unsigned VALU_LATENCY         = 1
+) (
+    input  logic        clk_i,
+    input  logic        rst_ni,
+
+    // CV-X-IF Issue + Register + Commit + Result (flattened for Verilator C++ TB)
+    input  logic        xif_issue_valid_i,
+    output logic        xif_issue_ready_o,
+    input  logic [31:0] xif_issue_instr_i,
+    input  logic [3:0]  xif_issue_id_i,
+    input  logic        xif_issue_hartid_i,
+    output logic        xif_issue_accept_o,
+    output logic        xif_issue_writeback_o,
+    output logic [1:0]  xif_issue_reg_read_o,
+
+    input  logic        xif_reg_valid_i,
+    output logic        xif_reg_ready_o,
+    input  logic [63:0] xif_reg_rs0_i,
+    input  logic [63:0] xif_reg_rs1_i,
+    input  logic [1:0]  xif_reg_rs_valid_i,
+
+    input  logic        xif_commit_valid_i,
+    input  logic [3:0]  xif_commit_id_i,
+    input  logic        xif_commit_hartid_i,
+    input  logic        xif_commit_kill_i,
+
+    output logic        xif_result_valid_o,
+    input  logic        xif_result_ready_i,
+    output logic [3:0]  xif_result_id_o,
+    output logic [4:0]  xif_result_rd_o,
+    output logic        xif_result_we_o,
+    output logic [63:0] xif_result_data_o,
+
+    // VLSU Direct HPDcache Memory Interface
+    output logic        dcache_req_valid_o,
+    input  logic        dcache_req_ready_i,
+    output logic        dcache_req_we_o,
+    output logic [55:0] dcache_req_paddr_o,
+    output logic [3:0]  dcache_req_tid_o,
+    output logic [2:0]  dcache_req_size_o,
+    output logic [7:0]  dcache_req_be_o,
+    output logic [63:0] dcache_req_wdata_o,
+    output logic        dcache_req_cacheable_o,
+    output logic        dcache_req_bufferable_o,
+
+    input  logic        dcache_rsp_valid_i,
+    input  logic [63:0] dcache_rsp_rdata_i,
+    input  logic [3:0]  dcache_rsp_tid_i,
+    input  logic        dcache_rsp_error_i,
+    input  logic        dcache_rsp_aborted_i,
+
+    // Read-only VRF & VPU Debug Inspection Probes (for bit-exact full-state verification)
+    input  logic [4:0]  dbg_vrf_vreg_i,
+    input  logic [2:0]  dbg_vrf_word_i,
+    output logic [63:0] dbg_vrf_data_o,
+
+    output logic        dbg_vlsu_busy_o,
+    output logic        dbg_valu_busy_o,
+    output logic [9:0]  dbg_vl_o,
+    output logic        dbg_vtype_vill_o,
+    output logic        dbg_vtype_vta_o,
+    output logic        dbg_vtype_vma_o,
+    output logic [2:0]  dbg_vtype_vsew_o,
+    output logic [2:0]  dbg_vtype_vlmul_o,
+    output logic [7:0]  dbg_vrf_vlsu_wr_en_o,
+    output logic [39:0] dbg_vrf_vlsu_wr_vreg_o,
+    output logic [47:0] dbg_vrf_vlsu_wr_boff_o,
+    output logic [63:0] dbg_vrf_vlsu_wr_be_o,
+    output logic        dbg_vrf_valu_wr_en_o,
+    output logic [4:0]  dbg_vrf_valu_wr_vreg_o,
+    output logic [63:0] dbg_vrf_valu_wr_be_o
+);
+
+  localparam int unsigned NrRgprPorts   = 2;
+  localparam int unsigned XLEN          = 64;
+  localparam int unsigned PLEN          = 56;
+  localparam int unsigned DcacheIdWidth = 4;
+
+  typedef logic [1:0] readregflags_t;
+  typedef logic [0:0] writeregflags_t;
+  typedef logic [3:0] id_t;
+  typedef logic [0:0] hartid_t;
+
+  typedef struct packed {
+    logic [15:0] instr;
+    hartid_t     hartid;
+  } x_compressed_req_t;
+
+  typedef struct packed {
+    logic [31:0] instr;
+    logic        accept;
+  } x_compressed_resp_t;
+
+  typedef struct packed {
+    logic [31:0] instr;
+    hartid_t     hartid;
+    id_t         id;
+  } x_issue_req_t;
+
+  typedef struct packed {
+    logic           accept;
+    writeregflags_t writeback;
+    readregflags_t  register_read;
+  } x_issue_resp_t;
+
+  typedef struct packed {
+    hartid_t                  hartid;
+    id_t                      id;
+    logic [NrRgprPorts-1:0][XLEN-1:0] rs;
+    readregflags_t            rs_valid;
+  } x_register_t;
+
+  typedef struct packed {
+    hartid_t hartid;
+    id_t     id;
+    logic    commit_kill;
+  } x_commit_t;
+
+  typedef struct packed {
+    hartid_t        hartid;
+    id_t            id;
+    logic [XLEN-1:0] data;
+    logic [4:0]     rd;
+    writeregflags_t we;
+  } x_result_t;
+
+  typedef struct packed {
+    logic              compressed_valid;
+    x_compressed_req_t compressed_req;
+    logic              issue_valid;
+    x_issue_req_t      issue_req;
+    logic              register_valid;
+    x_register_t       register;
+    logic              commit_valid;
+    x_commit_t         commit;
+    logic              result_ready;
+  } cvxif_req_t;
+
+  typedef struct packed {
+    logic               compressed_ready;
+    x_compressed_resp_t compressed_resp;
+    logic               issue_ready;
+    x_issue_resp_t      issue_resp;
+    logic               register_ready;
+    logic               result_valid;
+    x_result_t          result;
+  } cvxif_resp_t;
+
+  cvxif_req_t  cvxif_req;
+  cvxif_resp_t cvxif_resp;
+
+  always_comb begin
+    cvxif_req                      = '0;
+    cvxif_req.compressed_valid     = 1'b0;
+    cvxif_req.issue_valid          = xif_issue_valid_i;
+    cvxif_req.issue_req.instr      = xif_issue_instr_i;
+    cvxif_req.issue_req.id         = xif_issue_id_i;
+    cvxif_req.issue_req.hartid     = xif_issue_hartid_i;
+    cvxif_req.register_valid       = xif_reg_valid_i;
+    cvxif_req.register.hartid      = xif_issue_hartid_i;
+    cvxif_req.register.id          = xif_issue_id_i;
+    cvxif_req.register.rs[0]       = xif_reg_rs0_i;
+    cvxif_req.register.rs[1]       = xif_reg_rs1_i;
+    cvxif_req.register.rs_valid    = xif_reg_rs_valid_i;
+    cvxif_req.commit_valid         = xif_commit_valid_i;
+    cvxif_req.commit.id            = xif_commit_id_i;
+    cvxif_req.commit.hartid        = xif_commit_hartid_i;
+    cvxif_req.commit.commit_kill   = xif_commit_kill_i;
+    cvxif_req.result_ready         = xif_result_ready_i;
+  end
+
+  assign xif_issue_ready_o     = cvxif_resp.issue_ready;
+  assign xif_issue_accept_o    = cvxif_resp.issue_resp.accept;
+  assign xif_issue_writeback_o = cvxif_resp.issue_resp.writeback[0];
+  assign xif_issue_reg_read_o  = cvxif_resp.issue_resp.register_read;
+  assign xif_reg_ready_o       = cvxif_resp.register_ready;
+  assign xif_result_valid_o    = cvxif_resp.result_valid;
+  assign xif_result_id_o       = cvxif_resp.result.id;
+  assign xif_result_rd_o       = cvxif_resp.result.rd;
+  assign xif_result_we_o       = cvxif_resp.result.we[0];
+  assign xif_result_data_o     = cvxif_resp.result.data;
+
+  vlsu_top #(
+      .ENABLE_VLSU_COALESCE (ENABLE_VLSU_COALESCE),
+      .VLSU_COALESCE_WAIT   (VLSU_COALESCE_WAIT),
+      .VALU_LATENCY         (VALU_LATENCY),
+      .NrRgprPorts          (NrRgprPorts),
+      .XLEN                 (XLEN),
+      .PLEN                 (PLEN),
+      .DcacheIdWidth        (DcacheIdWidth),
+      .readregflags_t       (readregflags_t),
+      .writeregflags_t      (writeregflags_t),
+      .id_t                 (id_t),
+      .hartid_t             (hartid_t),
+      .x_compressed_req_t   (x_compressed_req_t),
+      .x_compressed_resp_t  (x_compressed_resp_t),
+      .x_issue_req_t        (x_issue_req_t),
+      .x_issue_resp_t       (x_issue_resp_t),
+      .x_register_t         (x_register_t),
+      .x_commit_t           (x_commit_t),
+      .x_result_t           (x_result_t),
+      .cvxif_req_t          (cvxif_req_t),
+      .cvxif_resp_t         (cvxif_resp_t)
+  ) i_vlsu_top (
+      .clk_i                       (clk_i),
+      .rst_ni                      (rst_ni),
+      .cvxif_req_i                 (cvxif_req),
+      .cvxif_resp_o                (cvxif_resp),
+      .vlsu_dcache_req_valid_o     (dcache_req_valid_o),
+      .vlsu_dcache_req_ready_i     (dcache_req_ready_i),
+      .vlsu_dcache_req_we_o        (dcache_req_we_o),
+      .vlsu_dcache_req_paddr_o     (dcache_req_paddr_o),
+      .vlsu_dcache_req_tid_o       (dcache_req_tid_o),
+      .vlsu_dcache_req_size_o      (dcache_req_size_o),
+      .vlsu_dcache_req_be_o        (dcache_req_be_o),
+      .vlsu_dcache_req_wdata_o     (dcache_req_wdata_o),
+      .vlsu_dcache_req_cacheable_o (dcache_req_cacheable_o),
+      .vlsu_dcache_req_bufferable_o(dcache_req_bufferable_o),
+      .vlsu_dcache_rsp_valid_i     (dcache_rsp_valid_i),
+      .vlsu_dcache_rsp_rdata_i     (dcache_rsp_rdata_i),
+      .vlsu_dcache_rsp_tid_i       (dcache_rsp_tid_i),
+      .vlsu_dcache_rsp_error_i     (dcache_rsp_error_i),
+      .vlsu_dcache_rsp_aborted_i   (dcache_rsp_aborted_i)
+  );
+
+  // Read-only hierarchical probes into VRF and VPU sequencer state
+  logic [511:0] dbg_vreg_flat;
+  assign dbg_vreg_flat = i_vlsu_top.i_vpu_vrf.vrf_q[dbg_vrf_vreg_i];
+  assign dbg_vrf_data_o = dbg_vreg_flat[({3'd0, dbg_vrf_word_i} * 64) +: 64];
+
+  assign dbg_vlsu_busy_o       = i_vlsu_top.vlsu_busy;
+  assign dbg_valu_busy_o       = i_vlsu_top.valu_busy;
+  assign dbg_vl_o              = i_vlsu_top.i_vpu_sequencer.vl_q;
+  assign dbg_vtype_vill_o      = i_vlsu_top.i_vpu_sequencer.vtype_q.vill;
+  assign dbg_vtype_vta_o       = i_vlsu_top.i_vpu_sequencer.vtype_q.vta;
+  assign dbg_vtype_vma_o       = i_vlsu_top.i_vpu_sequencer.vtype_q.vma;
+  assign dbg_vtype_vsew_o      = i_vlsu_top.i_vpu_sequencer.vtype_q.vsew;
+  assign dbg_vtype_vlmul_o     = i_vlsu_top.i_vpu_sequencer.vtype_q.vlmul;
+  assign dbg_vrf_vlsu_wr_en_o  = i_vlsu_top.vrf_vlsu_wr_en;
+  for (genvar w = 0; w < 8; w++) begin : gen_dbg_vlsu_wr
+    assign dbg_vrf_vlsu_wr_vreg_o[w*5 +: 5] = i_vlsu_top.vrf_vlsu_wr_vreg[w];
+    assign dbg_vrf_vlsu_wr_boff_o[w*6 +: 6] = i_vlsu_top.vrf_vlsu_wr_boff[w];
+    assign dbg_vrf_vlsu_wr_be_o[w*8 +: 8]   = i_vlsu_top.vrf_vlsu_wr_be[w];
+  end
+  assign dbg_vrf_valu_wr_en_o  = i_vlsu_top.vrf_valu_wr_en;
+  assign dbg_vrf_valu_wr_vreg_o = i_vlsu_top.vrf_valu_wr_vreg;
+  assign dbg_vrf_valu_wr_be_o   = i_vlsu_top.vrf_valu_wr_be;
+
+endmodule
