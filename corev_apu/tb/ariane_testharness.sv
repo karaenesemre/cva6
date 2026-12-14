@@ -898,6 +898,76 @@ module ariane_testharness #(
   final begin
     $display("[dram_latency] dram_latency=%0d", dram_latency);
   end
+
+  generate
+    if (CVA6Cfg.MemSubsystem != config_pkg::MEM_OBI) begin : gen_l1d_perf_mon
+      localparam int VLSU_SID = (CVA6Cfg.MmuPresent ? 1 : 0) + (CVA6Cfg.RVZCMT ? 1 : 0) + 3;
+
+      logic [63:0] l1d_rd_hits;
+      logic [63:0] l1d_rd_misses;
+      logic [63:0] l1d_wr_hits;
+      logic [63:0] l1d_wr_misses;
+      logic [63:0] vlsu_l1d_rd_hits;
+      logic [63:0] vlsu_l1d_rd_misses;
+      logic [63:0] vlsu_l1d_wr_hits;
+      logic [63:0] vlsu_l1d_wr_misses;
+
+      logic evt_rd_req, evt_rd_miss, evt_wr_req, evt_wr_miss;
+      logic st1_is_vlsu, st2_is_vlsu;
+      logic prev_wr_miss_q;
+
+      assign evt_rd_req  = i_ariane.i_cva6.gen_cache_subsystem.i_cache_subsystem.i_dcache.i_hpdcache.hpdcache_ctrl_i.evt_read_req_o;
+      assign evt_rd_miss = i_ariane.i_cva6.gen_cache_subsystem.i_cache_subsystem.i_dcache.i_hpdcache.hpdcache_ctrl_i.evt_cache_read_miss_o;
+      assign evt_wr_req  = i_ariane.i_cva6.gen_cache_subsystem.i_cache_subsystem.i_dcache.i_hpdcache.hpdcache_ctrl_i.evt_write_req_o;
+      assign evt_wr_miss = i_ariane.i_cva6.gen_cache_subsystem.i_cache_subsystem.i_dcache.i_hpdcache.hpdcache_ctrl_i.evt_cache_write_miss_o;
+
+      assign st1_is_vlsu = (int'(i_ariane.i_cva6.gen_cache_subsystem.i_cache_subsystem.i_dcache.i_hpdcache.hpdcache_ctrl_i.st1_req_q.req.sid) == VLSU_SID);
+      assign st2_is_vlsu = (int'(i_ariane.i_cva6.gen_cache_subsystem.i_cache_subsystem.i_dcache.i_hpdcache.hpdcache_ctrl_i.st2_mshr_alloc_sid_q) == VLSU_SID);
+
+      always_ff @(posedge clk_i or negedge ndmreset_n) begin : p_l1d_perf_cnt
+        if (!ndmreset_n) begin
+          l1d_rd_hits        <= 64'd0;
+          l1d_rd_misses      <= 64'd0;
+          l1d_wr_hits        <= 64'd0;
+          l1d_wr_misses      <= 64'd0;
+          vlsu_l1d_rd_hits   <= 64'd0;
+          vlsu_l1d_rd_misses <= 64'd0;
+          vlsu_l1d_wr_hits   <= 64'd0;
+          vlsu_l1d_wr_misses <= 64'd0;
+          prev_wr_miss_q     <= 1'b0;
+        end else begin
+          prev_wr_miss_q <= evt_wr_miss;
+
+          // Exclude Stage-2 write-allocate MSHR allocations (evt_wr_miss on prior cycle)
+          // so write misses are not double-counted as read misses.
+          if (evt_rd_miss) begin
+            if (!prev_wr_miss_q) begin
+              l1d_rd_misses <= l1d_rd_misses + 64'd1;
+              if (st2_is_vlsu) vlsu_l1d_rd_misses <= vlsu_l1d_rd_misses + 64'd1;
+            end
+          end else if (evt_rd_req) begin
+            l1d_rd_hits <= l1d_rd_hits + 64'd1;
+            if (st1_is_vlsu) vlsu_l1d_rd_hits <= vlsu_l1d_rd_hits + 64'd1;
+          end
+
+          if (evt_wr_miss) begin
+            l1d_wr_misses <= l1d_wr_misses + 64'd1;
+            if (st1_is_vlsu) vlsu_l1d_wr_misses <= vlsu_l1d_wr_misses + 64'd1;
+          end else if (evt_wr_req) begin
+            l1d_wr_hits <= l1d_wr_hits + 64'd1;
+            if (st1_is_vlsu) vlsu_l1d_wr_hits <= vlsu_l1d_wr_hits + 64'd1;
+          end
+        end
+      end
+
+      final begin
+        $display("[l1d_perf] l1d_rd_hits=%0d l1d_rd_misses=%0d l1d_wr_hits=%0d l1d_wr_misses=%0d l1d_hits=%0d l1d_misses=%0d vlsu_rd_hits=%0d vlsu_rd_misses=%0d vlsu_wr_hits=%0d vlsu_wr_misses=%0d",
+                 l1d_rd_hits, l1d_rd_misses, l1d_wr_hits, l1d_wr_misses,
+                 l1d_rd_hits + l1d_wr_hits, l1d_rd_misses + l1d_wr_misses,
+                 vlsu_l1d_rd_hits, vlsu_l1d_rd_misses, vlsu_l1d_wr_hits, vlsu_l1d_wr_misses);
+      end
+    end
+  endgenerate
   // pragma translate_on
 
   `AXI_ASSIGN_FROM_REQ(slave[0], axi_dram_req)
