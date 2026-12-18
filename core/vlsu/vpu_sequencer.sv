@@ -5,51 +5,42 @@
 // SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
 // You may obtain a copy of the License at https://solderpad.org/licenses/
 //
-// Description: Centralized RVV 1.0 VPU Sequencer & Scoreboard (Phase 2D)
-//              - Single CV-X-IF front-end & instruction decoder:
+// Description: Centralized RVV 1.0 VPU Sequencer & Scoreboard (Host-Agnostic)
+//              - Vendor-neutral host control front-end & instruction decoder:
 //                * RVV 1.0 OP-V config (vsetvli / vsetivli / vsetvl)
 //                * RVV 1.0 scalar-vector moves (vmv.x.s / vmv.s.x)
 //                * RVV 1.0 LOAD-FP / STORE-FP: unit-stride (vle/vse/vle*ff),
 //                  strided (vlse/vsse), mask (vlm/vsm), whole-register (vl*r/vs*r)
 //                * Legacy custom-0 (0x0b): VLD64, VEXT, VLSE32, VLXE32, VST64, VSSE32
-//                * Pass-through routing of CUS_ADD / CUS_NOP / compressed to
-//                  i_cvxif_coprocessor.
 //              - Internal RVV 1.0 CSR state (VLEN=512, ELEN=64, VLENB=64):
 //                vtype (reset vill=1), vl (reset 0), vstart (reset 0).
 //              - Centralized 32-register VRF Scoreboard (RAW/WAW/WAR + v0 mask RAW)
 //                covering full EMUL/NFIELDS register groups.
-//              - Forwards CV-X-IF commit/kill tagged by cmd_id to vlsu_core and
-//                provides clean valu_dispatch hook for future OP-V VALU.
+//              - Forwards host commit/kill tagged by cmd_id to vlsu_core and
+//                provides clean valu_dispatch hook for OP-V VALU.
 
 module vpu_sequencer
   import vpu_pkg::*;
+  import vlsu_if_pkg::*;
 #(
-    parameter int unsigned XLEN                 = 64,
-    parameter int unsigned PLEN                 = 56,
-    parameter type         readregflags_t       = logic,
-    parameter type         writeregflags_t      = logic,
-    parameter type         id_t                 = logic,
-    parameter type         hartid_t             = logic,
-    parameter type         x_compressed_req_t   = logic,
-    parameter type         x_compressed_resp_t  = logic,
-    parameter type         x_issue_req_t        = logic,
-    parameter type         x_issue_resp_t       = logic,
-    parameter type         x_register_t         = logic,
-    parameter type         x_commit_t           = logic,
-    parameter type         x_result_t           = logic,
-    parameter type         cvxif_req_t          = logic,
-    parameter type         cvxif_resp_t         = logic
+    parameter int unsigned XLEN   = VLSU_HOST_XLEN,
+    parameter int unsigned ADDR_W = VLSU_ADDR_W
 ) (
     input  logic                     clk_i,
     input  logic                     rst_ni,
 
-    // Main CV-X-IF interface (to/from CVA6 core)
-    input  cvxif_req_t               cvxif_req_i,
-    output cvxif_resp_t              cvxif_resp_o,
+    // Host-agnostic control interface (Issue / Commit / Result)
+    input  logic                     host_issue_valid_i,
+    output logic                     host_issue_ready_o,
+    input  vlsu_host_issue_req_t     host_issue_req_i,
+    output vlsu_host_issue_resp_t    host_issue_resp_o,
 
-    // Existing example coprocessor bypass interface (CUS_ADD / CUS_NOP / compressed)
-    output cvxif_req_t               copro_cvxif_req_o,
-    input  cvxif_resp_t              copro_cvxif_resp_i,
+    input  logic                     host_commit_valid_i,
+    input  vlsu_host_commit_t        host_commit_i,
+
+    output logic                     host_result_valid_o,
+    input  logic                     host_result_ready_i,
+    output vlsu_host_result_t        host_result_o,
 
     // Shared VRF ports (for vmv.x.s, vmv.s.x, legacy VEXT & legacy upper-256b zero)
     output logic                     vrf_seq_wr_en_o,
@@ -66,7 +57,7 @@ module vpu_sequencer
     output logic                     vlsu_disp_commit_o,
     output logic                     vlsu_disp_kill_o,
 
-    // Deferred CV-X-IF commit/kill channel to vlsu_core
+    // Deferred host commit/kill channel to vlsu_core
     output logic                     vlsu_commit_valid_o,
     output logic [VLSU_CMD_ID_W-1:0] vlsu_commit_cmd_id_o,
     output logic                     vlsu_commit_kill_o,
@@ -120,8 +111,8 @@ module vpu_sequencer
     logic                 res_pending;
     logic [NUM_VREGS-1:0] wr_mask;
     logic [NUM_VREGS-1:0] rd_mask;
-    id_t                  xif_id;
-    hartid_t              xif_hartid;
+    logic [VLSU_HOST_ID_W-1:0]   host_id;
+    logic [VLSU_HOST_HART_W-1:0] host_hartid;
   } sb_entry_t;
 
   sb_entry_t sb_q [SB_DEPTH];
@@ -162,12 +153,12 @@ module vpu_sequencer
   end
 
   // Local 1-cycle response register (for vset*, vmv.x.s, vmv.s.x, VEXT, vl==0 no-ops)
-  logic            seq_res_valid_q;
-  logic [XLEN-1:0] seq_res_data_q;
-  logic [4:0]      seq_res_rd_q;
-  logic            seq_res_we_q;
-  id_t             seq_res_id_q;
-  hartid_t         seq_res_hartid_q;
+  logic                        seq_res_valid_q;
+  logic [XLEN-1:0]             seq_res_data_q;
+  logic [4:0]                  seq_res_rd_q;
+  logic                        seq_res_we_q;
+  logic [VLSU_HOST_ID_W-1:0]   seq_res_id_q;
+  logic [VLSU_HOST_HART_W-1:0] seq_res_hartid_q;
 
   // ---------------------------------------------------------------------------
   // 3. Helper Functions (VLMAX, EMUL, VRF Register Group Bitmask)
@@ -269,7 +260,7 @@ module vpu_sequencer
   logic [5:0]  funct6;
   logic        vm_bit;
 
-  assign instr   = cvxif_req_i.issue_req.instr;
+  assign instr   = host_issue_req_i.instr;
   assign opcode  = instr[6:0];
   assign rd_idx  = instr[11:7];
   assign funct3  = instr[14:12];
@@ -320,16 +311,9 @@ module vpu_sequencer
   assign is_rvv_store_op = (opcode == OPCODE_STORE_FP) && is_rvv_ls_width;
   assign is_rvv_ls_op    = is_rvv_load_op || is_rvv_store_op;
 
-  // Claim all VPU/RVV opcodes so example coprocessor only sees CUS_ADD/CUS_NOP/compressed
+  // Claim all VPU/RVV opcodes so host adapter can route non-VPU ops elsewhere
   logic is_vpu_opcode;
   assign is_vpu_opcode = is_leg_any || (opcode == OPCODE_OP_V) || is_rvv_ls_op;
-
-  // Forward non-VPU instructions to existing example coprocessor
-  always_comb begin
-    copro_cvxif_req_o                = cvxif_req_i;
-    copro_cvxif_req_o.issue_valid    = cvxif_req_i.issue_valid    && !is_vpu_opcode;
-    copro_cvxif_req_o.register_valid = cvxif_req_i.register_valid && !is_vpu_opcode;
-  end
 
   // ---------------------------------------------------------------------------
   // 5. vsetvli / vsetivli / vsetvl Next-State Computation
@@ -349,7 +333,7 @@ module vpu_sequencer
     end else if (is_rvv_vsetivli) begin
       vset_vtype_raw = {54'd0, instr[29:20]};
     end else begin
-      vset_vtype_raw = cvxif_req_i.register.rs[1];
+      vset_vtype_raw = host_issue_req_i.rs1;
     end
 
     vset_legal_raw = is_vtype_legal(vset_vtype_raw);
@@ -360,7 +344,7 @@ module vpu_sequencer
     if (is_rvv_vsetivli) begin
       vset_avl = {59'd0, rs1_idx}; // uimm[4:0]
     end else if (rs1_idx != 5'd0) begin
-      vset_avl = cvxif_req_i.register.rs[0];
+      vset_avl = host_issue_req_i.rs0;
     end else begin
       vset_avl = 64'hFFFF_FFFF_FFFF_FFFF; // rd != x0, rs1 == x0 -> VLMAX
     end
@@ -475,23 +459,23 @@ module vpu_sequencer
     dec_valu_uop       = '0;
 
     // Common fields for vlsu_uop
-    dec_vlsu_uop.base_addr = cvxif_req_i.register.rs[0][PLEN-1:0];
-    dec_vlsu_uop.stride    = cvxif_req_i.register.rs[1];
+    dec_vlsu_uop.base_addr = PLEN_MAX'(host_issue_req_i.rs0[ADDR_W-1:0]);
+    dec_vlsu_uop.stride    = host_issue_req_i.rs1;
     dec_vlsu_uop.vstart    = vstart_q;
     dec_vlsu_uop.cmd_id    = {1'b0, sb_free_idx};
-    dec_vlsu_uop.xif_id    = 8'(cvxif_req_i.issue_req.id);
+    dec_vlsu_uop.host_id   = host_issue_req_i.id;
 
     // Common fields for valu_uop
     dec_valu_uop.vd        = rd_idx;
     dec_valu_uop.vs1       = rs1_idx;
     dec_valu_uop.vs2       = rs2_idx;
     dec_valu_uop.imm5      = rs1_idx;
-    dec_valu_uop.rs1_data  = cvxif_req_i.register.rs[0];
+    dec_valu_uop.rs1_data  = host_issue_req_i.rs0;
     dec_valu_uop.vl        = vl_q;
     dec_valu_uop.vstart    = vstart_q;
     dec_valu_uop.vm        = vm_bit;
     dec_valu_uop.cmd_id    = {1'b0, sb_free_idx};
-    dec_valu_uop.xif_id    = 8'(cvxif_req_i.issue_req.id);
+    dec_valu_uop.host_id   = host_issue_req_i.id;
 
     unique case (funct3)
       3'b000:  begin ls_eew = EEW_8;  log2_eew = 4'sd0; end
@@ -917,12 +901,12 @@ module vpu_sequencer
     end
 
     // Required scalar operands valid check
-    dec_rs_ready = (!dec_reg_read[0] || cvxif_req_i.register.rs_valid[0])
-                && (!dec_reg_read[1] || cvxif_req_i.register.rs_valid[1]);
+    dec_rs_ready = (!dec_reg_read[0] || host_issue_req_i.rs_valid[0])
+                && (!dec_reg_read[1] || host_issue_req_i.rs_valid[1]);
   end
 
   // ---------------------------------------------------------------------------
-  // 7. VRF Scoreboard Hazard Check, Dispatch & CV-X-IF Handshake
+  // 7. VRF Scoreboard Hazard Check, Dispatch & Host Control Handshake
   // ---------------------------------------------------------------------------
   logic vrf_raw_hazard;
   logic vrf_waw_hazard;
@@ -942,17 +926,17 @@ module vpu_sequencer
   assign vlsu_can_accept  = dec_is_vlsu  && sb_has_free && vlsu_disp_ready_i && dec_rs_ready && !vrf_hazard && !sb_has_ff_inflight;
   assign valu_can_accept  = dec_is_valu  && sb_has_free && valu_disp_ready_i && dec_rs_ready && !vrf_hazard && !sb_has_ff_inflight;
 
-  // Same-cycle commit/kill detection on CV-X-IF
+  // Same-cycle commit/kill detection on host control interface
   logic same_cyc_commit;
   logic same_cyc_kill;
-  assign same_cyc_commit = cvxif_req_i.commit_valid
-                        && (cvxif_req_i.commit.id     == cvxif_req_i.issue_req.id)
-                        && (cvxif_req_i.commit.hartid == cvxif_req_i.issue_req.hartid)
-                        && !cvxif_req_i.commit.commit_kill;
-  assign same_cyc_kill   = cvxif_req_i.commit_valid
-                        && (cvxif_req_i.commit.id     == cvxif_req_i.issue_req.id)
-                        && (cvxif_req_i.commit.hartid == cvxif_req_i.issue_req.hartid)
-                        &&  cvxif_req_i.commit.commit_kill;
+  assign same_cyc_commit = host_commit_valid_i
+                        && (host_commit_i.id     == host_issue_req_i.id)
+                        && (host_commit_i.hartid == host_issue_req_i.hartid)
+                        && !host_commit_i.commit_kill;
+  assign same_cyc_kill   = host_commit_valid_i
+                        && (host_commit_i.id     == host_issue_req_i.id)
+                        && (host_commit_i.hartid == host_issue_req_i.hartid)
+                        &&  host_commit_i.commit_kill;
 
   // Deferred commit/kill matching against active scoreboard entries
   logic                def_commit_hit;
@@ -963,14 +947,14 @@ module vpu_sequencer
     def_commit_hit  = 1'b0;
     def_commit_idx  = 3'd0;
     def_commit_kill = 1'b0;
-    if (cvxif_req_i.commit_valid) begin
+    if (host_commit_valid_i) begin
       for (int i = 0; i < SB_DEPTH; i++) begin
         if (sb_q[i].valid && !sb_q[i].res_pending && !def_commit_hit &&
-            (sb_q[i].xif_id == cvxif_req_i.commit.id) &&
-            (sb_q[i].xif_hartid == cvxif_req_i.commit.hartid)) begin
+            (sb_q[i].host_id == host_commit_i.id) &&
+            (sb_q[i].host_hartid == host_commit_i.hartid)) begin
           def_commit_hit  = 1'b1;
           def_commit_idx  = 3'(i);
-          def_commit_kill = cvxif_req_i.commit.commit_kill;
+          def_commit_kill = host_commit_i.commit_kill;
         end
       end
     end
@@ -984,62 +968,52 @@ module vpu_sequencer
   assign valu_commit_cmd_id_o = {1'b0, def_commit_idx};
   assign valu_commit_kill_o   = def_commit_kill;
 
-  // Result channel arbitration: copro_alu > local sequencer op > vlsu completion
-  logic use_copro_res;
+  // Result channel arbitration: local sequencer op > vlsu/valu completion
   logic use_seq_res;
   logic use_sb_res;
 
-  assign use_copro_res = copro_cvxif_resp_i.result_valid;
-  assign use_seq_res   = !use_copro_res && seq_res_valid_q;
-  assign use_sb_res    = !use_copro_res && !seq_res_valid_q && sb_has_res;
+  assign use_seq_res = seq_res_valid_q;
+  assign use_sb_res  = !seq_res_valid_q && sb_has_res;
 
   always_comb begin
-    cvxif_resp_o.compressed_ready = copro_cvxif_resp_i.compressed_ready;
-    cvxif_resp_o.compressed_resp  = copro_cvxif_resp_i.compressed_resp;
+    // Issue channel
+    host_issue_resp_o         = '0;
+    host_issue_resp_o.claimed = is_vpu_opcode;
+    host_issue_ready_o        = 1'b0;
 
-    // Issue & Register channel
-    if (cvxif_req_i.issue_valid && is_vpu_opcode) begin
+    if (host_issue_valid_i && is_vpu_opcode) begin
       if (dec_accept) begin
-        cvxif_resp_o.issue_resp.accept        = 1'b1;
-        cvxif_resp_o.issue_resp.writeback     = dec_writeback ? writeregflags_t'(1) : '0;
-        cvxif_resp_o.issue_resp.register_read = readregflags_t'(dec_reg_read);
-        cvxif_resp_o.issue_ready              = dec_is_local ? local_can_accept
-                                              : dec_is_valu  ? valu_can_accept
-                                                             : vlsu_can_accept;
-        cvxif_resp_o.register_ready           = cvxif_resp_o.issue_ready;
+        host_issue_resp_o.accept        = 1'b1;
+        host_issue_resp_o.writeback     = dec_writeback;
+        host_issue_resp_o.register_read = dec_reg_read;
+        host_issue_ready_o              = dec_is_local ? local_can_accept
+                                        : dec_is_valu  ? valu_can_accept
+                                                       : vlsu_can_accept;
       end else begin
-        // Illegal RVV instruction: reject immediately so CVA6 raises ILLEGAL_INSTR
-        cvxif_resp_o.issue_resp     = '0;
-        cvxif_resp_o.issue_ready    = 1'b1;
-        cvxif_resp_o.register_ready = 1'b1;
+        // Illegal RVV instruction: reject immediately so host raises ILLEGAL_INSTR
+        host_issue_resp_o.accept = 1'b0;
+        host_issue_ready_o       = 1'b1;
       end
-    end else begin
-      cvxif_resp_o.issue_resp     = copro_cvxif_resp_i.issue_resp;
-      cvxif_resp_o.issue_ready    = copro_cvxif_resp_i.issue_ready;
-      cvxif_resp_o.register_ready = copro_cvxif_resp_i.register_ready;
     end
 
     // Result channel
-    if (use_copro_res) begin
-      cvxif_resp_o.result_valid = 1'b1;
-      cvxif_resp_o.result       = copro_cvxif_resp_i.result;
-    end else if (use_seq_res) begin
-      cvxif_resp_o.result_valid  = 1'b1;
-      cvxif_resp_o.result.hartid = seq_res_hartid_q;
-      cvxif_resp_o.result.id     = seq_res_id_q;
-      cvxif_resp_o.result.data   = seq_res_data_q;
-      cvxif_resp_o.result.rd     = seq_res_rd_q;
-      cvxif_resp_o.result.we     = seq_res_we_q ? writeregflags_t'(1) : '0;
+    if (use_seq_res) begin
+      host_result_valid_o  = 1'b1;
+      host_result_o.hartid = seq_res_hartid_q;
+      host_result_o.id     = seq_res_id_q;
+      host_result_o.data   = VLSU_HOST_XLEN'(seq_res_data_q);
+      host_result_o.rd     = seq_res_rd_q;
+      host_result_o.we     = seq_res_we_q;
     end else if (use_sb_res) begin
-      cvxif_resp_o.result_valid  = 1'b1;
-      cvxif_resp_o.result.hartid = sb_q[sb_res_idx].xif_hartid;
-      cvxif_resp_o.result.id     = sb_q[sb_res_idx].xif_id;
-      cvxif_resp_o.result.data   = '0;
-      cvxif_resp_o.result.rd     = 5'd0;
-      cvxif_resp_o.result.we     = '0;
+      host_result_valid_o  = 1'b1;
+      host_result_o.hartid = sb_q[sb_res_idx].host_hartid;
+      host_result_o.id     = sb_q[sb_res_idx].host_id;
+      host_result_o.data   = '0;
+      host_result_o.rd     = 5'd0;
+      host_result_o.we     = 1'b0;
     end else begin
-      cvxif_resp_o.result_valid = 1'b0;
-      cvxif_resp_o.result       = '0;
+      host_result_valid_o = 1'b0;
+      host_result_o       = '0;
     end
   end
 
@@ -1047,10 +1021,10 @@ module vpu_sequencer
   logic vlsu_issue_hs;
   logic valu_issue_hs;
 
-  assign local_issue_hs     = cvxif_req_i.issue_valid && is_vpu_opcode && dec_accept && dec_is_local && cvxif_resp_o.issue_ready;
-  assign vlsu_issue_hs      = cvxif_req_i.issue_valid && is_vpu_opcode && dec_accept && dec_is_vlsu  && cvxif_resp_o.issue_ready;
-  assign valu_issue_hs      = cvxif_req_i.issue_valid && is_vpu_opcode && dec_accept && dec_is_valu  && cvxif_resp_o.issue_ready;
-  assign perf_issue_stall_o = cvxif_req_i.issue_valid && is_vpu_opcode && dec_accept && !cvxif_resp_o.issue_ready;
+  assign local_issue_hs     = host_issue_valid_i && is_vpu_opcode && dec_accept && dec_is_local && host_issue_ready_o;
+  assign vlsu_issue_hs      = host_issue_valid_i && is_vpu_opcode && dec_accept && dec_is_vlsu  && host_issue_ready_o;
+  assign valu_issue_hs      = host_issue_valid_i && is_vpu_opcode && dec_accept && dec_is_valu  && host_issue_ready_o;
+  assign perf_issue_stall_o = host_issue_valid_i && is_vpu_opcode && dec_accept && !host_issue_ready_o;
 
   // VLSU dispatch outputs
   assign vlsu_disp_valid_o  = vlsu_issue_hs;
@@ -1080,7 +1054,7 @@ module vpu_sequencer
         2'b11:   vrf_seq_wr_be_o = 64'h0000_0000_0000_00FF;
         default: vrf_seq_wr_be_o = '0;
       endcase
-      vrf_seq_wr_data_o[63:0] = cvxif_req_i.register.rs[0];
+      vrf_seq_wr_data_o[63:0] = host_issue_req_i.rs0;
     end else if (vlsu_issue_hs && dec_legacy_zero_hi && !same_cyc_kill) begin
       // Preserve Phase 2B legacy custom-0 VLSE32/VLXE32 upper 256-bit zeroing
       vrf_seq_wr_en_o   = 1'b1;
@@ -1110,12 +1084,12 @@ module vpu_sequencer
       end
     end else begin
       // 1) Local result completion
-      if (use_seq_res && cvxif_req_i.result_ready) begin
+      if (use_seq_res && host_result_ready_i) begin
         seq_res_valid_q <= 1'b0;
       end
 
-      // 2) Scoreboard CV-X-IF result completion
-      if (use_sb_res && cvxif_req_i.result_ready) begin
+      // 2) Scoreboard host result completion
+      if (use_sb_res && host_result_ready_i) begin
         sb_q[sb_res_idx].valid       <= 1'b0;
         sb_q[sb_res_idx].is_ff       <= 1'b0;
         sb_q[sb_res_idx].res_pending <= 1'b0;
@@ -1169,8 +1143,8 @@ module vpu_sequencer
         seq_res_valid_q  <= 1'b1;
         seq_res_rd_q     <= rd_idx;
         seq_res_we_q     <= dec_writeback;
-        seq_res_id_q     <= cvxif_req_i.issue_req.id;
-        seq_res_hartid_q <= cvxif_req_i.issue_req.hartid;
+        seq_res_id_q     <= host_issue_req_i.id;
+        seq_res_hartid_q <= host_issue_req_i.hartid;
 
         if (is_rvv_vset) begin
           vtype_q        <= vset_next_vtype;
@@ -1198,8 +1172,8 @@ module vpu_sequencer
           sb_q[sb_free_idx].res_pending <= 1'b0;
           sb_q[sb_free_idx].wr_mask     <= dec_vrf_wr_mask;
           sb_q[sb_free_idx].rd_mask     <= dec_vrf_rd_mask;
-          sb_q[sb_free_idx].xif_id      <= cvxif_req_i.issue_req.id;
-          sb_q[sb_free_idx].xif_hartid  <= cvxif_req_i.issue_req.hartid;
+          sb_q[sb_free_idx].host_id     <= host_issue_req_i.id;
+          sb_q[sb_free_idx].host_hartid <= host_issue_req_i.hartid;
           if (!is_leg_any) begin
             vstart_q <= 10'd0;
           end

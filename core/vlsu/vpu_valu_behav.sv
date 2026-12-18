@@ -28,7 +28,7 @@ module vpu_valu_behav
     input  valu_uop_t                valu_disp_uop_i,
     input  logic                     valu_disp_kill_i,
 
-    // Deferred CV-X-IF kill channel from vpu_sequencer
+    // Deferred host kill channel from vpu_sequencer
     input  logic                     valu_commit_valid_i,
     input  logic [VLSU_CMD_ID_W-1:0] valu_commit_cmd_id_i,
     input  logic                     valu_commit_kill_i,

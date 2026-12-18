@@ -64,7 +64,7 @@ package vpu_pkg;
     logic [4:0]               vs2;            // index register group (for indexed ops)
     logic [NUM_VREGS-1:0]     vreg_mask;      // VRF register group bitmask (wr for load, rd for store)
     logic [VLSU_CMD_ID_W-1:0] cmd_id;         // sequencer-assigned internal ID
-    logic [7:0]               xif_id;         // CV-X-IF transaction ID
+    logic [7:0]               host_id;        // host transaction ID
   } vlsu_uop_t;
 
   // Behavioral Vector ALU operation & source mode enums (Phase 3A)
@@ -101,7 +101,7 @@ package vpu_pkg;
     logic [VL_W-1:0]          vl;
     logic [VL_W-1:0]          vstart;
     logic [VLSU_CMD_ID_W-1:0] cmd_id;
-    logic [7:0]               xif_id;
+    logic [7:0]               host_id;
   } valu_uop_t;
 
   function automatic logic [3:0] eew_to_bytes(input eew_e eew);

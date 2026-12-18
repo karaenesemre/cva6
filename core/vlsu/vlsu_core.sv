@@ -20,17 +20,21 @@
 //              - Inactive masked elements (vm==0 && !v0[i]) generate zero memory
 //                requests and leave VRF untouched.
 //              - 4-entry WarpPool Store Queue (SQ, TIDs 14..15) bypassing Load CQ
-//                directly to HPDcache WBUF with CV-X-IF commit gating, direct VRF
+//                directly to the memory backend with host commit gating, direct VRF
 //                read under sequencer WAR lock, and Memory RAW/WAR hazard safety.
 
 module vlsu_core
   import vpu_pkg::*;
+  import vlsu_if_pkg::*;
 #(
-    parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
-    parameter int unsigned VLSU_COALESCE_WAIT   = 4,
-    parameter int unsigned XLEN                 = 64,
-    parameter int unsigned PLEN                 = 56,
-    parameter int unsigned DcacheIdWidth        = 4
+    parameter bit          ENABLE_VLSU_COALESCE   = 1'b1,
+    parameter int unsigned VLSU_COALESCE_WAIT     = 4,
+    parameter bit          ENABLE_HOST_ORDER_SYNC = 1'b0,
+    parameter int unsigned ADDR_W                 = VLSU_ADDR_W,
+    parameter int unsigned DATA_W                 = VLSU_DATA_W,
+    parameter int unsigned TID_W                  = VLSU_TID_W,
+    parameter type         mem_req_t              = vlsu_mem_req_t,
+    parameter type         mem_rsp_t              = vlsu_mem_rsp_t
 ) (
     input  logic                            clk_i,
     input  logic                            rst_ni,
@@ -42,7 +46,7 @@ module vlsu_core
     input  logic                            vlsu_disp_commit_i,
     input  logic                            vlsu_disp_kill_i,
 
-    // Deferred CV-X-IF commit/kill from vpu_sequencer
+    // Deferred host commit/kill from vpu_sequencer
     input  logic                            vlsu_commit_valid_i,
     input  logic [VLSU_CMD_ID_W-1:0]        vlsu_commit_cmd_id_i,
     input  logic                            vlsu_commit_kill_i,
@@ -73,22 +77,19 @@ module vlsu_core
     input  logic [VLEN-1:0]                 vrf_rd2_data_i,
     input  logic [VLEN-1:0]                 v0_mask_i,
 
-    // Direct physically-indexed HPDcache requester port
-    output logic                            vlsu_dcache_req_valid_o,
-    input  logic                            vlsu_dcache_req_ready_i,
-    output logic                            vlsu_dcache_req_we_o,
-    output logic [PLEN-1:0]                 vlsu_dcache_req_paddr_o,
-    output logic [DcacheIdWidth-1:0]        vlsu_dcache_req_tid_o,
-    output logic [2:0]                      vlsu_dcache_req_size_o,
-    output logic [XLEN/8-1:0]               vlsu_dcache_req_be_o,
-    output logic [XLEN-1:0]                 vlsu_dcache_req_wdata_o,
-    output logic                            vlsu_dcache_req_cacheable_o,
-    output logic                            vlsu_dcache_req_bufferable_o,
-    input  logic                            vlsu_dcache_rsp_valid_i,
-    input  logic [XLEN-1:0]                 vlsu_dcache_rsp_rdata_i,
-    input  logic [DcacheIdWidth-1:0]        vlsu_dcache_rsp_tid_i,
-    input  logic                            vlsu_dcache_rsp_error_i,
-    input  logic                            vlsu_dcache_rsp_aborted_i
+    // Backend-agnostic memory request / response interface
+    output logic                            mem_req_valid_o,
+    input  logic                            mem_req_ready_i,
+    output mem_req_t                        mem_req_o,
+    input  logic                            mem_rsp_valid_i,
+    output logic                            mem_rsp_ready_o,
+    input  mem_rsp_t                        mem_rsp_i,
+
+    // Explicit host <-> VLSU ordering handshake
+    input  logic                            host_stbuf_empty_i,
+    output logic                            vlsu_st_pending_o,
+    output logic                            vlsu_st_addr_valid_o,
+    output logic [ADDR_W-1:0]               vlsu_st_addr_o
 );
 
   localparam int unsigned IQ_DEPTH        = 4;
@@ -97,7 +98,7 @@ module vlsu_core
   localparam int unsigned ST_TID_BASE     = 14; // TIDs 14..15 for Stores
   localparam int unsigned ST_MAX_INFLIGHT = 2;
   localparam int unsigned MAX_WAITERS     = VLSU_WR_PORTS; // 8
-  localparam int unsigned WORD_W          = PLEN - 3;
+  localparam int unsigned WORD_W          = ADDR_W - 3;
 
   // ---------------------------------------------------------------------------
   // 1. Internal State Types (IQ, CQ + Waiter Metadata, SQ + Inflight Store TIDs)
@@ -118,9 +119,9 @@ module vlsu_core
     logic                     no_wait;
     logic [4:0]               vd;
     logic [4:0]               vs2;
-    logic [PLEN-1:0]          base_addr;
-    logic [PLEN-1:0]          stride_eff;
-    logic [PLEN-1:0]          cur_addr;
+    logic [ADDR_W-1:0]        base_addr;
+    logic [ADDR_W-1:0]        stride_eff;
+    logic [ADDR_W-1:0]        cur_addr;
     logic [VL_W-1:0]          expand_cnt;
     logic [2:0]               field_cnt;
     logic                     sub_phase;
@@ -178,9 +179,9 @@ module vlsu_core
     logic                     vm;
     logic [4:0]               vs3;
     logic [4:0]               vs2;
-    logic [PLEN-1:0]          base_addr;
-    logic [PLEN-1:0]          stride_eff;
-    logic [PLEN-1:0]          cur_addr;
+    logic [ADDR_W-1:0]        base_addr;
+    logic [ADDR_W-1:0]        stride_eff;
+    logic [ADDR_W-1:0]        cur_addr;
     logic [WORD_W-1:0]        min_word;
     logic [WORD_W-1:0]        max_word;
     logic [VL_W-1:0]          issue_cnt;
@@ -211,25 +212,32 @@ module vlsu_core
   st_inflight_t st_inflight_q [ST_MAX_INFLIGHT];
 
   always_comb begin
-    vlsu_busy_o = 1'b0;
+    vlsu_busy_o       = 1'b0;
+    vlsu_st_pending_o = 1'b0;
     for (int i = 0; i < IQ_DEPTH; i++) begin
       if (iq_q[i].valid && !iq_q[i].killed) vlsu_busy_o = 1'b1;
     end
     for (int s = 0; s < SQ_DEPTH; s++) begin
-      if (sq_q[s].valid && !sq_q[s].killed) vlsu_busy_o = 1'b1;
+      if (sq_q[s].valid && !sq_q[s].killed) begin
+        vlsu_busy_o       = 1'b1;
+        vlsu_st_pending_o = 1'b1;
+      end
     end
     for (int c = 0; c < CQ_DEPTH; c++) begin
       if (cq_q[c].state != CQ_FREE) vlsu_busy_o = 1'b1;
     end
     for (int t = 0; t < ST_MAX_INFLIGHT; t++) begin
-      if (st_inflight_q[t].valid) vlsu_busy_o = 1'b1;
+      if (st_inflight_q[t].valid) begin
+        vlsu_busy_o       = 1'b1;
+        vlsu_st_pending_o = 1'b1;
+      end
     end
   end
 
   logic [1:0]        rr_iq_ptr_q;
   logic [1:0]        sq_alloc_ptr_q;
   logic [1:0]        sq_exec_ptr_q;
-  logic [PLEN-5:0]   last_even_line_q;
+  logic [ADDR_W-5:0] last_even_line_q;
 
   // Fault-only-first split-element hold buffer (non-segmented crossing elements)
   logic        ff_hold_valid_q;
@@ -348,33 +356,33 @@ module vlsu_core
   assign vlsu_disp_ready_o = vlsu_disp_uop_i.is_store ? sq_has_free : iq_has_free;
 
   // Compute effective stride, initial cur_addr, and store bounding box on dispatch
-  logic [PLEN-1:0]   disp_stride_eff;
-  logic [PLEN-1:0]   disp_start_addr;
+  logic [ADDR_W-1:0] disp_stride_eff;
+  logic [ADDR_W-1:0] disp_start_addr;
   logic [WORD_W-1:0] disp_min_word;
   logic [WORD_W-1:0] disp_max_word;
   logic              disp_use_cl_order;
   logic              disp_no_wait;
 
   always_comb begin
-    automatic logic [6:0]      seg_span   = calc_seg_elem_stride(vlsu_disp_uop_i.nf, vlsu_disp_uop_i.eew);
-    automatic logic [PLEN-1:0] base_p     = vlsu_disp_uop_i.base_addr[PLEN-1:0];
-    automatic logic [PLEN-1:0] vstart_ext = {{(PLEN-VL_W){1'b0}}, vlsu_disp_uop_i.vstart};
-    automatic logic [PLEN-1:0] last_idx   = {{(PLEN-VL_W){1'b0}}, (vlsu_disp_uop_i.vl - 10'd1)};
-    automatic logic [PLEN-1:0] addr_first = '0;
-    automatic logic [PLEN-1:0] addr_last  = '0;
-    automatic logic [PLEN-1:0] addr_lo    = '0;
-    automatic logic [PLEN-1:0] addr_hi    = '0;
-    automatic logic            neg_stride = 1'b0;
-    automatic logic            disp_is_idx = 1'b0;
+    automatic logic [6:0]        seg_span    = calc_seg_elem_stride(vlsu_disp_uop_i.nf, vlsu_disp_uop_i.eew);
+    automatic logic [ADDR_W-1:0] base_p      = vlsu_disp_uop_i.base_addr[ADDR_W-1:0];
+    automatic logic [ADDR_W-1:0] vstart_ext  = {{(ADDR_W-VL_W){1'b0}}, vlsu_disp_uop_i.vstart};
+    automatic logic [ADDR_W-1:0] last_idx    = {{(ADDR_W-VL_W){1'b0}}, (vlsu_disp_uop_i.vl - 10'd1)};
+    automatic logic [ADDR_W-1:0] addr_first  = '0;
+    automatic logic [ADDR_W-1:0] addr_last   = '0;
+    automatic logic [ADDR_W-1:0] addr_lo     = '0;
+    automatic logic [ADDR_W-1:0] addr_hi     = '0;
+    automatic logic              neg_stride  = 1'b0;
+    automatic logic              disp_is_idx = 1'b0;
 
     disp_is_idx = (vlsu_disp_uop_i.mode == VLSU_IDX_UNORD) ||
                   (vlsu_disp_uop_i.mode == VLSU_IDX_ORD);
 
     if (vlsu_disp_uop_i.mode == VLSU_STRIDED) begin
-      disp_stride_eff = vlsu_disp_uop_i.stride[PLEN-1:0];
+      disp_stride_eff = vlsu_disp_uop_i.stride[ADDR_W-1:0];
       neg_stride      = vlsu_disp_uop_i.stride[63];
     end else begin
-      disp_stride_eff = {{(PLEN-7){1'b0}}, seg_span};
+      disp_stride_eff = {{(ADDR_W-7){1'b0}}, seg_span};
       neg_stride      = 1'b0;
     end
 
@@ -389,13 +397,13 @@ module vlsu_core
     end else begin
       if (neg_stride) begin
         addr_lo = addr_last;
-        addr_hi = addr_first + {{(PLEN-7){1'b0}}, (seg_span - 7'd1)};
+        addr_hi = addr_first + {{(ADDR_W-7){1'b0}}, (seg_span - 7'd1)};
       end else begin
         addr_lo = addr_first;
-        addr_hi = addr_last  + {{(PLEN-7){1'b0}}, (seg_span - 7'd1)};
+        addr_hi = addr_last  + {{(ADDR_W-7){1'b0}}, (seg_span - 7'd1)};
       end
-      disp_min_word = addr_lo[PLEN-1:3];
-      disp_max_word = addr_hi[PLEN-1:3];
+      disp_min_word = addr_lo[ADDR_W-1:3];
+      disp_max_word = addr_hi[ADDR_W-1:3];
     end
 
     // Preserve Phase 2A/2B cache-line-first order for aligned 8-elem non-seg non-FF loads
@@ -433,9 +441,9 @@ module vlsu_core
     automatic iq_entry_t         e;
     automatic logic [VL_W-1:0]   elem_idx;
     automatic logic [2:0]        ln3;
-    automatic logic [PLEN-1:0]   soff3;
+    automatic logic [ADDR_W-1:0] soff3;
     automatic logic [6:0]        fboff;
-    automatic logic [PLEN-1:0]   elem_addr;
+    automatic logic [ADDR_W-1:0] elem_addr;
     automatic logic [3:0]        elem_size;
     automatic logic [2:0]        boff0;
     automatic logic [3:0]        avail0;
@@ -459,14 +467,14 @@ module vlsu_core
       end
 
       soff3 = (ln3[0] ? e.stride_eff : '0)
-            + (ln3[1] ? {e.stride_eff[PLEN-2:0], 1'b0} : '0)
-            + (ln3[2] ? {e.stride_eff[PLEN-3:0], 2'b00} : '0);
+            + (ln3[1] ? {e.stride_eff[ADDR_W-2:0], 1'b0} : '0)
+            + (ln3[2] ? {e.stride_eff[ADDR_W-3:0], 2'b00} : '0);
 
       fboff = calc_field_byte_off(e.field_cnt, e.eew);
       if (e.use_cl_order) begin
         elem_addr = e.base_addr + soff3;
       end else begin
-        elem_addr = e.cur_addr + {{(PLEN-7){1'b0}}, fboff};
+        elem_addr = e.cur_addr + {{(ADDR_W-7){1'b0}}, fboff};
       end
 
       elem_size  = eew_to_bytes(e.eew);
@@ -478,14 +486,14 @@ module vlsu_core
       vboff_i    = total_boff[5:0];
 
       if (!e.sub_phase) begin
-        swa                  = elem_addr[PLEN-1:3];
+        swa                  = elem_addr[ADDR_W-1:3];
         iq_sub_mem_boff[i]   = boff0;
         iq_sub_nbytes[i]     = crosses ? avail0 : elem_size;
         iq_sub_vrf_boff[i]   = vboff_i;
         iq_sub_bshift[i]     = 3'd0;
         iq_sub_last_piece[i] = !crosses;
       end else begin
-        swa                  = elem_addr[PLEN-1:3] + WORD_W'(1);
+        swa                  = elem_addr[ADDR_W-1:3] + WORD_W'(1);
         iq_sub_mem_boff[i]   = 3'd0;
         iq_sub_nbytes[i]     = elem_size - avail0;
         iq_sub_vrf_boff[i]   = vboff_i + {2'b00, avail0};
@@ -568,7 +576,7 @@ module vlsu_core
   logic [2:0]        exp_ff_bshift;
   logic              exp_ff_elem_last;
   logic [VL_W-1:0]   exp_elem_idx;
-  logic [PLEN-1:0]   exp_elem_addr;
+  logic [ADDR_W-1:0] exp_elem_addr;
   logic [WORD_W-1:0] exp_word_addr;
   logic [2:0]        exp_mem_boff;
   logic [3:0]        exp_nbytes;
@@ -580,8 +588,8 @@ module vlsu_core
     automatic iq_entry_t         ce       = iq_q[cand_iq_idx];
     automatic logic [63:0]       idx_off  = extract_idx_offset(vrf_rd1_data_i, cand_idx_boff[5:0], ce.idx_eew);
     automatic logic [6:0]        cfboff   = calc_field_byte_off(ce.field_cnt, ce.eew);
-    automatic logic [PLEN-1:0]   eaddr    = ce.sub_phase ? ce.cur_addr
-                                          : (ce.base_addr + idx_off[PLEN-1:0] + {{(PLEN-7){1'b0}}, cfboff});
+    automatic logic [ADDR_W-1:0] eaddr    = ce.sub_phase ? ce.cur_addr
+                                          : (ce.base_addr + idx_off[ADDR_W-1:0] + {{(ADDR_W-7){1'b0}}, cfboff});
     automatic logic [3:0]        esize    = eew_to_bytes(ce.eew);
     automatic logic [2:0]        boff0    = eaddr[2:0];
     automatic logic [3:0]        avail0   = 4'd8 - {1'b0, boff0};
@@ -601,14 +609,14 @@ module vlsu_core
 
     if (iq_is_idx[cand_iq_idx]) begin
       if (!ce.sub_phase) begin
-        iwa            = eaddr[PLEN-1:3];
+        iwa            = eaddr[ADDR_W-1:3];
         exp_mem_boff   = boff0;
         exp_nbytes     = crosses ? avail0 : esize;
         exp_vrf_boff   = vboff0;
         exp_ff_bshift  = 3'd0;
         exp_last_piece = !crosses;
       end else begin
-        iwa            = eaddr[PLEN-1:3] + WORD_W'(1);
+        iwa            = eaddr[ADDR_W-1:3] + WORD_W'(1);
         exp_mem_boff   = 3'd0;
         exp_nbytes     = esize - avail0;
         exp_vrf_boff   = vboff0 + {2'b00, avail0};
@@ -645,26 +653,27 @@ module vlsu_core
   // ---------------------------------------------------------------------------
   // 5. Response Demux (Load TIDs 0..13 vs Store TIDs 14..15) & CQ CAM Lookup
   // ---------------------------------------------------------------------------
-  logic                     rsp_fire;
-  logic [DcacheIdWidth-1:0] rsp_tid;
-  logic                     load_rsp_fire;
-  logic [DcacheIdWidth-1:0] load_rsp_idx;
-  logic                     st_rsp_fire;
-  logic                     st_rsp_slot;
+  logic             rsp_fire;
+  logic [TID_W-1:0] rsp_tid;
+  logic             load_rsp_fire;
+  logic [TID_W-1:0] load_rsp_idx;
+  logic             st_rsp_fire;
+  logic             st_rsp_slot;
 
-  assign rsp_fire      = vlsu_dcache_rsp_valid_i && !vlsu_dcache_rsp_aborted_i;
-  assign rsp_tid       = vlsu_dcache_rsp_tid_i;
-  assign load_rsp_fire = rsp_fire && (rsp_tid < DcacheIdWidth'(ST_TID_BASE));
-  assign load_rsp_idx  = load_rsp_fire ? rsp_tid : '0;
-  assign st_rsp_fire   = rsp_fire && (rsp_tid >= DcacheIdWidth'(ST_TID_BASE));
-  assign st_rsp_slot   = rsp_tid[0];
+  assign mem_rsp_ready_o = 1'b1;
+  assign rsp_fire        = mem_rsp_valid_i && !mem_rsp_i.aborted;
+  assign rsp_tid         = mem_rsp_i.tid[TID_W-1:0];
+  assign load_rsp_fire   = rsp_fire && (rsp_tid < TID_W'(ST_TID_BASE));
+  assign load_rsp_idx    = load_rsp_fire ? rsp_tid : '0;
+  assign st_rsp_fire     = rsp_fire && (rsp_tid >= TID_W'(ST_TID_BASE));
+  assign st_rsp_slot     = rsp_tid[0];
 
-  logic                     cq_merge_hit;
-  logic [DcacheIdWidth-1:0] cq_merge_idx;
-  logic                     cq_has_free;
-  logic [DcacheIdWidth-1:0] cq_free_idx;
-  logic                     exp_do_merge;
-  logic                     exp_do_alloc;
+  logic             cq_merge_hit;
+  logic [TID_W-1:0] cq_merge_idx;
+  logic             cq_has_free;
+  logic [TID_W-1:0] cq_free_idx;
+  logic             exp_do_merge;
+  logic             exp_do_alloc;
 
   always_comb begin
     automatic logic [3:0] max_w = (exp_is_ff && !exp_is_ff_seg && ff_hold_valid_q) ? 4'(MAX_WAITERS - 1) : 4'(MAX_WAITERS);
@@ -677,7 +686,7 @@ module vlsu_core
     for (int i = 0; i < CQ_DEPTH; i++) begin
       if ((cq_q[i].state == CQ_FREE) && !cq_has_free) begin
         cq_has_free = 1'b1;
-        cq_free_idx = DcacheIdWidth'(i);
+        cq_free_idx = TID_W'(i);
       end
 
       if (ENABLE_VLSU_COALESCE && exp_valid && !cq_merge_hit &&
@@ -688,14 +697,14 @@ module vlsu_core
           if (cq_q[i].is_ff && (cq_q[i].ff_iq_idx == exp_iq_idx) && (cq_q[i].state == CQ_OPEN) &&
               (!exp_is_ff_seg || (cq_q[i].ff_first_elem == exp_elem_idx))) begin
             cq_merge_hit = 1'b1;
-            cq_merge_idx = DcacheIdWidth'(i);
+            cq_merge_idx = TID_W'(i);
           end
         end else begin
           if (!cq_q[i].is_ff &&
               ((cq_q[i].state == CQ_OPEN) ||
-               ((cq_q[i].state == CQ_INFLIGHT) && !(load_rsp_fire && (load_rsp_idx == DcacheIdWidth'(i)))))) begin
+               ((cq_q[i].state == CQ_INFLIGHT) && !(load_rsp_fire && (load_rsp_idx == TID_W'(i)))))) begin
             cq_merge_hit = 1'b1;
-            cq_merge_idx = DcacheIdWidth'(i);
+            cq_merge_idx = TID_W'(i);
           end
         end
       end
@@ -717,10 +726,10 @@ module vlsu_core
   logic [2:0]          st_sub_mem_boff;
   logic [3:0]          st_sub_nbytes;
   logic                st_sub_last_piece;
-  logic [PLEN-1:0]     st_paddr;
+  logic [ADDR_W-1:0]   st_paddr;
   logic [2:0]          st_size;
-  logic [XLEN/8-1:0]   st_be;
-  logic [XLEN-1:0]     st_wdata;
+  logic [DATA_W/8-1:0] st_be;
+  logic [DATA_W-1:0]   st_wdata;
   logic                st_has_free_tid;
   logic                st_free_tid_slot;
   logic                st_waw_inflight;
@@ -739,20 +748,20 @@ module vlsu_core
   assign vrf_rd2_vreg_o         = sq_q[sq_exec_ptr_q].vs2 + {2'b00, st_idx_total_boff_comb[8:6]};
 
   always_comb begin
-    automatic sq_entry_t       sc               = sq_q[sq_exec_ptr_q];
-    automatic logic            st_is_idx        = (sc.mode == VLSU_IDX_UNORD) || (sc.mode == VLSU_IDX_ORD);
-    automatic logic [63:0]     st_idx_off       = extract_idx_offset(vrf_rd2_data_i, st_idx_total_boff_comb[5:0], sc.idx_eew);
-    automatic logic [6:0]      st_fboff         = calc_field_byte_off(sc.field_cnt, sc.eew);
-    automatic logic [PLEN-1:0] st_elem_addr     = (st_is_idx ? (sc.base_addr + st_idx_off[PLEN-1:0]) : sc.cur_addr)
-                                                + {{(PLEN-7){1'b0}}, st_fboff};
-    automatic logic [5:0]      st_vrf_boff      = st_total_boff_comb[5:0];
-    automatic logic [3:0]      st_elem_size     = eew_to_bytes(sc.eew);
-    automatic logic [2:0]      st_boff0         = st_elem_addr[2:0];
-    automatic logic [3:0]      st_avail0        = 4'd8 - {1'b0, st_boff0};
-    automatic logic            st_crosses       = (st_elem_size > st_avail0);
-    automatic logic [63:0]     st_elem_bytes64  = 64'd0;
-    automatic logic [63:0]     st_sub_data_lo   = 64'd0;
-    automatic logic            has_older_waiter = 1'b0;
+    automatic sq_entry_t         sc               = sq_q[sq_exec_ptr_q];
+    automatic logic              st_is_idx        = (sc.mode == VLSU_IDX_UNORD) || (sc.mode == VLSU_IDX_ORD);
+    automatic logic [63:0]       st_idx_off       = extract_idx_offset(vrf_rd2_data_i, st_idx_total_boff_comb[5:0], sc.idx_eew);
+    automatic logic [6:0]        st_fboff         = calc_field_byte_off(sc.field_cnt, sc.eew);
+    automatic logic [ADDR_W-1:0] st_elem_addr     = (st_is_idx ? (sc.base_addr + st_idx_off[ADDR_W-1:0]) : sc.cur_addr)
+                                                  + {{(ADDR_W-7){1'b0}}, st_fboff};
+    automatic logic [5:0]        st_vrf_boff      = st_total_boff_comb[5:0];
+    automatic logic [3:0]        st_elem_size     = eew_to_bytes(sc.eew);
+    automatic logic [2:0]        st_boff0         = st_elem_addr[2:0];
+    automatic logic [3:0]        st_avail0        = 4'd8 - {1'b0, st_boff0};
+    automatic logic              st_crosses       = (st_elem_size > st_avail0);
+    automatic logic [63:0]       st_elem_bytes64  = 64'd0;
+    automatic logic [63:0]       st_sub_data_lo   = 64'd0;
+    automatic logic              has_older_waiter = 1'b0;
 
     for (int b = 0; b < 8; b++) begin
       if (({1'b0, st_vrf_boff} + 7'(b)) < 7'(VLENB)) begin
@@ -761,13 +770,13 @@ module vlsu_core
     end
 
     if (!sc.sub_phase) begin
-      st_sub_word_addr  = st_elem_addr[PLEN-1:3];
+      st_sub_word_addr  = st_elem_addr[ADDR_W-1:3];
       st_sub_mem_boff   = st_boff0;
       st_sub_nbytes     = st_crosses ? st_avail0 : st_elem_size;
       st_sub_data_lo    = st_elem_bytes64;
       st_sub_last_piece = !st_crosses;
     end else begin
-      st_sub_word_addr  = st_elem_addr[PLEN-1:3] + WORD_W'(1);
+      st_sub_word_addr  = st_elem_addr[ADDR_W-1:3] + WORD_W'(1);
       st_sub_mem_boff   = 3'd0;
       st_sub_nbytes     = st_elem_size - st_avail0;
       st_sub_data_lo    = st_elem_bytes64 >> ({2'd0, st_avail0} * 6'd8);
@@ -836,16 +845,17 @@ module vlsu_core
   end
 
   // ---------------------------------------------------------------------------
-  // 7. Cache-Line-First Load Selector & HPDcache Port Arbitration (Store > Load)
+  // 7. Cache-Line-First Load Selector & Memory Port Arbitration (Store > Load)
   // ---------------------------------------------------------------------------
-  logic [CQ_DEPTH-1:0]      cq_ff_flush;
-  logic [CQ_DEPTH-1:0]      cq_issue_eligible;
-  logic                     req_load_valid;
-  logic [DcacheIdWidth-1:0] req_load_idx;
-  logic                     sel_store_req;
-  logic                     sel_load_req;
-  logic                     store_req_fire;
-  logic                     load_req_fire;
+  logic [CQ_DEPTH-1:0] cq_ff_flush;
+  logic [CQ_DEPTH-1:0] cq_issue_eligible;
+  logic                req_load_valid;
+  logic [TID_W-1:0]    req_load_idx;
+  logic                load_order_stall;
+  logic                sel_store_req;
+  logic                sel_load_req;
+  logic                store_req_fire;
+  logic                load_req_fire;
 
   always_comb begin
     req_load_valid = 1'b0;
@@ -872,17 +882,17 @@ module vlsu_core
     for (int i = 0; i < CQ_DEPTH; i++) begin
       if (!req_load_valid && cq_issue_eligible[i] && cq_war_flush[i]) begin
         req_load_valid = 1'b1;
-        req_load_idx   = DcacheIdWidth'(i);
+        req_load_idx   = TID_W'(i);
       end
     end
 
-    // Priority 1a: contiguous next 16 B cache-line even word (maximizes AXI burst merging)
+    // Priority 1a: contiguous next 16 B cache-line even word (maximizes downstream burst merging)
     if (!req_load_valid) begin
       for (int i = 0; i < CQ_DEPTH; i++) begin
         if (!req_load_valid && cq_issue_eligible[i] && (cq_q[i].word_addr[0] == 1'b0) &&
-            (cq_q[i].word_addr[WORD_W-1:1] == (last_even_line_q + (PLEN-4)'(1)))) begin
+            (cq_q[i].word_addr[WORD_W-1:1] == (last_even_line_q + (ADDR_W-4)'(1)))) begin
           req_load_valid = 1'b1;
-          req_load_idx   = DcacheIdWidth'(i);
+          req_load_idx   = TID_W'(i);
         end
       end
     end
@@ -892,7 +902,7 @@ module vlsu_core
       for (int i = 0; i < CQ_DEPTH; i++) begin
         if (!req_load_valid && cq_issue_eligible[i] && (cq_q[i].word_addr[0] == 1'b0)) begin
           req_load_valid = 1'b1;
-          req_load_idx   = DcacheIdWidth'(i);
+          req_load_idx   = TID_W'(i);
         end
       end
     end
@@ -902,29 +912,40 @@ module vlsu_core
       for (int i = 0; i < CQ_DEPTH; i++) begin
         if (!req_load_valid && cq_issue_eligible[i]) begin
           req_load_valid = 1'b1;
-          req_load_idx   = DcacheIdWidth'(i);
+          req_load_idx   = TID_W'(i);
         end
       end
     end
   end
 
+  // Optional host store-buffer ordering gate (0-cycle; completely bypassed when ENABLE_HOST_ORDER_SYNC==0)
+  assign load_order_stall = ENABLE_HOST_ORDER_SYNC && !host_stbuf_empty_i;
+
   assign sel_store_req = req_store_valid;
-  assign sel_load_req  = !req_store_valid && req_load_valid;
+  assign sel_load_req  = !req_store_valid && req_load_valid && !load_order_stall;
 
-  assign vlsu_dcache_req_valid_o      = sel_store_req || sel_load_req;
-  assign vlsu_dcache_req_we_o         = sel_store_req;
-  assign vlsu_dcache_req_paddr_o      = sel_store_req ? st_paddr
-                                                      : {cq_q[req_load_idx].word_addr, 3'b000};
-  assign vlsu_dcache_req_tid_o        = sel_store_req ? (DcacheIdWidth'(ST_TID_BASE) + DcacheIdWidth'(st_free_tid_slot))
-                                                      : req_load_idx;
-  assign vlsu_dcache_req_size_o       = sel_store_req ? st_size  : 3'd3;
-  assign vlsu_dcache_req_be_o         = sel_store_req ? st_be    : {(XLEN/8){1'b1}};
-  assign vlsu_dcache_req_wdata_o      = sel_store_req ? st_wdata : '0;
-  assign vlsu_dcache_req_cacheable_o  = 1'b1;
-  assign vlsu_dcache_req_bufferable_o = 1'b1;
+  // Line-level / address store visibility for external host coherence monitoring
+  assign vlsu_st_addr_valid_o = sel_store_req;
+  assign vlsu_st_addr_o       = sel_store_req ? st_paddr : '0;
 
-  assign store_req_fire = sel_store_req && vlsu_dcache_req_ready_i;
-  assign load_req_fire  = sel_load_req  && vlsu_dcache_req_ready_i;
+  assign mem_req_valid_o = sel_store_req || sel_load_req;
+  always_comb begin
+    mem_req_o            = '0;
+    mem_req_o.op         = sel_store_req ? VLSU_MEM_OP_STORE : VLSU_MEM_OP_LOAD;
+    mem_req_o.addr       = sel_store_req ? st_paddr
+                                         : {cq_q[req_load_idx].word_addr, 3'b000};
+    mem_req_o.tid        = sel_store_req ? (TID_W'(ST_TID_BASE) + TID_W'(st_free_tid_slot))
+                                         : req_load_idx;
+    mem_req_o.size       = sel_store_req ? st_size  : 3'd3;
+    mem_req_o.be         = sel_store_req ? st_be    : {(DATA_W/8){1'b1}};
+    mem_req_o.wdata      = sel_store_req ? st_wdata : '0;
+    mem_req_o.cacheable  = 1'b1;
+    mem_req_o.bufferable = 1'b1;
+    mem_req_o.idempotent = 1'b1;
+  end
+
+  assign store_req_fire = sel_store_req && mem_req_ready_i;
+  assign load_req_fire  = sel_load_req  && mem_req_ready_i;
 
   // ---------------------------------------------------------------------------
   // 8. EARTH Load Fan-Out to Shared VRF & Completion Pulse Selection
@@ -956,9 +977,9 @@ module vlsu_core
         wt = cq_q[load_rsp_idx].waiters[w];
         if (wt.valid) begin
           iq_rsp_dec[wt.iq_idx] = iq_rsp_dec[wt.iq_idx] + 10'd1;
-          sdata = vlsu_dcache_rsp_rdata_i >> ({3'd0, wt.mem_boff} * 6'd8);
+          sdata = mem_rsp_i.rdata[DATA_W-1:0] >> ({3'd0, wt.mem_boff} * 6'd8);
           // Segmented FF stages into ff_seg_buf_q and commits atomically on element completion
-          if (!cq_q[load_rsp_idx].is_ff_seg && !iq_q[wt.iq_idx].killed && !vlsu_dcache_rsp_error_i) begin
+          if (!cq_q[load_rsp_idx].is_ff_seg && !iq_q[wt.iq_idx].killed && !mem_rsp_i.error) begin
             if (wt.is_ff_split0) begin
               // Hold lower piece of an unaligned non-seg FF element until its upper piece succeeds
               ff_split0_hit  = 1'b1;
@@ -979,7 +1000,7 @@ module vlsu_core
 
       // Commit previously held non-seg FF split0 piece once its upper piece succeeds on port MAX_WAITERS-1
       if (cq_q[load_rsp_idx].is_ff && !cq_q[load_rsp_idx].is_ff_seg && ff_hold_valid_q &&
-          !iq_q[cq_q[load_rsp_idx].ff_iq_idx].killed && !vlsu_dcache_rsp_error_i) begin
+          !iq_q[cq_q[load_rsp_idx].ff_iq_idx].killed && !mem_rsp_i.error) begin
         vrf_wr_en_o[MAX_WAITERS-1]   = 1'b1;
         vrf_wr_vreg_o[MAX_WAITERS-1] = ff_hold_vreg_q;
         vrf_wr_boff_o[MAX_WAITERS-1] = ff_hold_boff_q;
@@ -1140,7 +1161,7 @@ module vlsu_core
 
         if (cq_q[load_rsp_idx].is_ff) begin
           automatic logic [1:0] fiq = cq_q[load_rsp_idx].ff_iq_idx;
-          if (vlsu_dcache_rsp_error_i) begin
+          if (mem_rsp_i.error) begin
             // Halt remaining expansion on fault; discard partial element state; truncate vl if elem > 0
             ff_hold_valid_q <= 1'b0;
             ff_seg_commit_q <= 1'b0;
@@ -1167,7 +1188,7 @@ module vlsu_core
                 automatic cq_waiter_t  wt_s   = cq_q[load_rsp_idx].waiters[w];
                 if (wt_s.valid) begin
                   automatic logic [2:0]  fslot = wt_s.ff_field;
-                  automatic logic [63:0] sd    = vlsu_dcache_rsp_rdata_i >> ({3'd0, wt_s.mem_boff} * 6'd8);
+                  automatic logic [63:0] sd    = mem_rsp_i.rdata[DATA_W-1:0] >> ({3'd0, wt_s.mem_boff} * 6'd8);
                   automatic logic [7:0]  bm    = nbytes_to_mask(wt_s.nbytes);
                   if (wt_s.ff_bshift == 3'd0) begin
                     ff_seg_buf_q[fslot].valid <= 1'b1;
@@ -1202,7 +1223,7 @@ module vlsu_core
         end
       end
 
-      // 5) Load HPDcache request transitions CQ OPEN -> INFLIGHT
+      // 5) Load memory request transitions CQ OPEN -> INFLIGHT
       if (load_req_fire) begin
         cq_q[req_load_idx].state <= CQ_INFLIGHT;
         vlsu_l1d_req_cnt         <= vlsu_l1d_req_cnt + 64'd1;
@@ -1370,7 +1391,7 @@ module vlsu_core
           iq_q[iq_free_idx].no_wait       <= disp_no_wait;
           iq_q[iq_free_idx].vd            <= vlsu_disp_uop_i.vd_vs3;
           iq_q[iq_free_idx].vs2           <= vlsu_disp_uop_i.vs2;
-          iq_q[iq_free_idx].base_addr     <= vlsu_disp_uop_i.base_addr[PLEN-1:0];
+          iq_q[iq_free_idx].base_addr     <= vlsu_disp_uop_i.base_addr[ADDR_W-1:0];
           iq_q[iq_free_idx].stride_eff    <= disp_stride_eff;
           iq_q[iq_free_idx].cur_addr      <= disp_start_addr;
           iq_q[iq_free_idx].expand_cnt    <= vlsu_disp_uop_i.vstart;
@@ -1399,7 +1420,7 @@ module vlsu_core
           sq_q[sq_alloc_ptr_q].vm           <= vlsu_disp_uop_i.vm;
           sq_q[sq_alloc_ptr_q].vs3          <= vlsu_disp_uop_i.vd_vs3;
           sq_q[sq_alloc_ptr_q].vs2          <= vlsu_disp_uop_i.vs2;
-          sq_q[sq_alloc_ptr_q].base_addr    <= vlsu_disp_uop_i.base_addr[PLEN-1:0];
+          sq_q[sq_alloc_ptr_q].base_addr    <= vlsu_disp_uop_i.base_addr[ADDR_W-1:0];
           sq_q[sq_alloc_ptr_q].stride_eff   <= disp_stride_eff;
           sq_q[sq_alloc_ptr_q].cur_addr     <= disp_start_addr;
           sq_q[sq_alloc_ptr_q].min_word     <= disp_min_word;

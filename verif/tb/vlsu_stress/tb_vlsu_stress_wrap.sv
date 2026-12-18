@@ -190,26 +190,27 @@ module tb_vlsu_stress_wrap
   assign xif_result_data_o     = cvxif_resp.result.data;
 
   vlsu_top #(
-      .ENABLE_VLSU_COALESCE (ENABLE_VLSU_COALESCE),
-      .VLSU_COALESCE_WAIT   (VLSU_COALESCE_WAIT),
-      .VALU_LATENCY         (VALU_LATENCY),
-      .NrRgprPorts          (NrRgprPorts),
-      .XLEN                 (XLEN),
-      .PLEN                 (PLEN),
-      .DcacheIdWidth        (DcacheIdWidth),
-      .readregflags_t       (readregflags_t),
-      .writeregflags_t      (writeregflags_t),
-      .id_t                 (id_t),
-      .hartid_t             (hartid_t),
-      .x_compressed_req_t   (x_compressed_req_t),
-      .x_compressed_resp_t  (x_compressed_resp_t),
-      .x_issue_req_t        (x_issue_req_t),
-      .x_issue_resp_t       (x_issue_resp_t),
-      .x_register_t         (x_register_t),
-      .x_commit_t           (x_commit_t),
-      .x_result_t           (x_result_t),
-      .cvxif_req_t          (cvxif_req_t),
-      .cvxif_resp_t         (cvxif_resp_t)
+      .ENABLE_VLSU_COALESCE   (ENABLE_VLSU_COALESCE),
+      .VLSU_COALESCE_WAIT     (VLSU_COALESCE_WAIT),
+      .VALU_LATENCY           (VALU_LATENCY),
+      .ENABLE_HOST_ORDER_SYNC (1'b0),
+      .NrRgprPorts            (NrRgprPorts),
+      .XLEN                   (XLEN),
+      .PLEN                   (PLEN),
+      .DcacheIdWidth          (DcacheIdWidth),
+      .readregflags_t         (readregflags_t),
+      .writeregflags_t        (writeregflags_t),
+      .id_t                   (id_t),
+      .hartid_t               (hartid_t),
+      .x_compressed_req_t     (x_compressed_req_t),
+      .x_compressed_resp_t    (x_compressed_resp_t),
+      .x_issue_req_t          (x_issue_req_t),
+      .x_issue_resp_t         (x_issue_resp_t),
+      .x_register_t           (x_register_t),
+      .x_commit_t             (x_commit_t),
+      .x_result_t             (x_result_t),
+      .cvxif_req_t            (cvxif_req_t),
+      .cvxif_resp_t           (cvxif_resp_t)
   ) i_vlsu_top (
       .clk_i                       (clk_i),
       .rst_ni                      (rst_ni),
@@ -229,30 +230,34 @@ module tb_vlsu_stress_wrap
       .vlsu_dcache_rsp_rdata_i     (dcache_rsp_rdata_i),
       .vlsu_dcache_rsp_tid_i       (dcache_rsp_tid_i),
       .vlsu_dcache_rsp_error_i     (dcache_rsp_error_i),
-      .vlsu_dcache_rsp_aborted_i   (dcache_rsp_aborted_i)
+      .vlsu_dcache_rsp_aborted_i   (dcache_rsp_aborted_i),
+      .host_stbuf_empty_i          (1'b1),
+      .vlsu_st_pending_o           (),
+      .vlsu_st_addr_valid_o        (),
+      .vlsu_st_addr_o              ()
   );
 
   // Read-only hierarchical probes into VRF and VPU sequencer state
   logic [511:0] dbg_vreg_flat;
-  assign dbg_vreg_flat = i_vlsu_top.i_vpu_vrf.vrf_q[dbg_vrf_vreg_i];
+  assign dbg_vreg_flat = i_vlsu_top.i_vpu_portable_top.i_vpu_vrf.vrf_q[dbg_vrf_vreg_i];
   assign dbg_vrf_data_o = dbg_vreg_flat[({3'd0, dbg_vrf_word_i} * 64) +: 64];
 
   assign dbg_vlsu_busy_o       = i_vlsu_top.vlsu_busy;
   assign dbg_valu_busy_o       = i_vlsu_top.valu_busy;
-  assign dbg_vl_o              = i_vlsu_top.i_vpu_sequencer.vl_q;
-  assign dbg_vtype_vill_o      = i_vlsu_top.i_vpu_sequencer.vtype_q.vill;
-  assign dbg_vtype_vta_o       = i_vlsu_top.i_vpu_sequencer.vtype_q.vta;
-  assign dbg_vtype_vma_o       = i_vlsu_top.i_vpu_sequencer.vtype_q.vma;
-  assign dbg_vtype_vsew_o      = i_vlsu_top.i_vpu_sequencer.vtype_q.vsew;
-  assign dbg_vtype_vlmul_o     = i_vlsu_top.i_vpu_sequencer.vtype_q.vlmul;
-  assign dbg_vrf_vlsu_wr_en_o  = i_vlsu_top.vrf_vlsu_wr_en;
+  assign dbg_vl_o              = i_vlsu_top.i_vpu_portable_top.i_vpu_sequencer.vl_q;
+  assign dbg_vtype_vill_o      = i_vlsu_top.i_vpu_portable_top.i_vpu_sequencer.vtype_q.vill;
+  assign dbg_vtype_vta_o       = i_vlsu_top.i_vpu_portable_top.i_vpu_sequencer.vtype_q.vta;
+  assign dbg_vtype_vma_o       = i_vlsu_top.i_vpu_portable_top.i_vpu_sequencer.vtype_q.vma;
+  assign dbg_vtype_vsew_o      = i_vlsu_top.i_vpu_portable_top.i_vpu_sequencer.vtype_q.vsew;
+  assign dbg_vtype_vlmul_o     = i_vlsu_top.i_vpu_portable_top.i_vpu_sequencer.vtype_q.vlmul;
+  assign dbg_vrf_vlsu_wr_en_o  = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_en;
   for (genvar w = 0; w < 8; w++) begin : gen_dbg_vlsu_wr
-    assign dbg_vrf_vlsu_wr_vreg_o[w*5 +: 5] = i_vlsu_top.vrf_vlsu_wr_vreg[w];
-    assign dbg_vrf_vlsu_wr_boff_o[w*6 +: 6] = i_vlsu_top.vrf_vlsu_wr_boff[w];
-    assign dbg_vrf_vlsu_wr_be_o[w*8 +: 8]   = i_vlsu_top.vrf_vlsu_wr_be[w];
+    assign dbg_vrf_vlsu_wr_vreg_o[w*5 +: 5] = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_vreg[w];
+    assign dbg_vrf_vlsu_wr_boff_o[w*6 +: 6] = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_boff[w];
+    assign dbg_vrf_vlsu_wr_be_o[w*8 +: 8]   = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_be[w];
   end
-  assign dbg_vrf_valu_wr_en_o  = i_vlsu_top.vrf_valu_wr_en;
-  assign dbg_vrf_valu_wr_vreg_o = i_vlsu_top.vrf_valu_wr_vreg;
-  assign dbg_vrf_valu_wr_be_o   = i_vlsu_top.vrf_valu_wr_be;
+  assign dbg_vrf_valu_wr_en_o  = i_vlsu_top.i_vpu_portable_top.vrf_valu_wr_en;
+  assign dbg_vrf_valu_wr_vreg_o = i_vlsu_top.i_vpu_portable_top.vrf_valu_wr_vreg;
+  assign dbg_vrf_valu_wr_be_o   = i_vlsu_top.i_vpu_portable_top.vrf_valu_wr_be;
 
 endmodule

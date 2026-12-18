@@ -150,6 +150,7 @@ module ariane import ariane_pkg::*; #(
       vlsu_top #(
         .ENABLE_VLSU_COALESCE (ENABLE_VLSU_COALESCE),
         .VLSU_COALESCE_WAIT (VLSU_COALESCE_WAIT),
+        .ENABLE_HOST_ORDER_SYNC (1'b0),
         .NrRgprPorts (CVA6Cfg.NrRgprPorts),
         .XLEN (CVA6Cfg.XLEN),
         .PLEN (CVA6Cfg.PLEN),
@@ -186,7 +187,12 @@ module ariane import ariane_pkg::*; #(
         .vlsu_dcache_rsp_rdata_i     ( vlsu_dcache_rsp_rdata      ),
         .vlsu_dcache_rsp_tid_i       ( vlsu_dcache_rsp_tid        ),
         .vlsu_dcache_rsp_error_i     ( vlsu_dcache_rsp_error      ),
-        .vlsu_dcache_rsp_aborted_i   ( vlsu_dcache_rsp_aborted    )
+        .vlsu_dcache_rsp_aborted_i   ( vlsu_dcache_rsp_aborted    ),
+        // TODO: export wbuffer_empty from core/cva6.sv when enabling ENABLE_HOST_ORDER_SYNC=1
+        .host_stbuf_empty_i          ( 1'b1                       ),
+        .vlsu_st_pending_o           ( /* unused */               ),
+        .vlsu_st_addr_valid_o        ( /* unused */               ),
+        .vlsu_st_addr_o              ( /* unused */               )
       );
     end else begin: gen_COPRO_NONE
       assign cvxif_resp.compressed_resp = '0;
