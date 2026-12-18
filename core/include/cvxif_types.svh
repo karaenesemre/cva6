@@ -46,6 +46,8 @@
     logic [Cfg.X_RFW_WIDTH-1:0] data;  /*Register file write data value(s)*/ \
     logic [4:0] rd;  /*Register file destination address(es)*/ \
     writeregflags_t we;  /*Register file write enable(s)*/ \
+    logic exc;  /*Synchronous exception raised by coprocessor*/ \
+    logic [5:0] exccode;  /*Exception cause code when exc==1*/ \
 }
 
 `define CVXIF_REQ_T(Cfg, x_compressed_req_t, x_issue_req_t, x_register_t, x_commit_t) struct packed { \

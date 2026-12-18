@@ -59,13 +59,15 @@ module cvxif_fu
   assign x_valid_o = x_illegal_i || result_valid_i;
   assign x_result_o = result_i.data;
   assign x_trans_id_o = x_illegal_i ? x_trans_id_i : result_i.id;
-  assign x_we_o = result_i.we;
+  assign x_we_o = (result_valid_i && result_i.exc) ? 1'b0 : result_i.we;
   assign x_rd_o = result_i.rd;
 
-  // Handling of illegal instruction exception
+  // Handling of illegal instruction & coprocessor synchronous exceptions (e.g. RVV FF elem-0 fault)
   always_comb begin
-    x_exception_o.valid = x_illegal_i;
-    x_exception_o.cause = x_illegal_i ? riscv::ILLEGAL_INSTR : '0;
+    x_exception_o.valid = x_illegal_i || (result_valid_i && result_i.exc);
+    x_exception_o.cause = x_illegal_i ? riscv::ILLEGAL_INSTR
+                        : (result_valid_i && result_i.exc) ? {{(CVA6Cfg.XLEN-6){1'b0}}, result_i.exccode}
+                                                           : '0;
     //  TODO Optimization : Set exception in IRO.
     x_exception_o.tval = CVA6Cfg.TvalEn ? CVA6Cfg.XLEN'(x_off_instr_i) : '0;
     // Hypervisor exception fields

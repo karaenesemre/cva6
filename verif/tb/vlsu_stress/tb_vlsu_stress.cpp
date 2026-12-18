@@ -49,6 +49,12 @@ struct VecOp {
   uint8_t     expect_illegal;
   uint8_t     expect_ordered;
   uint8_t     is_store;
+  uint8_t     expect_kill;
+  uint32_t    kill_delay;
+  uint8_t     expect_ff_exc;
+  uint8_t     expect_ff_trunc;
+  uint32_t    post_vl;
+  uint32_t    post_vstart;
   std::vector<ExpectedBeat> exp_beats;
   std::string desc;
 };
@@ -78,6 +84,11 @@ struct InflightOp {
   uint8_t  expect_zero_mem = 0;
   uint8_t  expect_ordered = 0;
   uint8_t  is_store = 0;
+  bool     is_killed = false;
+  uint8_t  expect_ff_exc = 0;
+  uint8_t  expect_ff_trunc = 0;
+  uint32_t post_vl = 0;
+  uint32_t post_vstart = 0;
   bool     is_unordered_load = false;
   std::string desc;
 };
@@ -97,6 +108,7 @@ struct PendingMemRsp {
   bool     has_ord_tag = false;
   uint32_t ord_seq_idx = 0;
   uint32_t ord_elem_idx = 0;
+  bool     rsp_error = false;
 };
 
 struct MemWriteTrace {
@@ -145,7 +157,9 @@ static bool load_ops_file(const std::string &path, std::vector<VecOp> &ops) {
     VecOp op{};
     std::string pc_s, instr_s, rs1_s, rs2_s, exp_rd_s;
     unsigned r1v = 0, r2v = 0, wb = 0, rdi = 0, zmem = 0, ill = 0, ord = 0, is_st = 0;
-    if (!(iss >> op.seq_idx >> pc_s >> instr_s >> rs1_s >> rs2_s >> r1v >> r2v >> wb >> rdi >> exp_rd_s >> zmem >> ill >> ord >> is_st)) {
+    unsigned ekill = 0, kdel = 0, eff_exc = 0, eff_trunc = 0, pvl = 0, pvstart = 0;
+    if (!(iss >> op.seq_idx >> pc_s >> instr_s >> rs1_s >> rs2_s >> r1v >> r2v >> wb >> rdi >> exp_rd_s
+              >> zmem >> ill >> ord >> is_st >> ekill >> kdel >> eff_exc >> eff_trunc >> pvl >> pvstart)) {
       return false;
     }
     op.pc = std::stoull(pc_s, nullptr, 16);
@@ -161,6 +175,12 @@ static bool load_ops_file(const std::string &path, std::vector<VecOp> &ops) {
     op.expect_illegal = static_cast<uint8_t>(ill);
     op.expect_ordered = static_cast<uint8_t>(ord);
     op.is_store = static_cast<uint8_t>(is_st);
+    op.expect_kill = static_cast<uint8_t>(ekill);
+    op.kill_delay = kdel;
+    op.expect_ff_exc = static_cast<uint8_t>(eff_exc);
+    op.expect_ff_trunc = static_cast<uint8_t>(eff_trunc);
+    op.post_vl = pvl;
+    op.post_vstart = pvstart;
     std::getline(iss, op.desc);
     // Trim leading tabs/spaces
     size_t pos = op.desc.find_first_not_of(" \t");
@@ -190,6 +210,12 @@ int main(int argc, char **argv) {
 
   std::string ops_path, init_mem_path, gold_mem_path, gold_vrf_path;
   uint64_t mem_base = 0x80010000ULL;
+  uint64_t fault_base = 0ULL;
+  uint64_t fault_size = 0x400ULL;
+  int64_t  exp_ff_trunc = -1;
+  int64_t  exp_ff_exc = -1;
+  bool     check_vstart = false;
+  bool     check_vl_final = false;
   uint32_t seed = 101;
   int      profile = 0;
   int      commit_delay = 0;
@@ -203,6 +229,12 @@ int main(int argc, char **argv) {
     else if (a == "--gold-mem" && i + 1 < argc) gold_mem_path = argv[++i];
     else if (a == "--gold-vrf" && i + 1 < argc) gold_vrf_path = argv[++i];
     else if (a == "--mem-base" && i + 1 < argc) mem_base = std::stoull(argv[++i], nullptr, 0);
+    else if (a == "--fault-base" && i + 1 < argc) fault_base = std::stoull(argv[++i], nullptr, 0);
+    else if (a == "--fault-size" && i + 1 < argc) fault_size = std::stoull(argv[++i], nullptr, 0);
+    else if (a == "--exp-ff-trunc" && i + 1 < argc) exp_ff_trunc = std::stoll(argv[++i]);
+    else if (a == "--exp-ff-exc" && i + 1 < argc) exp_ff_exc = std::stoll(argv[++i]);
+    else if (a == "--check-vstart") check_vstart = true;
+    else if (a == "--check-vl-final") check_vl_final = true;
     else if (a == "--seed" && i + 1 < argc) seed = static_cast<uint32_t>(std::stoul(argv[++i]));
     else if (a == "--profile" && i + 1 < argc) profile = std::stoi(argv[++i]);
     else if (a == "--commit-delay" && i + 1 < argc) commit_delay = std::stoi(argv[++i]);
@@ -358,6 +390,17 @@ int main(int argc, char **argv) {
   std::deque<ActiveOrderedTrack> store_op_queue;
   std::deque<ActiveOrderedTrack> ordered_load_queue;
   int active_unordered_loads = 0;
+  uint64_t expected_total_store_beats = 0;
+  bool has_any_killed_op = false;
+  for (const auto &op : ops) {
+    if (op.expect_kill) has_any_killed_op = true;
+    if (op.is_store && !op.expect_illegal && !op.expect_kill) {
+      expected_total_store_beats += op.exp_beats.size();
+    }
+  }
+  auto in_fault_region = [&](uint64_t word_addr) -> bool {
+    return (fault_base != 0ULL) && (word_addr >= fault_base) && ((word_addr + 8ULL) <= (fault_base + fault_size));
+  };
 
   size_t   issue_ptr = 0;
   uint64_t cycle = 0;
@@ -399,7 +442,9 @@ int main(int argc, char **argv) {
       driving_rsp = true;
 
       uint64_t rdata = 0;
-      if (!chosen_rsp.is_store) {
+      if (chosen_rsp.rsp_error) {
+        rdata = 0xDEADBEEFDEADBEEFULL;
+      } else if (!chosen_rsp.is_store) {
         uint64_t off = chosen_rsp.word_addr - mem_base;
         for (int b = 0; b < 8; b++) {
           rdata |= (static_cast<uint64_t>(sim_mem[off + b]) << (b * 8));
@@ -421,7 +466,7 @@ int main(int argc, char **argv) {
       top->dcache_rsp_valid_i = 1;
       top->dcache_rsp_rdata_i = rdata;
       top->dcache_rsp_tid_i = chosen_rsp.tid;
-      top->dcache_rsp_error_i = 0;
+      top->dcache_rsp_error_i = chosen_rsp.rsp_error ? 1 : 0;
       top->dcache_rsp_aborted_i = 0;
     } else {
       top->dcache_rsp_valid_i = 0;
@@ -435,8 +480,26 @@ int main(int argc, char **argv) {
     bool req_ready = next_req_ready();
     top->dcache_req_ready_i = req_ready ? 1 : 0;
 
-    // 3. Drive CV-X-IF issue (zero-bubble back-to-back!) + deferred commit if enabled
-    bool try_issue = (issue_ptr < ops.size()) && !free_xif_ids.empty();
+    // Check if an older inflight op has a scheduled deferred commit/kill ready this cycle
+    int deferred_commit_id = -1;
+    for (int id = 0; id < NUM_XIF_IDS; id++) {
+      if (inflight[id].active && !inflight[id].committed && inflight[id].commit_cycle <= cycle) {
+        deferred_commit_id = id;
+        break;
+      }
+    }
+
+    // 3. Drive CV-X-IF issue (zero-bubble back-to-back!)
+    bool next_needs_same_cyc_commit = false;
+    if (issue_ptr < ops.size()) {
+      const VecOp &nop = ops[issue_ptr];
+      if (!nop.expect_illegal) {
+        next_needs_same_cyc_commit = (nop.expect_kill && nop.kill_delay == 0) ||
+                                     (!nop.expect_kill && commit_delay == 0);
+      }
+    }
+    bool try_issue = (issue_ptr < ops.size()) && !free_xif_ids.empty() &&
+                     !(deferred_commit_id >= 0 && next_needs_same_cyc_commit);
     uint8_t cand_id = try_issue ? free_xif_ids.front() : 0;
     if (try_issue) {
       const VecOp &op = ops[issue_ptr];
@@ -469,30 +532,30 @@ int main(int argc, char **argv) {
     top->clk_i = 0;
     top->eval();
 
-    // Handle commit channel:
-    // commit_delay == 0 -> same-cycle commit on issue handshake (exact CVA6 behavior!)
-    // commit_delay >  0 -> deferred commit on scheduled commit_cycle
-    int deferred_commit_id = -1;
-    if (commit_delay == 0) {
-      if (try_issue && top->xif_issue_ready_o && top->xif_issue_accept_o) {
+    // Handle commit / kill channel
+    bool same_cyc_kill_fired = false;
+    bool same_cyc_commit_fired = false;
+    if (deferred_commit_id >= 0) {
+      top->xif_commit_valid_i = 1;
+      top->xif_commit_id_i = static_cast<uint8_t>(deferred_commit_id);
+      top->xif_commit_hartid_i = 0;
+      top->xif_commit_kill_i = inflight[deferred_commit_id].is_killed ? 1 : 0;
+      top->eval();
+    } else if (try_issue && top->xif_issue_ready_o && top->xif_issue_accept_o) {
+      const VecOp &op = ops[issue_ptr];
+      if (op.expect_kill && op.kill_delay == 0) {
+        top->xif_commit_valid_i = 1;
+        top->xif_commit_id_i = cand_id;
+        top->xif_commit_hartid_i = 0;
+        top->xif_commit_kill_i = 1;
+        same_cyc_kill_fired = true;
+        top->eval();
+      } else if (!op.expect_kill && commit_delay == 0) {
         top->xif_commit_valid_i = 1;
         top->xif_commit_id_i = cand_id;
         top->xif_commit_hartid_i = 0;
         top->xif_commit_kill_i = 0;
-        top->eval();
-      }
-    } else {
-      for (int id = 0; id < NUM_XIF_IDS; id++) {
-        if (inflight[id].active && !inflight[id].committed && inflight[id].commit_cycle <= cycle) {
-          deferred_commit_id = id;
-          break;
-        }
-      }
-      if (deferred_commit_id >= 0) {
-        top->xif_commit_valid_i = 1;
-        top->xif_commit_id_i = static_cast<uint8_t>(deferred_commit_id);
-        top->xif_commit_hartid_i = 0;
-        top->xif_commit_kill_i = 0;
+        same_cyc_commit_fired = true;
         top->eval();
       }
     }
@@ -505,6 +568,8 @@ int main(int argc, char **argv) {
     uint8_t  res_rd   = top->xif_result_rd_o;
     bool     res_we   = (top->xif_result_we_o != 0);
     uint64_t res_data = top->xif_result_data_o;
+    bool     res_exc  = (top->xif_result_exc_o != 0);
+    uint8_t  res_exccode = top->xif_result_exccode_o;
 
     bool     dreq_valid = (top->dcache_req_valid_o != 0);
     bool     dreq_we    = (top->dcache_req_we_o != 0);
@@ -556,7 +621,9 @@ int main(int argc, char **argv) {
     // Check invalid/out-of-bounds memory request (catches vl=0 bug immediately!)
     if (dreq_valid) {
       uint64_t word_addr = dreq_paddr & ~7ULL;
-      if (word_addr < mem_base || (word_addr + 8) > (mem_base + mem_size)) {
+      bool in_valid_mem = (word_addr >= mem_base && (word_addr + 8) <= (mem_base + mem_size));
+      bool in_fault_win = in_fault_region(word_addr);
+      if (!in_valid_mem && !in_fault_win) {
         const VecOp *lo = last_issued_op();
         std::ostringstream oss;
         oss << "FAIL [INVALID_MEM_TXN] cycle=" << cycle
@@ -603,6 +670,7 @@ int main(int argc, char **argv) {
       }
 
       if (dreq_we) {
+        bool is_fault_addr = in_fault_region(word_addr);
         // Check WAR: is any older load currently inflight on this exact 8B word?
         for (const auto &pr : pending_rsps) {
           if (!pr.is_store && pr.word_addr == word_addr &&
@@ -622,7 +690,17 @@ int main(int argc, char **argv) {
         uint32_t ord_elem_tag = 0;
 
         // Track in-order store queue & enforce strict element-order serialization for vsoxei*
-        if (!store_op_queue.empty()) {
+        if (store_op_queue.empty()) {
+          if (has_any_killed_op) {
+            std::ostringstream oss;
+            oss << "FAIL [KILLED_STORE_LEAKED] cycle=" << cycle
+                << " pc=0x" << std::hex << std::setw(8) << std::setfill('0') << (lo ? lo->pc : 0)
+                << " instr=0x" << std::setw(8) << (lo ? lo->instr : 0)
+                << " addr=0x" << std::setw(14) << dreq_paddr
+                << " (store write fired with no non-killed store expected)";
+            record_fail(oss.str());
+          }
+        } else {
           ActiveOrderedTrack &st = store_op_queue.front();
           if (st.beat_idx < st.exp_beats.size()) {
             const ExpectedBeat &eb = st.exp_beats[st.beat_idx];
@@ -637,8 +715,6 @@ int main(int argc, char **argv) {
                     << " observed_addr=0x" << dreq_paddr;
                 record_fail(oss.str());
               }
-              // Check strict element serialization: element k+1 must NEVER issue while element k is pending
-              // (2-piece unaligned split-beats share the same eb.elem_idx and are allowed)
               for (const auto &pr : pending_rsps) {
                 if (pr.is_store && pr.has_ord_tag && pr.ord_seq_idx == st.seq_idx &&
                     pr.ord_elem_idx != eb.elem_idx) {
@@ -664,24 +740,27 @@ int main(int argc, char **argv) {
           }
         }
 
-        // Apply byte-enabled store to simulated memory
-        for (int b = 0; b < 8; b++) {
-          if ((dreq_be >> b) & 1) {
-            uint8_t bv = static_cast<uint8_t>((dreq_wdata >> (b * 8)) & 0xFF);
-            sim_mem[off + b] = bv;
-            mem_wr_trace[off + b] = {cycle, lo ? lo->pc : 0, lo ? lo->instr : 0,
-                                     word_addr + b, bv, lo ? lo->desc : ""};
+        // Apply byte-enabled store to simulated memory (unless fault window)
+        if (!is_fault_addr) {
+          for (int b = 0; b < 8; b++) {
+            if ((dreq_be >> b) & 1) {
+              uint8_t bv = static_cast<uint8_t>((dreq_wdata >> (b * 8)) & 0xFF);
+              sim_mem[off + b] = bv;
+              mem_wr_trace[off + b] = {cycle, lo ? lo->pc : 0, lo ? lo->instr : 0,
+                                       word_addr + b, bv, lo ? lo->desc : ""};
+            }
           }
         }
         uint64_t lat = next_store_latency(total_mem_writes);
         pending_rsps.push_back({
             true, dreq_tid, dreq_paddr, word_addr, cycle, cycle + lat, 0,
             lo ? lo->seq_idx : 0, lo ? lo->pc : 0, lo ? lo->instr : 0, lo ? lo->desc : "",
-            ord_tag_valid, ord_seq_tag, ord_elem_tag
+            ord_tag_valid, ord_seq_tag, ord_elem_tag, is_fault_addr
         });
         tid_busy[dreq_tid] = true;
         total_mem_writes++;
       } else {
+        bool is_fault_addr = in_fault_region(word_addr);
         bool     ord_tag_valid = false;
         uint32_t ord_seq_tag = 0;
         uint32_t ord_elem_tag = 0;
@@ -697,7 +776,6 @@ int main(int argc, char **argv) {
           }
           if (matched_ol != nullptr) {
             const ExpectedBeat &eb = matched_ol->exp_beats[matched_ol->beat_idx];
-            // Assert element k+1 read is NEVER issued while element k read response is still pending
             for (const auto &pr : pending_rsps) {
               if (!pr.is_store && pr.has_ord_tag && pr.ord_seq_idx == matched_ol->seq_idx &&
                   pr.ord_elem_idx != eb.elem_idx) {
@@ -717,7 +795,6 @@ int main(int argc, char **argv) {
             ord_elem_tag = eb.elem_idx;
             matched_ol->beat_idx++;
           } else if (active_unordered_loads == 0) {
-            // No unordered load is inflight, so this read MUST belong to the active ordered load -> out-of-order!
             const ActiveOrderedTrack &ol = ordered_load_queue.front();
             uint64_t exp_waddr = (ol.beat_idx < ol.exp_beats.size()) ? ol.exp_beats[ol.beat_idx].word_addr : 0;
             uint32_t exp_elem  = (ol.beat_idx < ol.exp_beats.size()) ? ol.exp_beats[ol.beat_idx].elem_idx : 0;
@@ -740,9 +817,12 @@ int main(int argc, char **argv) {
           }
         }
 
-        uint64_t snap = 0;
-        for (int b = 0; b < 8; b++) {
-          snap |= (static_cast<uint64_t>(sim_mem[off + b]) << (b * 8));
+        uint64_t snap = 0xDEADBEEFDEADBEEFULL;
+        if (!is_fault_addr) {
+          snap = 0;
+          for (int b = 0; b < 8; b++) {
+            snap |= (static_cast<uint64_t>(sim_mem[off + b]) << (b * 8));
+          }
         }
         uint64_t lat = next_read_latency(total_mem_reads);
         min_rd_lat_seen = std::min(min_rd_lat_seen, lat);
@@ -750,7 +830,7 @@ int main(int argc, char **argv) {
         pending_rsps.push_back({
             false, dreq_tid, dreq_paddr, word_addr, cycle, cycle + lat, snap,
             lo ? lo->seq_idx : 0, lo ? lo->pc : 0, lo ? lo->instr : 0, lo ? lo->desc : "",
-            ord_tag_valid, ord_seq_tag, ord_elem_tag
+            ord_tag_valid, ord_seq_tag, ord_elem_tag, is_fault_addr
         });
         tid_busy[dreq_tid] = true;
         total_mem_reads++;
@@ -769,12 +849,18 @@ int main(int argc, char **argv) {
       pending_rsps.erase(pending_rsps.begin() + static_cast<ptrdiff_t>(chosen_pos));
     }
 
-    // 7. Update deferred commit state
+    // 7. Update deferred commit / kill state
     if (deferred_commit_id >= 0) {
-      inflight[deferred_commit_id].committed = true;
+      if (inflight[deferred_commit_id].is_killed) {
+        inflight[deferred_commit_id].active = false;
+        inflight[deferred_commit_id].committed = true;
+        free_xif_ids.push_back(static_cast<uint8_t>(deferred_commit_id));
+      } else {
+        inflight[deferred_commit_id].committed = true;
+      }
     }
 
-    // 8. Handle CV-X-IF issue handshake (including expected ILLEGAL_INSTR reject verification)
+    // 8. Handle CV-X-IF issue handshake (including expected ILLEGAL_INSTR reject & kill verification)
     if (issue_hs) {
       const VecOp &op = ops[issue_ptr];
       if (op.expect_illegal) {
@@ -786,6 +872,15 @@ int main(int argc, char **argv) {
               << " (" << op.desc << ") addr=N/A expected_hex=REJECT(0) observed_hex=ACCEPT(1)";
           record_fail(oss.str());
           break;
+        }
+        if (check_vstart && top->dbg_vstart_o != op.post_vstart) {
+          std::ostringstream oss;
+          oss << "FAIL [VSTART_ILLEGAL_CORRUPTED] cycle=" << cycle
+              << " pc=0x" << std::hex << std::setw(8) << std::setfill('0') << op.pc
+              << " instr=0x" << std::setw(8) << op.instr
+              << " (" << op.desc << ") expected_vstart=" << std::dec << op.post_vstart
+              << " observed_vstart=" << int(top->dbg_vstart_o);
+          record_fail(oss.str());
         }
         // Correctly rejected with accept==0 (ILLEGAL_INSTR): no CV-X-IF result expected
         issue_ptr++;
@@ -799,41 +894,54 @@ int main(int argc, char **argv) {
           record_fail(oss.str());
           break;
         }
-        free_xif_ids.pop_front();
-        InflightOp &slot = inflight[cand_id];
-        slot.active = true;
-        slot.seq_idx = op.seq_idx;
-        slot.pc = op.pc;
-        slot.instr = op.instr;
-        slot.issue_cycle = cycle;
-        slot.committed = (commit_delay == 0);
-        if (commit_delay > 0) {
-          std::uniform_int_distribution<int> cd(1, commit_delay);
-          slot.commit_cycle = cycle + static_cast<uint64_t>(cd(rng));
+        if (same_cyc_kill_fired) {
+          issue_ptr++;
         } else {
-          slot.commit_cycle = cycle;
+          free_xif_ids.pop_front();
+          InflightOp &slot = inflight[cand_id];
+          slot.active = true;
+          slot.seq_idx = op.seq_idx;
+          slot.pc = op.pc;
+          slot.instr = op.instr;
+          slot.issue_cycle = cycle;
+          slot.is_killed = (op.expect_kill != 0);
+          slot.committed = same_cyc_commit_fired;
+          if (slot.is_killed) {
+            slot.commit_cycle = cycle + op.kill_delay;
+          } else if (commit_delay > 0) {
+            std::uniform_int_distribution<int> cd(1, commit_delay);
+            slot.commit_cycle = cycle + static_cast<uint64_t>(cd(rng));
+          } else {
+            slot.commit_cycle = cycle;
+          }
+          slot.expect_rd_wb = op.expect_rd_wb;
+          slot.rd_idx = op.rd_idx;
+          slot.expect_rd_val = op.expect_rd_val;
+          slot.expect_zero_mem = op.expect_zero_mem;
+          slot.expect_ordered = op.expect_ordered;
+          slot.is_store = op.is_store;
+          slot.expect_ff_exc = op.expect_ff_exc;
+          slot.expect_ff_trunc = op.expect_ff_trunc;
+          slot.post_vl = op.post_vl;
+          slot.post_vstart = op.post_vstart;
+          slot.is_unordered_load = (!op.is_store && !op.expect_ordered && !op.expect_zero_mem &&
+                                    !op.expect_kill && ((op.instr & 0x7FU) == 0x07U));
+          slot.desc = op.desc;
+          if (!slot.is_killed) {
+            if (op.is_store && !op.exp_beats.empty()) {
+              store_op_queue.push_back({
+                  op.seq_idx, op.pc, op.instr, op.expect_ordered, op.is_store, 0, op.exp_beats, op.desc
+              });
+            } else if (!op.is_store && op.expect_ordered && !op.exp_beats.empty()) {
+              ordered_load_queue.push_back({
+                  op.seq_idx, op.pc, op.instr, op.expect_ordered, op.is_store, 0, op.exp_beats, op.desc
+              });
+            } else if (slot.is_unordered_load) {
+              active_unordered_loads++;
+            }
+          }
+          issue_ptr++;
         }
-        slot.expect_rd_wb = op.expect_rd_wb;
-        slot.rd_idx = op.rd_idx;
-        slot.expect_rd_val = op.expect_rd_val;
-        slot.expect_zero_mem = op.expect_zero_mem;
-        slot.expect_ordered = op.expect_ordered;
-        slot.is_store = op.is_store;
-        slot.is_unordered_load = (!op.is_store && !op.expect_ordered && !op.expect_zero_mem &&
-                                  ((op.instr & 0x7FU) == 0x07U));
-        slot.desc = op.desc;
-        if (op.is_store && !op.exp_beats.empty()) {
-          store_op_queue.push_back({
-              op.seq_idx, op.pc, op.instr, op.expect_ordered, op.is_store, 0, op.exp_beats, op.desc
-          });
-        } else if (!op.is_store && op.expect_ordered && !op.exp_beats.empty()) {
-          ordered_load_queue.push_back({
-              op.seq_idx, op.pc, op.instr, op.expect_ordered, op.is_store, 0, op.exp_beats, op.desc
-          });
-        } else if (slot.is_unordered_load) {
-          active_unordered_loads++;
-        }
-        issue_ptr++;
       }
     }
 
@@ -842,8 +950,19 @@ int main(int argc, char **argv) {
       InflightOp &slot = inflight[res_id];
       if (!slot.active) {
         std::ostringstream oss;
-        oss << "FAIL [SPURIOUS_XIF_RESULT] cycle=" << cycle << " id=" << int(res_id);
+        oss << (has_any_killed_op ? "FAIL [KILLED_OP_RESULT] cycle=" : "FAIL [SPURIOUS_XIF_RESULT] cycle=")
+            << cycle << " id=" << int(res_id);
         record_fail(oss.str());
+      } else if (slot.is_killed) {
+        std::ostringstream oss;
+        oss << "FAIL [KILLED_OP_RESULT] cycle=" << cycle
+            << " pc=0x" << std::hex << std::setw(8) << std::setfill('0') << slot.pc
+            << " instr=0x" << std::setw(8) << slot.instr
+            << " (" << slot.desc << ") id=" << std::dec << int(res_id)
+            << " (op retired result before/despite deferred commit_kill=1)";
+        record_fail(oss.str());
+        slot.active = false;
+        free_xif_ids.push_back(res_id);
       } else {
         if (slot.expect_rd_wb) {
           if (!res_we || res_rd != slot.rd_idx || res_data != slot.expect_rd_val) {
@@ -855,6 +974,56 @@ int main(int argc, char **argv) {
                 << " expected_hex=0x" << std::hex << std::setw(16) << std::setfill('0') << slot.expect_rd_val
                 << " observed_hex=0x" << std::setw(16) << res_data
                 << " (we=" << int(res_we) << " obs_rd=x" << std::dec << int(res_rd) << ")";
+            record_fail(oss.str());
+          }
+        }
+        if (slot.expect_ff_exc) {
+          if (top->dbg_vl_o != slot.post_vl) {
+            std::ostringstream oss;
+            oss << "FAIL [FF_EXC_VL_CORRUPTED] cycle=" << cycle
+                << " pc=0x" << std::hex << std::setw(8) << std::setfill('0') << slot.pc
+                << " instr=0x" << std::setw(8) << slot.instr
+                << " (" << slot.desc << ") expected_vl=" << std::dec << slot.post_vl
+                << " observed_vl=" << int(top->dbg_vl_o);
+            record_fail(oss.str());
+          }
+          // Verify CV-X-IF / vlsu_host_result_t synchronous exception signaling (exc==1, exccode==5 Load Access Fault)
+          bool host_exc_reported = res_exc && (res_exccode == 5);
+          if (!host_exc_reported) {
+            std::ostringstream oss;
+            oss << "FAIL [FF_EXC_NOT_REPORTED_ON_HOST_IF] cycle=" << cycle
+                << " pc=0x" << std::hex << std::setw(8) << std::setfill('0') << slot.pc
+                << " instr=0x" << std::setw(8) << slot.instr
+                << " (" << slot.desc << ") expected_exc=1(cause=5) observed_host_exc=" << std::dec << int(res_exc)
+                << "(cause=" << int(res_exccode) << ")"
+                << " (internal vlsu_ff_exc_cnt=" << top->dbg_ff_exc_cnt_o
+                << ", vl_q=" << int(top->dbg_vl_o) << ")";
+            record_fail(oss.str());
+          }
+        }
+        if (slot.expect_ff_trunc) {
+          if (top->dbg_vl_o != slot.post_vl) {
+            std::ostringstream oss;
+            oss << "FAIL [FF_VL_TRUNC_MISMATCH] cycle=" << cycle
+                << " pc=0x" << std::hex << std::setw(8) << std::setfill('0') << slot.pc
+                << " instr=0x" << std::setw(8) << slot.instr
+                << " (" << slot.desc << ") expected_vl=" << std::dec << slot.post_vl
+                << " observed_vl=" << int(top->dbg_vl_o);
+            record_fail(oss.str());
+          }
+        }
+        if (check_vstart) {
+          bool other_active = false;
+          for (int k = 0; k < NUM_XIF_IDS; k++) {
+            if (k != res_id && inflight[k].active) other_active = true;
+          }
+          if (!other_active && top->dbg_vstart_o != slot.post_vstart) {
+            std::ostringstream oss;
+            oss << "FAIL [VSTART_MISMATCH] cycle=" << cycle
+                << " pc=0x" << std::hex << std::setw(8) << std::setfill('0') << slot.pc
+                << " instr=0x" << std::setw(8) << slot.instr
+                << " (" << slot.desc << ") expected_vstart=" << std::dec << slot.post_vstart
+                << " observed_vstart=" << int(top->dbg_vstart_o);
             record_fail(oss.str());
           }
         }
@@ -917,6 +1086,61 @@ int main(int argc, char **argv) {
         << " instr=0x" << std::setw(8) << (stuck_op ? stuck_op->instr : 0)
         << " (" << (stuck_op ? stuck_op->desc : "none") << ")";
     record_fail(oss.str());
+  }
+
+  // Post-drain resource leak check (sb_q, iq_q, cq_q, sq_q MUST all be empty)
+  if (top->dbg_sb_valid_o != 0 || top->dbg_iq_valid_o != 0 ||
+      top->dbg_cq_busy_o != 0 || top->dbg_sq_valid_o != 0) {
+    std::ostringstream oss;
+    oss << "FAIL [RESOURCE_LEAK] cycle=" << cycle
+        << " sb_valid=0x" << std::hex << int(top->dbg_sb_valid_o)
+        << " iq_valid=0x" << int(top->dbg_iq_valid_o)
+        << " cq_busy=0x" << int(top->dbg_cq_busy_o)
+        << " sq_valid=0x" << int(top->dbg_sq_valid_o);
+    record_fail(oss.str());
+  }
+
+  // Killed-store total write count check
+  if (has_any_killed_op && total_mem_writes > expected_total_store_beats) {
+    std::ostringstream oss;
+    oss << "FAIL [KILLED_STORE_LEAKED] cycle=" << cycle
+        << " expected_writes=" << std::dec << expected_total_store_beats
+        << " observed_writes=" << total_mem_writes;
+    record_fail(oss.str());
+  }
+
+  // Fault-only-first diagnostic counter checks
+  if (exp_ff_trunc >= 0 && top->dbg_ff_trunc_cnt_o != static_cast<uint64_t>(exp_ff_trunc)) {
+    std::ostringstream oss;
+    oss << "FAIL [FF_TRUNC_CNT_MISMATCH] cycle=" << cycle
+        << " expected=" << std::dec << exp_ff_trunc
+        << " observed=" << top->dbg_ff_trunc_cnt_o;
+    record_fail(oss.str());
+  }
+  if (exp_ff_exc >= 0 && top->dbg_ff_exc_cnt_o != static_cast<uint64_t>(exp_ff_exc)) {
+    std::ostringstream oss;
+    oss << "FAIL [FF_EXC_CNT_MISMATCH] cycle=" << cycle
+        << " expected=" << std::dec << exp_ff_exc
+        << " observed=" << top->dbg_ff_exc_cnt_o;
+    record_fail(oss.str());
+  }
+
+  // Final architectural vl / vstart check (catches speculative vsetvli kill corruption & vstart leaks)
+  if (!ops.empty()) {
+    if (check_vl_final && top->dbg_vl_o != ops.back().post_vl) {
+      std::ostringstream oss;
+      oss << "FAIL [FINAL_VL_MISMATCH] cycle=" << cycle
+          << " expected_vl=" << std::dec << ops.back().post_vl
+          << " observed_vl=" << int(top->dbg_vl_o);
+      record_fail(oss.str());
+    }
+    if (check_vstart && top->dbg_vstart_o != ops.back().post_vstart) {
+      std::ostringstream oss;
+      oss << "FAIL [FINAL_VSTART_MISMATCH] cycle=" << cycle
+          << " expected_vstart=" << std::dec << ops.back().post_vstart
+          << " observed_vstart=" << int(top->dbg_vstart_o);
+      record_fail(oss.str());
+    }
   }
 
   // Read full 32 x 64-byte VRF state directly from DUT

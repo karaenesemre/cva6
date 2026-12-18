@@ -145,6 +145,8 @@ module cvxif_example_coprocessor
     cvxif_resp_o.result.data   = result;
     cvxif_resp_o.result.rd     = rd;
     cvxif_resp_o.result.we     = we;
+    cvxif_resp_o.result.exc    = 1'b0;
+    cvxif_resp_o.result.exccode = 6'd0;
   end
 
 

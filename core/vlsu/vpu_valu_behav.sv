@@ -26,6 +26,7 @@ module vpu_valu_behav
     input  logic                     valu_disp_valid_i,
     output logic                     valu_disp_ready_o,
     input  valu_uop_t                valu_disp_uop_i,
+    input  logic                     valu_disp_commit_i,
     input  logic                     valu_disp_kill_i,
 
     // Deferred host kill channel from vpu_sequencer
@@ -62,6 +63,7 @@ module vpu_valu_behav
 
   valu_state_e state_q;
   valu_uop_t   uop_q;
+  logic        committed_q;
   logic [2:0]  reg_idx_q;
   logic [7:0]  lat_cnt_q;
 
@@ -73,9 +75,13 @@ module vpu_valu_behav
   assign vrf_rd1_vreg_o = uop_q.vs1 + {2'b00, reg_idx_q};
   assign vrf_rd2_vreg_o = uop_q.vd  + {2'b00, reg_idx_q};
 
+  logic cur_commit_hit;
   logic cur_killed;
-  assign cur_killed = (state_q == VALU_EXEC) && valu_commit_valid_i && valu_commit_kill_i &&
-                      (valu_commit_cmd_id_i == uop_q.cmd_id);
+  logic cur_committed;
+  assign cur_commit_hit = (state_q == VALU_EXEC) && valu_commit_valid_i &&
+                          (valu_commit_cmd_id_i == uop_q.cmd_id);
+  assign cur_killed     = cur_commit_hit && valu_commit_kill_i;
+  assign cur_committed  = committed_q || (cur_commit_hit && !valu_commit_kill_i);
 
   logic is_last_reg;
   assign is_last_reg = ({1'b0, reg_idx_q} + 4'd1 >= uop_q.nregs);
@@ -211,7 +217,7 @@ module vpu_valu_behav
   end
 
   logic fire_write;
-  assign fire_write = (state_q == VALU_EXEC) && !cur_killed && (lat_cnt_q == 8'd0);
+  assign fire_write = (state_q == VALU_EXEC) && cur_committed && !cur_killed && (lat_cnt_q == 8'd0);
 
   assign vrf_wr_en_o        = fire_write;
   assign vrf_wr_vreg_o      = uop_q.vd + {2'b00, reg_idx_q};
@@ -226,33 +232,44 @@ module vpu_valu_behav
   // ---------------------------------------------------------------------------
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      state_q   <= VALU_IDLE;
-      uop_q     <= '0;
-      reg_idx_q <= 3'd0;
-      lat_cnt_q <= 8'd0;
+      state_q     <= VALU_IDLE;
+      uop_q       <= '0;
+      committed_q <= 1'b0;
+      reg_idx_q   <= 3'd0;
+      lat_cnt_q   <= 8'd0;
     end else begin
       unique case (state_q)
         VALU_IDLE: begin
           if (valu_disp_valid_i && valu_disp_ready_o && !valu_disp_kill_i) begin
-            state_q   <= VALU_EXEC;
-            uop_q     <= valu_disp_uop_i;
-            reg_idx_q <= 3'd0;
-            lat_cnt_q <= 8'(INIT_LAT);
+            state_q     <= VALU_EXEC;
+            uop_q       <= valu_disp_uop_i;
+            committed_q <= valu_disp_commit_i;
+            reg_idx_q   <= 3'd0;
+            lat_cnt_q   <= 8'(INIT_LAT);
           end
         end
 
         VALU_EXEC: begin
           if (cur_killed) begin
-            state_q   <= VALU_IDLE;
-            reg_idx_q <= 3'd0;
-            lat_cnt_q <= 8'd0;
-          end else if (lat_cnt_q != 8'd0) begin
-            lat_cnt_q <= lat_cnt_q - 8'd1;
-          end else if (is_last_reg) begin
-            state_q   <= VALU_IDLE;
-            reg_idx_q <= 3'd0;
+            state_q     <= VALU_IDLE;
+            committed_q <= 1'b0;
+            reg_idx_q   <= 3'd0;
+            lat_cnt_q   <= 8'd0;
           end else begin
-            reg_idx_q <= reg_idx_q + 3'd1;
+            if (cur_commit_hit && !valu_commit_kill_i) begin
+              committed_q <= 1'b1;
+            end
+            if (lat_cnt_q != 8'd0) begin
+              lat_cnt_q <= lat_cnt_q - 8'd1;
+            end else if (cur_committed) begin
+              if (is_last_reg) begin
+                state_q     <= VALU_IDLE;
+                committed_q <= 1'b0;
+                reg_idx_q   <= 3'd0;
+              end else begin
+                reg_idx_q <= reg_idx_q + 3'd1;
+              end
+            end
           end
         end
 

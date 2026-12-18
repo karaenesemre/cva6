@@ -39,6 +39,8 @@ module tb_vlsu_stress_wrap
     output logic [4:0]  xif_result_rd_o,
     output logic        xif_result_we_o,
     output logic [63:0] xif_result_data_o,
+    output logic        xif_result_exc_o,
+    output logic [5:0]  xif_result_exccode_o,
 
     // VLSU Direct HPDcache Memory Interface
     output logic        dcache_req_valid_o,
@@ -77,7 +79,15 @@ module tb_vlsu_stress_wrap
     output logic [63:0] dbg_vrf_vlsu_wr_be_o,
     output logic        dbg_vrf_valu_wr_en_o,
     output logic [4:0]  dbg_vrf_valu_wr_vreg_o,
-    output logic [63:0] dbg_vrf_valu_wr_be_o
+    output logic [63:0] dbg_vrf_valu_wr_be_o,
+    output logic [9:0]  dbg_vstart_o,
+    output logic [63:0] dbg_ff_trunc_cnt_o,
+    output logic [63:0] dbg_ff_exc_cnt_o,
+    output logic        dbg_vlsu_ff_exc_o,
+    output logic [7:0]  dbg_sb_valid_o,
+    output logic [3:0]  dbg_iq_valid_o,
+    output logic [13:0] dbg_cq_busy_o,
+    output logic [3:0]  dbg_sq_valid_o
 );
 
   localparam int unsigned NrRgprPorts   = 2;
@@ -131,6 +141,8 @@ module tb_vlsu_stress_wrap
     logic [XLEN-1:0] data;
     logic [4:0]     rd;
     writeregflags_t we;
+    logic           exc;
+    logic [5:0]     exccode;
   } x_result_t;
 
   typedef struct packed {
@@ -188,6 +200,8 @@ module tb_vlsu_stress_wrap
   assign xif_result_rd_o       = cvxif_resp.result.rd;
   assign xif_result_we_o       = cvxif_resp.result.we[0];
   assign xif_result_data_o     = cvxif_resp.result.data;
+  assign xif_result_exc_o      = cvxif_resp.result.exc;
+  assign xif_result_exccode_o  = cvxif_resp.result.exccode;
 
   vlsu_top #(
       .ENABLE_VLSU_COALESCE   (ENABLE_VLSU_COALESCE),
@@ -259,5 +273,23 @@ module tb_vlsu_stress_wrap
   assign dbg_vrf_valu_wr_en_o  = i_vlsu_top.i_vpu_portable_top.vrf_valu_wr_en;
   assign dbg_vrf_valu_wr_vreg_o = i_vlsu_top.i_vpu_portable_top.vrf_valu_wr_vreg;
   assign dbg_vrf_valu_wr_be_o   = i_vlsu_top.i_vpu_portable_top.vrf_valu_wr_be;
+
+  assign dbg_vstart_o          = i_vlsu_top.i_vpu_portable_top.i_vpu_sequencer.vstart_q;
+  assign dbg_ff_trunc_cnt_o    = i_vlsu_top.i_vpu_portable_top.i_vlsu_core.vlsu_ff_trunc_cnt;
+  assign dbg_ff_exc_cnt_o      = i_vlsu_top.i_vpu_portable_top.i_vlsu_core.vlsu_ff_exc_cnt;
+  assign dbg_vlsu_ff_exc_o     = i_vlsu_top.i_vpu_portable_top.vlsu_ff_exc;
+
+  for (genvar sbi = 0; sbi < 8; sbi++) begin : gen_dbg_sb
+    assign dbg_sb_valid_o[sbi] = i_vlsu_top.i_vpu_portable_top.i_vpu_sequencer.sb_q[sbi].valid;
+  end
+  for (genvar iqi = 0; iqi < 4; iqi++) begin : gen_dbg_iq
+    assign dbg_iq_valid_o[iqi] = i_vlsu_top.i_vpu_portable_top.i_vlsu_core.iq_q[iqi].valid;
+  end
+  for (genvar cqi = 0; cqi < 14; cqi++) begin : gen_dbg_cq
+    assign dbg_cq_busy_o[cqi] = (i_vlsu_top.i_vpu_portable_top.i_vlsu_core.cq_q[cqi].state != 2'd0);
+  end
+  for (genvar sqi = 0; sqi < 4; sqi++) begin : gen_dbg_sq
+    assign dbg_sq_valid_o[sqi] = i_vlsu_top.i_vpu_portable_top.i_vlsu_core.sq_q[sqi].valid;
+  end
 
 endmodule

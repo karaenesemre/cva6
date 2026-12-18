@@ -110,6 +110,7 @@ module vpu_portable_top
   logic                           valu_disp_valid;
   logic                           valu_disp_ready;
   valu_uop_t                      valu_disp_uop;
+  logic                           valu_disp_commit;
   logic                           valu_disp_kill;
   logic                           valu_commit_valid;
   logic [VLSU_CMD_ID_W-1:0]       valu_commit_cmd_id;
@@ -170,6 +171,7 @@ module vpu_portable_top
       .valu_disp_valid_o    (valu_disp_valid),
       .valu_disp_ready_i    (valu_disp_ready),
       .valu_disp_uop_o      (valu_disp_uop),
+      .valu_disp_commit_o   (valu_disp_commit),
       .valu_disp_kill_o     (valu_disp_kill),
       .valu_commit_valid_o  (valu_commit_valid),
       .valu_commit_cmd_id_o (valu_commit_cmd_id),
@@ -283,6 +285,7 @@ module vpu_portable_top
       .valu_disp_valid_i   (valu_disp_valid),
       .valu_disp_ready_o   (valu_disp_ready),
       .valu_disp_uop_i     (valu_disp_uop),
+      .valu_disp_commit_i  (valu_disp_commit),
       .valu_disp_kill_i    (valu_disp_kill),
       .valu_commit_valid_i (valu_commit_valid),
       .valu_commit_cmd_id_i(valu_commit_cmd_id),

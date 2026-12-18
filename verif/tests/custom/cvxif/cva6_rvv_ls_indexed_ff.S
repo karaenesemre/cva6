@@ -758,7 +758,14 @@ chk_6a_64:
   vle32.v  v7, (a1)
 
   li       a0, 0xC0000000
+ff_elem0_fault_pc:
   vle32ff.v v7, (a0)
+
+  // Verify synchronous Load Access Fault trap (mcause == 5, mepc == ff_elem0_fault_pc) fired exactly once
+  la       t0, ff_trap_cnt
+  lw       t1, 0(t0)
+  li       t2, 1
+  bne      t1, t2, fail_t6e
 
   la       a2, dst_ff_6e
   vse32.v  v7, (a2)           // MUST store all 4 untouched sentinel words (vl stayed 4!)
@@ -798,10 +805,31 @@ fail_t6c: li a0, 63; jal exit
 fail_t6d: li a0, 64; jal exit
 fail_t6e: li a0, 65; jal exit
 
+  // Strict trap handler for RVV 1.0 Sec 7.7 elem-0 Fault-Only-First Load Access Fault (mcause == 5)
+  .globl handle_trap
+  .type  handle_trap, @function
+handle_trap:
+  li       t0, 5              // Load Access Fault
+  bne      a0, t0, 1f
+  la       t1, ff_elem0_fault_pc
+  bne      a1, t1, 1f
+  la       t2, ff_trap_cnt
+  lw       t3, 0(t2)
+  addi     t3, t3, 1
+  sw       t3, 0(t2)
+  addi     a0, a1, 4          // resume at next instruction after faulting 32-bit vle32ff.v
+  ret
+1:
+  li       a0, -32
+  j        _exit
+
   // =========================================================================
   // DATA SECTION
   // =========================================================================
   .section .data
+  .balign 8
+ff_trap_cnt:
+  .word 0
   .balign 64
 src_bytes:
   .set b, 1

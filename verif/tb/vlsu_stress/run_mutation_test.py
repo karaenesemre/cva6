@@ -4,7 +4,7 @@ Non-destructive RTL Mutation Testing Suite for the Portable RVV 1.0 VLSU.
 
 - NEVER modifies any real RTL file under core/vlsu/ or core/cache_subsystem/hpdcache.
 - Copies core/vlsu/ into build/vlsu_mutation/<m_id>/rtl/ for every baseline/mutant.
-- Runs M0_baseline first (32/32 S1-S8 stress + tb_vlsu_order_sync) to verify 100% PASS.
+- Runs M0_baseline first (48/48 S1-S12 stress + tb_vlsu_order_sync) to verify 100% PASS.
 - Compiles each mutant cleanly with Verilator (compile error => INVALID, never KILLED).
 - Runs tests in fail-fast mode across all 4 deterministic seeds (or tb_vlsu_order_sync
   for M10) with a hard per-simulation timeout (default 30s).
@@ -55,7 +55,7 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M1_mask_v0_decode_exempt",
         target_file="vpu_sequencer.sv",
-        target_line_hint="vpu_sequencer.sv:519-520",
+        target_line_hint="vpu_sequencer.sv:580-581",
         suite="stress",
         description="Re-introduce RVV 1.0 Sec 5.3 single-register vd=v0 exemption in mask_overlap_ok / idx_mask_overlap_ok",
         edits=(
@@ -75,7 +75,7 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M2_mask_war_sb_drop",
         target_file="vpu_sequencer.sv",
-        target_line_hint="vpu_sequencer.sv:743,745,771,773,804,806",
+        target_line_hint="vpu_sequencer.sv:828,830,856,858,889,891",
         suite="stress",
         description="Omit v0 (bit 0) from dec_vrf_rd_mask on masked VLSU loads/stores",
         edits=(
@@ -114,7 +114,7 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M3_waw_hazard_drop",
         target_file="vpu_sequencer.sv",
-        target_line_hint="vpu_sequencer.sv:919",
+        target_line_hint="vpu_sequencer.sv:1004",
         suite="stress",
         description="Remove ONLY the WAW check (vrf_waw_hazard) from vrf_hazard",
         edits=(
@@ -128,7 +128,7 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M4_lmul_base_reg_only",
         target_file="vpu_sequencer.sv",
-        target_line_hint="vpu_sequencer.sv:234",
+        target_line_hint="vpu_sequencer.sv:269",
         suite="stress",
         description="Break make_vreg_mask to mark only base vector register (32'h1 << base_reg)",
         edits=(
@@ -142,7 +142,7 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M5_vl0_mem_guard_drop",
         target_file="vpu_sequencer.sv",
-        target_line_hint="vpu_sequencer.sv:727,736",
+        target_line_hint="vpu_sequencer.sv:812,821",
         suite="stress",
         description="Break vl == 0 zero-transaction guard on unit-stride loads/stores so vl == 0 dispatches element 0",
         edits=(
@@ -178,7 +178,7 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M6_unaligned_be_shift_bug",
         target_file="vlsu_core.sv",
-        target_line_hint="vlsu_core.sv:792",
+        target_line_hint="vlsu_core.sv:793",
         suite="stress",
         description="Drop LSB of byte-offset when shifting unaligned store byte-enable (aligned accesses unaffected)",
         edits=(
@@ -192,7 +192,7 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M7_coalescer_match_bug",
         target_file="vlsu_core.sv",
-        target_line_hint="vlsu_core.sv:697",
+        target_line_hint="vlsu_core.sv:698",
         suite="stress",
         description="Drop bit 0 of word_addr in CQ CAM match (matches 16B line instead of 8B word)",
         edits=(
@@ -206,7 +206,7 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M8_ordered_idx_relax",
         target_file="vlsu_core.sv",
-        target_line_hint="vlsu_core.sv:847-848",
+        target_line_hint="vlsu_core.sv:848-849",
         suite="stress",
         description="Disable strict single-inflight ordering on indexed-ordered stores (vsoxei*)",
         edits=(
@@ -223,7 +223,7 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M9_tail_or_mask_write_leak",
         target_file="vlsu_core.sv",
-        target_line_hint="vlsu_core.sv:512",
+        target_line_hint="vlsu_core.sv:513",
         suite="stress",
         description="Drop mask-skip on element 0 so an inactive masked-off element 0 issues and writes through to VRF",
         edits=(
@@ -237,7 +237,7 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M10_order_sync_gate_drop",
         target_file="vlsu_core.sv",
-        target_line_hint="vlsu_core.sv:927",
+        target_line_hint="vlsu_core.sv:928",
         suite="order_sync",
         description="Ignore host_stbuf_empty_i when ENABLE_HOST_ORDER_SYNC==1",
         edits=(
@@ -251,13 +251,55 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M11_ordered_load_relax",
         target_file="vlsu_core.sv",
-        target_line_hint="vlsu_core.sv:1391",
+        target_line_hint="vlsu_core.sv:1397",
         suite="stress",
         description="Disable is_ordered serialization and CQ coalescing bypass on indexed-ordered loads (vloxei*) only",
         edits=(
             EditSpec(
                 old="          iq_q[iq_free_idx].is_ordered    <= vlsu_disp_uop_i.is_ordered;",
                 new="          iq_q[iq_free_idx].is_ordered    <= 1'b0;",
+                count=1,
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M12_ff_exc_host_drop",
+        target_file="vpu_sequencer.sv",
+        target_line_hint="vpu_sequencer.sv:1289",
+        suite="stress",
+        description="Drop host result exc propagation on vlsu_ff_exc_i (while keeping vl_q and vlsu_ff_exc_cnt intact)",
+        edits=(
+            EditSpec(
+                old="          sb_q[lidx].exc         <= vlsu_ff_exc_i;",
+                new="          sb_q[lidx].exc         <= 1'b0;",
+                count=1,
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M13_vstart_whole_reg_zero",
+        target_file="vpu_sequencer.sv",
+        target_line_hint="vpu_sequencer.sv:774",
+        suite="stress",
+        description="Hardcode dec_vlsu_uop.vstart = 10'd0 on whole-register loads/stores (vl*r/vs*r)",
+        edits=(
+            EditSpec(
+                old="                dec_vlsu_uop.vstart = vstart_q;",
+                new="                dec_vlsu_uop.vstart = 10'd0;",
+                count=1,
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M14_spec_load_commit_gate_drop",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:509",
+        suite="stress",
+        description="Bypass e.committed gate on iq_q loads so speculative loads issue/write VRF before deferred commit",
+        edits=(
+            EditSpec(
+                old="      iq_exp_active[i] = e.valid && e.committed && !e.killed && (e.expand_cnt < e.vl) &&",
+                new="      iq_exp_active[i] = e.valid && !e.killed && (e.expand_cnt < e.vl) &&",
                 count=1,
             ),
         ),
@@ -457,10 +499,10 @@ def classify_failure(stdout: str, timed_out: bool) -> Tuple[str, str, str]:
     return kind, cyc_str, sig_line
 
 
-def prepare_golden_artifacts(golden_dir: Path) -> Dict[str, Tuple[Path, Path, Path, Path]]:
+def prepare_golden_artifacts(golden_dir: Path) -> Dict[str, Tuple[Path, Path, Path, Path, Dict[str, int]]]:
     golden_dir.mkdir(parents=True, exist_ok=True)
     init_mem = stress.make_initial_memory()
-    artifacts: Dict[str, Tuple[Path, Path, Path, Path]] = {}
+    artifacts: Dict[str, Tuple[Path, Path, Path, Path, Dict[str, int]]] = {}
     for test_label, asm_file in stress.TEST_LIST:
         artifacts[test_label] = stress.generate_golden_artifacts(
             test_label, asm_file, init_mem, golden_dir
@@ -470,17 +512,17 @@ def prepare_golden_artifacts(golden_dir: Path) -> Dict[str, Tuple[Path, Path, Pa
 
 def run_stress_suite(
     exe: Path,
-    golden: Dict[str, Tuple[Path, Path, Path, Path]],
+    golden: Dict[str, Tuple[Path, Path, Path, Path, Dict[str, int]]],
     timeout_s: int,
     fail_fast: bool,
 ) -> Tuple[bool, int, int, Optional[dict]]:
-    """Run S1-S8 x 4 seeds. Returns (all_passed, passed_cnt, total_cnt, first_fail_info)."""
+    """Run S1-S12 x 4 seeds. Returns (all_passed, passed_cnt, total_cnt, first_fail_info)."""
     passed = 0
     total = len(stress.TEST_LIST) * len(stress.SEED_CONFIGS)
     first_fail: Optional[dict] = None
 
     for test_label, _asm_file in stress.TEST_LIST:
-        ops_p, init_p, gmem_p, gvrf_p = golden[test_label]
+        ops_p, init_p, gmem_p, gvrf_p, meta = golden[test_label]
         for seed, profile, commit_delay, seed_lbl in stress.SEED_CONFIGS:
             cmd = [
                 str(exe),
@@ -503,6 +545,21 @@ def run_stress_suite(
                 "--commit-delay",
                 str(commit_delay),
             ]
+            if meta["use_fault_win"]:
+                cmd += [
+                    "--fault-base",
+                    hex(stress.FAULT_BASE),
+                    "--fault-size",
+                    hex(stress.FAULT_SIZE),
+                    "--exp-ff-trunc",
+                    str(meta["exp_ff_trunc"]),
+                    "--exp-ff-exc",
+                    str(meta["exp_ff_exc"]),
+                ]
+            if meta["check_vstart"]:
+                cmd.append("--check-vstart")
+            if meta["check_vl_final"]:
+                cmd.append("--check-vl-final")
             timed_out = False
             try:
                 res = subprocess.run(
@@ -574,9 +631,9 @@ def run_order_sync_check(exe: Path, timeout_s: int) -> Tuple[bool, Optional[dict
     return False, fail_info, out
 
 
-def run_baseline(golden: Dict[str, Tuple[Path, Path, Path, Path]], jobs: int, timeout_s: int) -> dict:
+def run_baseline(golden: Dict[str, Tuple[Path, Path, Path, Path, Dict[str, int]]], jobs: int, timeout_s: int) -> dict:
     print("\n" + "=" * 78)
-    print("[M0_baseline] Verifying unmutated copy of core/vlsu/ (32/32 stress + order_sync)")
+    print("[M0_baseline] Verifying unmutated copy of core/vlsu/ (48/48 stress + order_sync)")
     print("=" * 78)
     mdir = MUT_BUILD_DIR / "M0_baseline"
     rtl_dir = mdir / "rtl"
@@ -621,7 +678,7 @@ def run_baseline(golden: Dict[str, Tuple[Path, Path, Path, Path]], jobs: int, ti
 
 def run_single_mutant(
     spec: MutantSpec,
-    golden: Dict[str, Tuple[Path, Path, Path, Path]],
+    golden: Dict[str, Tuple[Path, Path, Path, Path, Dict[str, int]]],
     jobs: int,
     timeout_s: int,
 ) -> dict:
@@ -669,7 +726,7 @@ def run_single_mutant(
         if all_pass:
             status = "SURVIVED"
             first_killer = f"None ({p_cnt}/{t_cnt} passed)"
-            signature = "All 32/32 stress runs passed"
+            signature = f"All {p_cnt}/{t_cnt} stress runs passed"
         else:
             assert first_fail is not None
             status = first_fail["status"]

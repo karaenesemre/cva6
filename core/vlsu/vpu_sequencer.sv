@@ -75,6 +75,7 @@ module vpu_sequencer
     output logic                     valu_disp_valid_o,
     input  logic                     valu_disp_ready_i,
     output valu_uop_t                valu_disp_uop_o,
+    output logic                     valu_disp_commit_o,
     output logic                     valu_disp_kill_o,
     output logic                     valu_commit_valid_o,
     output logic [VLSU_CMD_ID_W-1:0] valu_commit_cmd_id_o,
@@ -90,6 +91,8 @@ module vpu_sequencer
   localparam logic [6:0]  OPCODE_LOAD_FP  = 7'b0000111; // 0x07 (RVV 1.0 loads)
   localparam logic [6:0]  OPCODE_STORE_FP = 7'b0100111; // 0x27 (RVV 1.0 stores)
   localparam logic [6:0]  OPCODE_OP_V     = 7'b1010111; // 0x57 (RVV 1.0 config / vmv)
+  localparam logic [6:0]  OPCODE_SYSTEM   = 7'b1110011; // 0x73 (Zicsr vstart = 0x008)
+  localparam logic [11:0] CSR_VSTART      = 12'h008;
 
   localparam int unsigned SB_DEPTH        = 8;          // 4 IQ loads + 4 SQ stores
 
@@ -106,9 +109,13 @@ module vpu_sequencer
   // ---------------------------------------------------------------------------
   typedef struct packed {
     logic                 valid;
+    logic                 committed;
+    logic                 clr_vstart;
     logic                 is_store;
     logic                 is_ff;
     logic                 res_pending;
+    logic                 exc;
+    logic [5:0]           exccode;
     logic [NUM_VREGS-1:0] wr_mask;
     logic [NUM_VREGS-1:0] rd_mask;
     logic [VLSU_HOST_ID_W-1:0]   host_id;
@@ -124,20 +131,30 @@ module vpu_sequencer
   logic                 sb_has_res;
   logic [2:0]           sb_res_idx;
   logic                 sb_has_ff_inflight;
+  logic                 sb_has_uncomm;
+  logic                 sb_has_uncomm_vstart;
 
   always_comb begin
-    vreg_busy_write    = '0;
-    vreg_busy_read     = '0;
-    sb_has_free        = 1'b0;
-    sb_free_idx        = 3'd0;
-    sb_has_res         = 1'b0;
-    sb_res_idx         = 3'd0;
-    sb_has_ff_inflight = 1'b0;
+    vreg_busy_write      = '0;
+    vreg_busy_read       = '0;
+    sb_has_free          = 1'b0;
+    sb_free_idx          = 3'd0;
+    sb_has_res           = 1'b0;
+    sb_res_idx           = 3'd0;
+    sb_has_ff_inflight   = 1'b0;
+    sb_has_uncomm        = 1'b0;
+    sb_has_uncomm_vstart = 1'b0;
 
     for (int i = 0; i < SB_DEPTH; i++) begin
       if (sb_q[i].valid) begin
         vreg_busy_write = vreg_busy_write | sb_q[i].wr_mask;
         vreg_busy_read  = vreg_busy_read  | sb_q[i].rd_mask;
+        if (!sb_q[i].committed) begin
+          sb_has_uncomm = 1'b1;
+          if (sb_q[i].clr_vstart && (vstart_q != 10'd0)) begin
+            sb_has_uncomm_vstart = 1'b1;
+          end
+        end
         if (sb_q[i].is_ff && !sb_q[i].res_pending) begin
           sb_has_ff_inflight = 1'b1;
         end
@@ -152,13 +169,31 @@ module vpu_sequencer
     end
   end
 
-  // Local 1-cycle response register (for vset*, vmv.x.s, vmv.s.x, VEXT, vl==0 no-ops)
+  // Local 1-cycle response register (for committed vset*, vmv.x.s, vmv.s.x, vstart CSR, VEXT, vl==0 no-ops)
   logic                        seq_res_valid_q;
   logic [XLEN-1:0]             seq_res_data_q;
   logic [4:0]                  seq_res_rd_q;
   logic                        seq_res_we_q;
   logic [VLSU_HOST_ID_W-1:0]   seq_res_id_q;
   logic [VLSU_HOST_HART_W-1:0] seq_res_hartid_q;
+
+  // Deferred-commit buffer for speculative local sequencer ops (0-cycle bypass on same-cycle commit)
+  logic                        loc_pend_valid_q;
+  logic [VLSU_HOST_ID_W-1:0]   loc_pend_id_q;
+  logic [VLSU_HOST_HART_W-1:0] loc_pend_hartid_q;
+  logic [4:0]                  loc_pend_rd_q;
+  logic                        loc_pend_we_q;
+  logic [XLEN-1:0]             loc_pend_data_q;
+  logic                        loc_pend_is_vset_q;
+  vtype_t                      loc_pend_vtype_q;
+  logic [VL_W-1:0]             loc_pend_vl_q;
+  logic                        loc_pend_is_vstart_wr_q;
+  logic [VL_W-1:0]             loc_pend_vstart_q;
+  logic                        loc_pend_clr_vstart_q;
+  logic                        loc_pend_is_vmv_sx_q;
+  logic [4:0]                  loc_pend_vrf_vreg_q;
+  logic [VLENB-1:0]            loc_pend_vrf_be_q;
+  logic [XLEN-1:0]             loc_pend_vrf_data_q;
 
   // ---------------------------------------------------------------------------
   // 3. Helper Functions (VLMAX, EMUL, VRF Register Group Bitmask)
@@ -311,9 +346,34 @@ module vpu_sequencer
   assign is_rvv_store_op = (opcode == OPCODE_STORE_FP) && is_rvv_ls_width;
   assign is_rvv_ls_op    = is_rvv_load_op || is_rvv_store_op;
 
-  // Claim all VPU/RVV opcodes so host adapter can route non-VPU ops elsewhere
+  // --- RVV 1.0 Zicsr access to vstart (CSR 0x008) ---
+  logic            is_rvv_csr_vstart;
+  logic            csr_is_imm;
+  logic            csr_do_write;
+  logic [XLEN-1:0] csr_src;
+  logic [XLEN-1:0] csr_old_vstart;
+  logic [VL_W-1:0] csr_next_vstart;
+
+  assign is_rvv_csr_vstart = (opcode == OPCODE_SYSTEM) && (instr[31:20] == CSR_VSTART) &&
+                             ((funct3 == 3'b001) || (funct3 == 3'b010) || (funct3 == 3'b011) ||
+                              (funct3 == 3'b101) || (funct3 == 3'b110) || (funct3 == 3'b111));
+  assign csr_is_imm        = funct3[2];
+  assign csr_do_write      = (funct3[1:0] == 2'b01) || (rs1_idx != 5'd0);
+  assign csr_src           = csr_is_imm ? {{(XLEN-5){1'b0}}, rs1_idx} : host_issue_req_i.rs0;
+  assign csr_old_vstart    = {{(XLEN-VL_W){1'b0}}, vstart_q};
+
+  always_comb begin
+    unique case (funct3[1:0])
+      2'b01:   csr_next_vstart = {1'b0, csr_src[8:0]};
+      2'b10:   csr_next_vstart = {1'b0, vstart_q[8:0] | csr_src[8:0]};
+      2'b11:   csr_next_vstart = {1'b0, vstart_q[8:0] & ~csr_src[8:0]};
+      default: csr_next_vstart = vstart_q;
+    endcase
+  end
+
+  // Claim all VPU/RVV opcodes (plus vstart CSR 0x008) so host adapter routes non-VPU ops elsewhere
   logic is_vpu_opcode;
-  assign is_vpu_opcode = is_leg_any || (opcode == OPCODE_OP_V) || is_rvv_ls_op;
+  assign is_vpu_opcode = is_leg_any || (opcode == OPCODE_OP_V) || is_rvv_ls_op || is_rvv_csr_vstart;
 
   // ---------------------------------------------------------------------------
   // 5. vsetvli / vsetivli / vsetvl Next-State Computation
@@ -433,6 +493,7 @@ module vpu_sequencer
     automatic logic [4:0]           leg_vreg = {2'b00, instr[27:25]};
     automatic logic [4:0]           leg_vs2  = {2'b00, funct3};
     automatic logic [3:0]           w_nregs  = 4'd1;
+    automatic logic [VL_W-1:0]      w_evl    = 10'd8;
     automatic logic                 w_nf_ok  = 1'b0;
     automatic logic                 w_al_ok  = 1'b0;
     automatic logic                 w_st_ok  = 1'b0;
@@ -540,7 +601,7 @@ module vpu_sequencer
     mask_evl        = (vl_q + 10'd7) >> 3;
 
     // -------------------------------------------------------------------------
-    // A. RVV 1.0 Configuration (vsetvli / vsetivli / vsetvl)
+    // A. RVV 1.0 Configuration (vsetvli / vsetivli / vsetvl) & vstart CSR (0x008)
     // -------------------------------------------------------------------------
     if (is_rvv_vset) begin
       dec_accept    = 1'b1;
@@ -553,6 +614,12 @@ module vpu_sequencer
       end else begin
         dec_reg_read = {1'b1, (rs1_idx != 5'd0)};
       end
+
+    end else if (is_rvv_csr_vstart) begin
+      dec_accept    = 1'b1;
+      dec_is_local  = 1'b1;
+      dec_writeback = (rd_idx != 5'd0);
+      dec_reg_read  = csr_is_imm ? 2'b00 : 2'b01;
 
     // -------------------------------------------------------------------------
     // B. RVV 1.0 vmv.x.s / vmv.s.x (Section 16.1)
@@ -670,30 +737,48 @@ module vpu_sequencer
     // -------------------------------------------------------------------------
     end else if (is_rvv_ls_op) begin
       if (mop == 2'b00) begin
-        // --- Whole-Register Load/Store (lumop/sumop == 5'b01000) ---
+        // --- Whole-Register Load/Store (lumop/sumop == 5'b01000) — RVV 1.0 Sec 7.9 ---
         if (rs2_idx == 5'b01000) begin
           w_nregs = {1'b0, nf_field} + 4'd1;
           w_nf_ok = (nf_field == 3'b000) || (nf_field == 3'b001) ||
                     (nf_field == 3'b011) || (nf_field == 3'b111);
           w_al_ok = ((rd_idx & {1'b0, (w_nregs - 4'd1)}) == 5'd0);
           w_st_ok = is_rvv_load_op || (funct3 == 3'b000);
+          unique case (ls_eew)
+            EEW_8:   w_evl = {w_nregs, 6'b000000};
+            EEW_16:  w_evl = {1'b0, w_nregs, 5'b00000};
+            EEW_32:  w_evl = {2'b00, w_nregs, 4'b0000};
+            EEW_64:  w_evl = {3'b000, w_nregs, 3'b000};
+            default: w_evl = {3'b000, w_nregs, 3'b000};
+          endcase
           if (vm_bit && w_nf_ok && w_al_ok && w_st_ok) begin
-            dec_accept             = 1'b1;
-            dec_is_vlsu            = 1'b1;
-            dec_reg_read           = 2'b01;
-            dec_vlsu_uop.is_store  = is_rvv_store_op;
-            dec_vlsu_uop.mode      = VLSU_WHOLE;
-            // Whole-register moves NREGS * 64 B = NREGS * 8 x 64-bit chunks (unaligned gearbox handles any offset!)
-            dec_vlsu_uop.eew            = EEW_64;
-            dec_vlsu_uop.nf             = 3'd0;
-            dec_vlsu_uop.regs_per_field = 4'd1;
-            dec_vlsu_uop.vl             = {3'd0, w_nregs, 3'b000}; // 8, 16, 32, or 64 x 8B
-            dec_vlsu_uop.vstart         = 10'd0;
-            dec_vlsu_uop.vm             = 1'b1;
-            dec_vlsu_uop.vd_vs3         = rd_idx;
-            dec_vlsu_uop.vreg_mask      = make_vreg_mask(rd_idx, w_nregs);
-            if (is_rvv_load_op) dec_vrf_wr_mask = dec_vlsu_uop.vreg_mask;
-            else                dec_vrf_rd_mask = dec_vlsu_uop.vreg_mask;
+            dec_accept   = 1'b1;
+            dec_reg_read = 2'b01;
+            if (vstart_q >= w_evl) begin
+              dec_is_local = 1'b1; // vstart >= evl no-op (0 mem txns, 0 VRF updates, resets vstart)
+            end else begin
+              dec_is_vlsu                 = 1'b1;
+              dec_vlsu_uop.is_store       = is_rvv_store_op;
+              dec_vlsu_uop.mode           = VLSU_WHOLE;
+              dec_vlsu_uop.nf             = 3'd0;
+              dec_vlsu_uop.regs_per_field = 4'd1;
+              if (vstart_q == 10'd0) begin
+                // Fast path (vstart==0): move NREGS * 8 x 64-bit chunks
+                dec_vlsu_uop.eew    = EEW_64;
+                dec_vlsu_uop.vl     = {3'b000, w_nregs, 3'b000};
+                dec_vlsu_uop.vstart = 10'd0;
+              end else begin
+                // Non-zero vstart: transfer elements [vstart .. evl-1] in encoded EEW units
+                dec_vlsu_uop.eew    = ls_eew;
+                dec_vlsu_uop.vl     = w_evl;
+                dec_vlsu_uop.vstart = vstart_q;
+              end
+              dec_vlsu_uop.vm             = 1'b1;
+              dec_vlsu_uop.vd_vs3         = rd_idx;
+              dec_vlsu_uop.vreg_mask      = make_vreg_mask(rd_idx, w_nregs);
+              if (is_rvv_load_op) dec_vrf_wr_mask = dec_vlsu_uop.vreg_mask;
+              else                dec_vrf_rd_mask = dec_vlsu_uop.vreg_mask;
+            end
           end
 
         // --- Mask Load/Store: vlm.v / vsm.v (lumop/sumop == 5'b01011) ---
@@ -922,9 +1007,13 @@ module vpu_sequencer
   logic vlsu_can_accept;
   logic valu_can_accept;
 
-  assign local_can_accept = dec_is_local && !seq_res_valid_q && dec_rs_ready && !vrf_hazard && !sb_has_ff_inflight;
-  assign vlsu_can_accept  = dec_is_vlsu  && sb_has_free && vlsu_disp_ready_i && dec_rs_ready && !vrf_hazard && !sb_has_ff_inflight;
-  assign valu_can_accept  = dec_is_valu  && sb_has_free && valu_disp_ready_i && dec_rs_ready && !vrf_hazard && !sb_has_ff_inflight;
+  assign local_can_accept = dec_is_local && !seq_res_valid_q && !loc_pend_valid_q && dec_rs_ready
+                         && !vrf_hazard && !sb_has_ff_inflight && !sb_has_uncomm_vstart
+                         && (!(is_rvv_csr_vstart || is_rvv_vset) || !sb_has_uncomm);
+  assign vlsu_can_accept  = dec_is_vlsu  && !loc_pend_valid_q && sb_has_free && vlsu_disp_ready_i
+                         && dec_rs_ready && !vrf_hazard && !sb_has_ff_inflight && !sb_has_uncomm_vstart;
+  assign valu_can_accept  = dec_is_valu  && !loc_pend_valid_q && sb_has_free && valu_disp_ready_i
+                         && dec_rs_ready && !vrf_hazard && !sb_has_ff_inflight && !sb_has_uncomm_vstart;
 
   // Same-cycle commit/kill detection on host control interface
   logic same_cyc_commit;
@@ -938,7 +1027,17 @@ module vpu_sequencer
                         && (host_commit_i.hartid == host_issue_req_i.hartid)
                         &&  host_commit_i.commit_kill;
 
-  // Deferred commit/kill matching against active scoreboard entries
+  // Deferred commit/kill matching against pending speculative local op
+  logic loc_commit_hit;
+  logic loc_commit_fire;
+  logic loc_commit_kill;
+  assign loc_commit_hit  = loc_pend_valid_q && host_commit_valid_i
+                        && (host_commit_i.id     == loc_pend_id_q)
+                        && (host_commit_i.hartid == loc_pend_hartid_q);
+  assign loc_commit_fire = loc_commit_hit && !host_commit_i.commit_kill;
+  assign loc_commit_kill = loc_commit_hit &&  host_commit_i.commit_kill;
+
+  // Deferred commit/kill matching against active uncommitted scoreboard entries
   logic                def_commit_hit;
   logic [2:0]          def_commit_idx;
   logic                def_commit_kill;
@@ -947,9 +1046,9 @@ module vpu_sequencer
     def_commit_hit  = 1'b0;
     def_commit_idx  = 3'd0;
     def_commit_kill = 1'b0;
-    if (host_commit_valid_i) begin
+    if (host_commit_valid_i && !loc_commit_hit) begin
       for (int i = 0; i < SB_DEPTH; i++) begin
-        if (sb_q[i].valid && !sb_q[i].res_pending && !def_commit_hit &&
+        if (sb_q[i].valid && !sb_q[i].committed && !sb_q[i].res_pending && !def_commit_hit &&
             (sb_q[i].host_id == host_commit_i.id) &&
             (sb_q[i].host_hartid == host_commit_i.hartid)) begin
           def_commit_hit  = 1'b1;
@@ -982,7 +1081,12 @@ module vpu_sequencer
     host_issue_ready_o        = 1'b0;
 
     if (host_issue_valid_i && is_vpu_opcode) begin
-      if (dec_accept) begin
+      if (loc_pend_valid_q) begin
+        // Stall until pending speculative local op (vset*/vstart/vmv.s.x) commits or kills
+        // so legality and CSR-dependent decode use resolved architectural state.
+        host_issue_resp_o.accept = 1'b0;
+        host_issue_ready_o       = 1'b0;
+      end else if (dec_accept) begin
         host_issue_resp_o.accept        = 1'b1;
         host_issue_resp_o.writeback     = dec_writeback;
         host_issue_resp_o.register_read = dec_reg_read;
@@ -998,19 +1102,23 @@ module vpu_sequencer
 
     // Result channel
     if (use_seq_res) begin
-      host_result_valid_o  = 1'b1;
-      host_result_o.hartid = seq_res_hartid_q;
-      host_result_o.id     = seq_res_id_q;
-      host_result_o.data   = VLSU_HOST_XLEN'(seq_res_data_q);
-      host_result_o.rd     = seq_res_rd_q;
-      host_result_o.we     = seq_res_we_q;
+      host_result_valid_o   = 1'b1;
+      host_result_o.hartid  = seq_res_hartid_q;
+      host_result_o.id      = seq_res_id_q;
+      host_result_o.data    = VLSU_HOST_XLEN'(seq_res_data_q);
+      host_result_o.rd      = seq_res_rd_q;
+      host_result_o.we      = seq_res_we_q;
+      host_result_o.exc     = 1'b0;
+      host_result_o.exccode = 6'd0;
     end else if (use_sb_res) begin
-      host_result_valid_o  = 1'b1;
-      host_result_o.hartid = sb_q[sb_res_idx].host_hartid;
-      host_result_o.id     = sb_q[sb_res_idx].host_id;
-      host_result_o.data   = '0;
-      host_result_o.rd     = 5'd0;
-      host_result_o.we     = 1'b0;
+      host_result_valid_o   = 1'b1;
+      host_result_o.hartid  = sb_q[sb_res_idx].host_hartid;
+      host_result_o.id      = sb_q[sb_res_idx].host_id;
+      host_result_o.data    = '0;
+      host_result_o.rd      = 5'd0;
+      host_result_o.we      = 1'b0;
+      host_result_o.exc     = sb_q[sb_res_idx].exc;
+      host_result_o.exccode = sb_q[sb_res_idx].exccode;
     end else begin
       host_result_valid_o = 1'b0;
       host_result_o       = '0;
@@ -1035,25 +1143,37 @@ module vpu_sequencer
   // VALU dispatch outputs
   assign valu_disp_valid_o  = valu_issue_hs;
   assign valu_disp_uop_o    = dec_valu_uop;
+  assign valu_disp_commit_o = same_cyc_commit;
   assign valu_disp_kill_o   = same_cyc_kill;
 
-  // Sequencer VRF write port (vmv.s.x element-0 write OR legacy VLSE32/VLXE32 upper-256b zero)
+  // Compute vmv.s.x byte-enable for both same-cycle and deferred-commit paths
+  logic [VLENB-1:0] vmv_sx_be;
+  always_comb begin
+    unique case (vtype_q.vsew[1:0])
+      2'b00:   vmv_sx_be = 64'h0000_0000_0000_0001;
+      2'b01:   vmv_sx_be = 64'h0000_0000_0000_0003;
+      2'b10:   vmv_sx_be = 64'h0000_0000_0000_000F;
+      2'b11:   vmv_sx_be = 64'h0000_0000_0000_00FF;
+      default: vmv_sx_be = '0;
+    endcase
+  end
+
+  // Sequencer VRF write port (committed vmv.s.x element-0 write OR legacy VLSE32/VLXE32 upper-256b zero)
   always_comb begin
     vrf_seq_wr_en_o   = 1'b0;
     vrf_seq_wr_vreg_o = 5'd0;
     vrf_seq_wr_be_o   = '0;
     vrf_seq_wr_data_o = '0;
 
-    if (local_issue_hs && is_rvv_vmv_sx && (vl_q != 10'd0) && !same_cyc_kill) begin
-      vrf_seq_wr_en_o   = 1'b1;
-      vrf_seq_wr_vreg_o = rd_idx;
-      unique case (vtype_q.vsew[1:0])
-        2'b00:   vrf_seq_wr_be_o = 64'h0000_0000_0000_0001;
-        2'b01:   vrf_seq_wr_be_o = 64'h0000_0000_0000_0003;
-        2'b10:   vrf_seq_wr_be_o = 64'h0000_0000_0000_000F;
-        2'b11:   vrf_seq_wr_be_o = 64'h0000_0000_0000_00FF;
-        default: vrf_seq_wr_be_o = '0;
-      endcase
+    if (loc_commit_fire && loc_pend_is_vmv_sx_q) begin
+      vrf_seq_wr_en_o         = 1'b1;
+      vrf_seq_wr_vreg_o       = loc_pend_vrf_vreg_q;
+      vrf_seq_wr_be_o         = loc_pend_vrf_be_q;
+      vrf_seq_wr_data_o[63:0] = loc_pend_vrf_data_q;
+    end else if (local_issue_hs && same_cyc_commit && is_rvv_vmv_sx && (vl_q != 10'd0)) begin
+      vrf_seq_wr_en_o         = 1'b1;
+      vrf_seq_wr_vreg_o       = rd_idx;
+      vrf_seq_wr_be_o         = vmv_sx_be;
       vrf_seq_wr_data_o[63:0] = host_issue_req_i.rs0;
     end else if (vlsu_issue_hs && dec_legacy_zero_hi && !same_cyc_kill) begin
       // Preserve Phase 2B legacy custom-0 VLSE32/VLXE32 upper 256-bit zeroing
@@ -1069,16 +1189,32 @@ module vpu_sequencer
   // ---------------------------------------------------------------------------
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      vtype_q          <= '{vill: 1'b1, vma: 1'b0, vta: 1'b0, vsew: 3'b000, vlmul: 3'b000};
-      vl_q             <= 10'd0;
-      vstart_q         <= 10'd0;
-      ff_exc_cnt_q     <= 64'd0;
-      seq_res_valid_q  <= 1'b0;
-      seq_res_data_q   <= '0;
-      seq_res_rd_q     <= 5'd0;
-      seq_res_we_q     <= 1'b0;
-      seq_res_id_q     <= '0;
-      seq_res_hartid_q <= '0;
+      vtype_q                 <= '{vill: 1'b1, vma: 1'b0, vta: 1'b0, vsew: 3'b000, vlmul: 3'b000};
+      vl_q                    <= 10'd0;
+      vstart_q                <= 10'd0;
+      ff_exc_cnt_q            <= 64'd0;
+      seq_res_valid_q         <= 1'b0;
+      seq_res_data_q          <= '0;
+      seq_res_rd_q            <= 5'd0;
+      seq_res_we_q            <= 1'b0;
+      seq_res_id_q            <= '0;
+      seq_res_hartid_q        <= '0;
+      loc_pend_valid_q        <= 1'b0;
+      loc_pend_id_q           <= '0;
+      loc_pend_hartid_q       <= '0;
+      loc_pend_rd_q           <= 5'd0;
+      loc_pend_we_q           <= 1'b0;
+      loc_pend_data_q         <= '0;
+      loc_pend_is_vset_q      <= 1'b0;
+      loc_pend_vtype_q        <= '0;
+      loc_pend_vl_q           <= 10'd0;
+      loc_pend_is_vstart_wr_q <= 1'b0;
+      loc_pend_vstart_q       <= 10'd0;
+      loc_pend_clr_vstart_q   <= 1'b0;
+      loc_pend_is_vmv_sx_q    <= 1'b0;
+      loc_pend_vrf_vreg_q     <= 5'd0;
+      loc_pend_vrf_be_q       <= '0;
+      loc_pend_vrf_data_q     <= '0;
       for (int i = 0; i < SB_DEPTH; i++) begin
         sb_q[i] <= '0;
       end
@@ -1091,28 +1227,67 @@ module vpu_sequencer
       // 2) Scoreboard host result completion
       if (use_sb_res && host_result_ready_i) begin
         sb_q[sb_res_idx].valid       <= 1'b0;
+        sb_q[sb_res_idx].committed   <= 1'b0;
+        sb_q[sb_res_idx].clr_vstart  <= 1'b0;
         sb_q[sb_res_idx].is_ff       <= 1'b0;
         sb_q[sb_res_idx].res_pending <= 1'b0;
+        sb_q[sb_res_idx].exc         <= 1'b0;
+        sb_q[sb_res_idx].exccode     <= 6'd0;
         sb_q[sb_res_idx].wr_mask     <= '0;
         sb_q[sb_res_idx].rd_mask     <= '0;
       end
 
-      // 3) Deferred commit_kill clears scoreboard entry immediately (no result returned)
-      if (def_commit_hit && def_commit_kill) begin
-        sb_q[def_commit_idx].valid       <= 1'b0;
-        sb_q[def_commit_idx].is_ff       <= 1'b0;
-        sb_q[def_commit_idx].res_pending <= 1'b0;
-        sb_q[def_commit_idx].wr_mask     <= '0;
-        sb_q[def_commit_idx].rd_mask     <= '0;
+      // 3) Deferred commit/kill on pending speculative local sequencer op
+      if (loc_commit_hit) begin
+        loc_pend_valid_q <= 1'b0;
+        if (loc_commit_fire) begin
+          seq_res_valid_q  <= 1'b1;
+          seq_res_rd_q     <= loc_pend_rd_q;
+          seq_res_we_q     <= loc_pend_we_q;
+          seq_res_id_q     <= loc_pend_id_q;
+          seq_res_hartid_q <= loc_pend_hartid_q;
+          seq_res_data_q   <= loc_pend_data_q;
+          if (loc_pend_is_vset_q) begin
+            vtype_q  <= loc_pend_vtype_q;
+            vl_q     <= loc_pend_vl_q;
+            vstart_q <= 10'd0;
+          end else if (loc_pend_is_vstart_wr_q) begin
+            vstart_q <= loc_pend_vstart_q;
+          end else if (loc_pend_clr_vstart_q) begin
+            vstart_q <= 10'd0;
+          end
+        end
       end
 
-      // 4) vlsu_core load & store completion pulses release VRF locks & mark result ready
+      // 4) Deferred commit / commit_kill on scoreboard entries
+      if (def_commit_hit) begin
+        if (def_commit_kill) begin
+          sb_q[def_commit_idx].valid       <= 1'b0;
+          sb_q[def_commit_idx].committed   <= 1'b0;
+          sb_q[def_commit_idx].clr_vstart  <= 1'b0;
+          sb_q[def_commit_idx].is_ff       <= 1'b0;
+          sb_q[def_commit_idx].res_pending <= 1'b0;
+          sb_q[def_commit_idx].exc         <= 1'b0;
+          sb_q[def_commit_idx].exccode     <= 6'd0;
+          sb_q[def_commit_idx].wr_mask     <= '0;
+          sb_q[def_commit_idx].rd_mask     <= '0;
+        end else begin
+          sb_q[def_commit_idx].committed   <= 1'b1;
+          if (sb_q[def_commit_idx].clr_vstart) begin
+            vstart_q <= 10'd0;
+          end
+        end
+      end
+
+      // 5) vlsu_core load & store completion pulses release VRF locks & mark result ready
       if (vlsu_ld_done_valid_i) begin
         automatic logic [2:0] lidx = vlsu_ld_done_cmd_id_i[2:0];
         if (sb_q[lidx].valid) begin
           sb_q[lidx].wr_mask     <= '0;
           sb_q[lidx].rd_mask     <= '0;
           sb_q[lidx].res_pending <= 1'b1;
+          sb_q[lidx].exc         <= vlsu_ff_exc_i;
+          sb_q[lidx].exccode     <= vlsu_ff_exc_i ? 6'd5 : 6'd0; // 5 = Load Access Fault
         end
         if (vlsu_ff_vl_valid_i) begin
           vl_q <= vlsu_ff_vl_i;
@@ -1127,6 +1302,8 @@ module vpu_sequencer
           sb_q[sidx].wr_mask     <= '0;
           sb_q[sidx].rd_mask     <= '0;
           sb_q[sidx].res_pending <= 1'b1;
+          sb_q[sidx].exc         <= 1'b0;
+          sb_q[sidx].exccode     <= 6'd0;
         end
       end
       if (valu_done_valid_i) begin
@@ -1135,46 +1312,77 @@ module vpu_sequencer
           sb_q[vidx].wr_mask     <= '0;
           sb_q[vidx].rd_mask     <= '0;
           sb_q[vidx].res_pending <= 1'b1;
+          sb_q[vidx].exc         <= 1'b0;
+          sb_q[vidx].exccode     <= 6'd0;
         end
       end
 
-      // 5) Local sequencer instruction execution (vset*, vmv.x.s, vmv.s.x, VEXT, vl==0)
+      // 6) Local sequencer instruction execution (vset*, vstart CSR, vmv.x.s, vmv.s.x, VEXT, vl==0)
       if (local_issue_hs && !same_cyc_kill) begin
-        seq_res_valid_q  <= 1'b1;
-        seq_res_rd_q     <= rd_idx;
-        seq_res_we_q     <= dec_writeback;
-        seq_res_id_q     <= host_issue_req_i.id;
-        seq_res_hartid_q <= host_issue_req_i.hartid;
+        automatic logic [XLEN-1:0] loc_res_val = '0;
+        if (is_rvv_vset)             loc_res_val = {{(XLEN-VL_W){1'b0}}, vset_next_vl};
+        else if (is_rvv_csr_vstart)  loc_res_val = csr_old_vstart;
+        else if (is_rvv_vmv_xs)      loc_res_val = vmv_xs_rdata;
+        else if (is_leg_vext)        loc_res_val = leg_vext_rdata;
+        else                         loc_res_val = '0;
 
-        if (is_rvv_vset) begin
-          vtype_q        <= vset_next_vtype;
-          vl_q           <= vset_next_vl;
-          vstart_q       <= 10'd0;
-          seq_res_data_q <= {{(XLEN-VL_W){1'b0}}, vset_next_vl};
-        end else if (is_rvv_vmv_xs) begin
-          vstart_q       <= 10'd0;
-          seq_res_data_q <= vmv_xs_rdata;
-        end else if (is_leg_vext) begin
-          seq_res_data_q <= leg_vext_rdata;
+        if (same_cyc_commit) begin
+          // 0-cycle fast path when host commits on issue cycle
+          seq_res_valid_q  <= 1'b1;
+          seq_res_rd_q     <= rd_idx;
+          seq_res_we_q     <= dec_writeback;
+          seq_res_id_q     <= host_issue_req_i.id;
+          seq_res_hartid_q <= host_issue_req_i.hartid;
+          seq_res_data_q   <= loc_res_val;
+
+          if (is_rvv_vset) begin
+            vtype_q  <= vset_next_vtype;
+            vl_q     <= vset_next_vl;
+            vstart_q <= 10'd0;
+          end else if (is_rvv_csr_vstart) begin
+            if (csr_do_write) begin
+              vstart_q <= csr_next_vstart;
+            end
+          end else if (!is_leg_vext) begin
+            vstart_q <= 10'd0;
+          end
         end else begin
-          // vmv.s.x or vl==0 no-op
-          vstart_q       <= 10'd0;
-          seq_res_data_q <= '0;
+          // Deferred commit path: buffer speculative local op until host_commit_valid_i
+          loc_pend_valid_q        <= 1'b1;
+          loc_pend_id_q           <= host_issue_req_i.id;
+          loc_pend_hartid_q       <= host_issue_req_i.hartid;
+          loc_pend_rd_q           <= rd_idx;
+          loc_pend_we_q           <= dec_writeback;
+          loc_pend_data_q         <= loc_res_val;
+          loc_pend_is_vset_q      <= is_rvv_vset;
+          loc_pend_vtype_q        <= vset_next_vtype;
+          loc_pend_vl_q           <= vset_next_vl;
+          loc_pend_is_vstart_wr_q <= is_rvv_csr_vstart && csr_do_write;
+          loc_pend_vstart_q       <= csr_next_vstart;
+          loc_pend_clr_vstart_q   <= !is_rvv_csr_vstart && !is_leg_vext;
+          loc_pend_is_vmv_sx_q    <= is_rvv_vmv_sx && (vl_q != 10'd0);
+          loc_pend_vrf_vreg_q     <= rd_idx;
+          loc_pend_vrf_be_q       <= vmv_sx_be;
+          loc_pend_vrf_data_q     <= host_issue_req_i.rs0;
         end
       end
 
-      // 6) VLSU or VALU dispatch scoreboard allocation (discard if same-cycle kill)
+      // 7) VLSU or VALU dispatch scoreboard allocation (discard if same-cycle kill)
       if (vlsu_issue_hs || valu_issue_hs) begin
         if (!same_cyc_kill) begin
           sb_q[sb_free_idx].valid       <= 1'b1;
+          sb_q[sb_free_idx].committed   <= same_cyc_commit;
+          sb_q[sb_free_idx].clr_vstart  <= !is_leg_any;
           sb_q[sb_free_idx].is_store    <= vlsu_issue_hs ? dec_vlsu_uop.is_store : 1'b0;
           sb_q[sb_free_idx].is_ff       <= vlsu_issue_hs ? dec_vlsu_uop.is_ff    : 1'b0;
           sb_q[sb_free_idx].res_pending <= 1'b0;
+          sb_q[sb_free_idx].exc         <= 1'b0;
+          sb_q[sb_free_idx].exccode     <= 6'd0;
           sb_q[sb_free_idx].wr_mask     <= dec_vrf_wr_mask;
           sb_q[sb_free_idx].rd_mask     <= dec_vrf_rd_mask;
           sb_q[sb_free_idx].host_id     <= host_issue_req_i.id;
           sb_q[sb_free_idx].host_hartid <= host_issue_req_i.hartid;
-          if (!is_leg_any) begin
+          if (same_cyc_commit && !is_leg_any) begin
             vstart_q <= 10'd0;
           end
         end

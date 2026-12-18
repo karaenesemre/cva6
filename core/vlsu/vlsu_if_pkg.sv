@@ -54,6 +54,8 @@ package vlsu_if_pkg;
     logic [VLSU_HOST_XLEN-1:0]    data;
     logic [4:0]                   rd;
     logic                         we;
+    logic                         exc;
+    logic [5:0]                   exccode;
   } vlsu_host_result_t;
 
   // ---------------------------------------------------------------------------

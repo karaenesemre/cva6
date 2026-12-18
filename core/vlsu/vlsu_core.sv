@@ -105,6 +105,7 @@ module vlsu_core
   // ---------------------------------------------------------------------------
   typedef struct packed {
     logic                     valid;
+    logic                     committed;
     logic                     killed;
     vlsu_mode_e               mode;
     eew_e                     eew;
@@ -505,7 +506,7 @@ module vlsu_core
       iq_sub_word_addr[i] = swa;
       iq_sub_vreg[i]      = vreg_i;
 
-      iq_exp_active[i] = e.valid && !e.killed && (e.expand_cnt < e.vl) &&
+      iq_exp_active[i] = e.valid && e.committed && !e.killed && (e.expand_cnt < e.vl) &&
                          (!e.is_ordered || (e.pending_cnt == 10'd0));
       // Inactive masked element (v0[elem_idx] == 0): skip all fields of element in 1 cycle
       iq_mask_skip[i]  = iq_exp_active[i] && !e.sub_phase && (e.field_cnt == 3'd0) &&
@@ -1034,7 +1035,7 @@ module vlsu_core
     ld_done_sel    = 1'b0;
     ld_done_iq_idx = 2'd0;
     for (int i = 0; i < IQ_DEPTH; i++) begin
-      if (!ld_done_sel && iq_q[i].valid && !iq_q[i].killed &&
+      if (!ld_done_sel && iq_q[i].valid && iq_q[i].committed && !iq_q[i].killed &&
           (iq_q[i].expand_cnt >= iq_q[i].vl) && (iq_q[i].pending_cnt == 10'd0) &&
           !(iq_q[i].is_ff && ff_seg_commit_q)) begin
         ld_done_sel    = 1'b1;
@@ -1101,10 +1102,11 @@ module vlsu_core
         end
       end
 
-      // 2) Deferred commit / kill from vpu_sequencer
+      // 2) Deferred commit / kill from vpu_sequencer (gated on !killed && !committed to prevent cmd_id aliasing)
       if (vlsu_commit_valid_i) begin
         for (int s = 0; s < SQ_DEPTH; s++) begin
-          if (sq_q[s].valid && (sq_q[s].cmd_id == vlsu_commit_cmd_id_i)) begin
+          if (sq_q[s].valid && !sq_q[s].killed && !sq_q[s].committed &&
+              (sq_q[s].cmd_id == vlsu_commit_cmd_id_i)) begin
             if (vlsu_commit_kill_i) begin
               sq_q[s].killed <= 1'b1;
             end else begin
@@ -1112,10 +1114,13 @@ module vlsu_core
             end
           end
         end
-        if (vlsu_commit_kill_i) begin
-          for (int i = 0; i < IQ_DEPTH; i++) begin
-            if (iq_q[i].valid && (iq_q[i].cmd_id == vlsu_commit_cmd_id_i)) begin
+        for (int i = 0; i < IQ_DEPTH; i++) begin
+          if (iq_q[i].valid && !iq_q[i].killed && !iq_q[i].committed &&
+              (iq_q[i].cmd_id == vlsu_commit_cmd_id_i)) begin
+            if (vlsu_commit_kill_i) begin
               iq_q[i].killed <= 1'b1;
+            end else begin
+              iq_q[i].committed <= 1'b1;
             end
           end
         end
@@ -1384,6 +1389,7 @@ module vlsu_core
       if (vlsu_disp_valid_i && vlsu_disp_ready_o && !vlsu_disp_kill_i) begin
         if (!vlsu_disp_uop_i.is_store) begin
           iq_q[iq_free_idx].valid         <= 1'b1;
+          iq_q[iq_free_idx].committed     <= vlsu_disp_commit_i;
           iq_q[iq_free_idx].killed        <= 1'b0;
           iq_q[iq_free_idx].mode          <= vlsu_disp_uop_i.mode;
           iq_q[iq_free_idx].eew           <= vlsu_disp_uop_i.eew;

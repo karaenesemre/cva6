@@ -106,8 +106,10 @@ module vlsu_cvxif_adapter
       cvxif_resp_o.result.hartid = hartid_t'(host_result_i.hartid);
       cvxif_resp_o.result.id     = id_t'(host_result_i.id);
       cvxif_resp_o.result.data   = host_result_i.data[XLEN-1:0];
-      cvxif_resp_o.result.rd     = host_result_i.rd;
-      cvxif_resp_o.result.we     = host_result_i.we ? writeregflags_t'(1) : '0;
+      cvxif_resp_o.result.rd      = host_result_i.rd;
+      cvxif_resp_o.result.we      = host_result_i.we ? writeregflags_t'(1) : '0;
+      cvxif_resp_o.result.exc     = host_result_i.exc;
+      cvxif_resp_o.result.exccode = host_result_i.exccode;
     end else begin
       cvxif_resp_o.result_valid = 1'b0;
       cvxif_resp_o.result       = '0;

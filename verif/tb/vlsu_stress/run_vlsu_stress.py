@@ -29,6 +29,8 @@ from rvv_golden_model import RVV10GoldenModel, parse_elf64_sections  # noqa: E40
 
 MEM_BASE = 0x80010000
 MEM_SIZE = 0x4000  # 16 KiB
+FAULT_BASE = MEM_BASE + 0x3800  # 0x80013800..0x80013BFF deterministic fault window for S11
+FAULT_SIZE = 0x400
 
 # Memory layout: 64-byte guard bands immediately before and after every data buffer
 DATA_BUFFERS = [
@@ -49,6 +51,9 @@ TEST_LIST = [
     ("S7_masked_v0_dest_hazard", "t7_masked_v0_dest_hazard.S"),
     ("S8_legal_v0_mask_hazards", "t8_legal_v0_mask_hazards.S"),
     ("S9_ordered_indexed_ordering", "t9_ordered_indexed.S"),
+    ("S10_speculative_commit_kill", "t10_speculative_kill.S"),
+    ("S11_fault_only_first_errors", "t11_fault_only_first.S"),
+    ("S12_vstart_resume_and_bounds", "t12_vstart_semantics.S"),
 ]
 
 # (seed, profile, commit_delay, label)
@@ -167,13 +172,28 @@ def build_verilator(build_dir: Path, rebuild: bool = False) -> Path:
 
 def generate_golden_artifacts(
     test_label: str, asm_file: str, init_mem: bytes, out_dir: Path
-) -> Tuple[Path, Path, Path, Path]:
+) -> Tuple[Path, Path, Path, Path, Dict[str, int]]:
     asm_path = TESTS_DIR / asm_file
     elf_path, disasm_map = assemble_and_disasm(asm_path, out_dir)
-    text_addr, instrs, _syms = parse_elf64_sections(str(elf_path))
+    text_addr, instrs, syms = parse_elf64_sections(str(elf_path))
 
-    model = RVV10GoldenModel(MEM_BASE, MEM_SIZE, init_mem=init_mem)
-    vec_ops = model.step_program(text_addr, instrs, disasm_map=disasm_map)
+    # Parse speculative kill label directives: kill_d<delay>_<tag> -> {pc: delay}
+    kill_pc_map: Dict[int, int] = {}
+    kill_re = re.compile(r"^kill_d(\d+)_")
+    for sname, spc in syms.items():
+        m = kill_re.match(sname)
+        if m:
+            kill_pc_map[spc] = int(m.group(1))
+
+    use_fault_win = "fault_only_first" in test_label
+    model = RVV10GoldenModel(
+        MEM_BASE,
+        MEM_SIZE,
+        init_mem=init_mem,
+        fault_base=(FAULT_BASE if use_fault_win else None),
+        fault_size=FAULT_SIZE,
+    )
+    vec_ops = model.step_program(text_addr, instrs, disasm_map=disasm_map, kill_pc_map=kill_pc_map)
 
     # Assert golden model itself never touched any guard band
     init_bytes = init_mem
@@ -194,18 +214,30 @@ def generate_golden_artifacts(
     gold_vrf_path.write_bytes(model.dump_vrf_bytes())
 
     with open(ops_path, "w", encoding="utf-8") as f:
-        f.write("# seq pc instr rs1 rs2 rs1_v rs2_v exp_wb rd exp_rd zero_mem exp_ill exp_ord is_st desc\n")
+        f.write(
+            "# seq pc instr rs1 rs2 rs1_v rs2_v exp_wb rd exp_rd zero_mem exp_ill "
+            "exp_ord is_st exp_kill kill_del exp_ff_exc exp_ff_trunc post_vl post_vstart desc\n"
+        )
         for op in vec_ops:
             f.write(
                 f"{op.seq_idx} {op.pc:08x} {op.instr:08x} {op.rs1_val:016x} {op.rs2_val:016x} "
                 f"{op.rs1_valid} {op.rs2_valid} {op.expect_rd_wb} {op.rd_idx} "
                 f"{op.expect_rd_val:016x} {op.expect_zero_mem_txns} {op.expect_illegal} "
-                f"{op.expect_ordered} {op.is_store} {op.desc}\n"
+                f"{op.expect_ordered} {op.is_store} {op.expect_kill} {op.kill_delay} "
+                f"{op.expect_ff_exc} {op.expect_ff_trunc} {op.post_vl} {op.post_vstart} {op.desc}\n"
             )
             if (op.is_store or op.expect_ordered) and op.exp_beats:
                 for elem_idx, paddr in op.exp_beats:
                     f.write(f"B {op.seq_idx} {elem_idx} {paddr:016x}\n")
-    return ops_path, init_path, gold_mem_path, gold_vrf_path
+
+    meta = {
+        "use_fault_win": 1 if use_fault_win else 0,
+        "exp_ff_trunc": model.ff_trunc_cnt,
+        "exp_ff_exc": model.ff_exc_cnt,
+        "check_vstart": 1 if "vstart" in test_label else 0,
+        "check_vl_final": 1 if ("commit_kill" in test_label or "fault_only_first" in test_label) else 0,
+    }
+    return ops_path, init_path, gold_mem_path, gold_vrf_path, meta
 
 
 def main() -> int:
@@ -224,7 +256,7 @@ def main() -> int:
     for test_label, asm_file in TEST_LIST:
         if args.only and args.only not in test_label:
             continue
-        ops_p, init_p, gmem_p, gvrf_p = generate_golden_artifacts(
+        ops_p, init_p, gmem_p, gvrf_p, meta = generate_golden_artifacts(
             test_label, asm_file, init_mem, BUILD_DIR
         )
         for seed, profile, commit_delay, seed_lbl in SEED_CONFIGS:
@@ -249,6 +281,21 @@ def main() -> int:
                 "--commit-delay",
                 str(commit_delay),
             ]
+            if meta["use_fault_win"]:
+                cmd += [
+                    "--fault-base",
+                    hex(FAULT_BASE),
+                    "--fault-size",
+                    hex(FAULT_SIZE),
+                    "--exp-ff-trunc",
+                    str(meta["exp_ff_trunc"]),
+                    "--exp-ff-exc",
+                    str(meta["exp_ff_exc"]),
+                ]
+            if meta["check_vstart"]:
+                cmd.append("--check-vstart")
+            if meta["check_vl_final"]:
+                cmd.append("--check-vl-final")
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             print(res.stdout, end="")
             verdict = "PASS" if res.returncode == 0 else "FAIL"

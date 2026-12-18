@@ -86,19 +86,33 @@ class VectorOpRecord:
     expect_illegal: int = 0
     expect_ordered: int = 0
     is_store: int = 0
+    expect_kill: int = 0
+    kill_delay: int = 0
+    expect_ff_exc: int = 0
+    expect_ff_trunc: int = 0
     exp_beats: List[Tuple[int, int]] = field(default_factory=list)  # list of (elem_idx, paddr)
     # Architectural snapshots AFTER this vector instruction retires
     post_vrf_crc: int = 0
     post_vl: int = 0
+    post_vstart: int = 0
     desc: str = ""
 
 
 class RVV10GoldenModel:
     """Independent RVV 1.0 + RV64I architectural reference model."""
 
-    def __init__(self, mem_base: int, mem_size: int, init_mem: Optional[bytes] = None):
+    def __init__(
+        self,
+        mem_base: int,
+        mem_size: int,
+        init_mem: Optional[bytes] = None,
+        fault_base: Optional[int] = None,
+        fault_size: int = 0x400,
+    ):
         self.mem_base = mem_base
         self.mem_size = mem_size
+        self.fault_base = fault_base
+        self.fault_size = fault_size
         self.mem = bytearray(mem_size)
         if init_mem is not None:
             if len(init_mem) > mem_size:
@@ -111,9 +125,18 @@ class RVV10GoldenModel:
         self.vl = 0
         self.vstart = 0
         self.pc = 0
+        self.ff_trunc_cnt = 0
+        self.ff_exc_cnt = 0
         self.vec_ops: List[VectorOpRecord] = []
         self.mem_access_log: List[Tuple[int, str, int, int]] = []  # (pc, rw, addr, nbytes)
         self.touched_vregs: set[int] = set()
+
+    def _in_fault_region(self, addr: int, nbytes: int) -> bool:
+        if self.fault_base is None:
+            return False
+        f_lo = self.fault_base
+        f_hi = self.fault_base + self.fault_size
+        return not ((addr + nbytes) <= f_lo or addr >= f_hi)
 
     # ------------------------------------------------------------------
     # Memory Helpers (strict bounds checking; vl=0 never calls these)
@@ -233,9 +256,9 @@ class RVV10GoldenModel:
             raise ValueError(f"Unsupported vector load/store width funct3={funct3:#b}")
         return m[funct3]
 
-    def _exec_vls(self, instr: int, is_store: bool) -> Tuple[int, int, int, int, int, List[Tuple[int, int]]]:
+    def _exec_vls(self, instr: int, is_store: bool) -> Tuple[int, int, int, int, int, int, int, List[Tuple[int, int]]]:
         """Execute RVV 1.0 LOAD-FP / STORE-FP.
-        Returns (rs1_used, rs2_used, zero_mem_expected, is_illegal, is_ordered, exp_beats).
+        Returns (rs1_used, rs2_used, zero_mem_expected, is_illegal, is_ordered, is_ff_exc, is_ff_trunc, exp_beats).
         exp_beats is the ordered list of 8B-word-split (elem_idx, paddr) beats for active elements.
         """
         vd_vs3 = (instr >> 7) & 0x1F
@@ -261,22 +284,33 @@ class RVV10GoldenModel:
             if nbytes > avail0:
                 exp_beats.append((elem_i, (faddr & ~7) + 8))
 
-        # Whole-register load/store (mop=00, lumop/sumop=01000)
+        # Whole-register load/store (mop=00, lumop/sumop=01000) — RVV 1.0 Sec 7.9
+        # Ignores vl/vill; vstart is in units of encoded EEW (loads) or bytes (stores).
         if mop == 0b00 and rs2_lumop == 0b01000:
             nregs = nf + 1
-            for r in range(nregs):
-                for b in range(VLENB):
-                    addr = u64(base_addr + r * VLENB + b)
-                    if is_store:
-                        self.mem_write_bytes(addr, bytes([self.v[vd_vs3 + r][b]]))
-                    else:
-                        self.v[vd_vs3 + r][b] = self.mem_read_bytes(addr, 1)[0]
-                        self.touched_vregs.add(vd_vs3 + r)
-            # Whole-register moves NREGS * 8 x 8B chunks in RTL
-            for chk in range(nregs * 8):
-                record_beats(chk, u64(base_addr + chk * 8), 8)
+            elem_b = 1 if is_store else eew_bytes
+            evl = (nregs * VLENB) // elem_b
+            if self.vstart >= evl:
+                self.vstart = 0
+                return rs1_used, 0, 1, 0, 0, 0, 0, exp_beats
+            for i in range(self.vstart, evl):
+                addr = u64(base_addr + i * elem_b)
+                if is_store:
+                    val = self.vreg_get_elem(vd_vs3, i, elem_b)
+                    self.mem_write_bytes(addr, val.to_bytes(elem_b, "little"))
+                else:
+                    raw = self.mem_read_bytes(addr, elem_b)
+                    val = int.from_bytes(raw, "little")
+                    self.vreg_set_elem(vd_vs3, i, elem_b, val)
+            # RTL whole-register moves NREGS * 8 x 8B chunks when vstart == 0
+            if self.vstart == 0:
+                for chk in range(nregs * 8):
+                    record_beats(chk, u64(base_addr + chk * 8), 8)
+            else:
+                for i in range(self.vstart, evl):
+                    record_beats(i, u64(base_addr + i * elem_b), elem_b)
             self.vstart = 0
-            return rs1_used, 0, 0, 0, 0, exp_beats
+            return rs1_used, 0, 0, 0, 0, 0, 0, exp_beats
 
         # Mask load/store (mop=00, lumop/sumop=01011)
         if mop == 0b00 and rs2_lumop == 0b01011:
@@ -284,7 +318,7 @@ class RVV10GoldenModel:
             evl = (self.vl + 7) // 8
             if evl == 0 or self.vstart >= evl:
                 self.vstart = 0
-                return rs1_used, 0, 1, 0, 0, exp_beats
+                return rs1_used, 0, 1, 0, 0, 0, 0, exp_beats
             for i in range(self.vstart, evl):
                 addr = u64(base_addr + i)
                 if is_store:
@@ -294,20 +328,22 @@ class RVV10GoldenModel:
                     self.touched_vregs.add(vd_vs3)
                 record_beats(i, addr, 1)
             self.vstart = 0
-            return rs1_used, 0, 0, 0, 0, exp_beats
+            return rs1_used, 0, 0, 0, 0, 0, 0, exp_beats
 
         assert not self.vtype.vill, f"Illegal vector LS with vill=1 at PC=0x{self.pc:08x}"
 
         # RVV 1.0 Section 5.3: masked load destination group cannot overlap v0 (even for EMUL<=1)
+        # Illegal instruction MUST preserve vstart unchanged.
         if (not is_store) and (vm == 0) and (vd_vs3 == 0):
-            return rs1_used, rs2_used, 1, 1, 0, exp_beats
+            return rs1_used, rs2_used, 1, 1, 0, 0, 0, exp_beats
 
-        # vl == 0 safety: NO memory transactions, NO exceptions, VRF undisturbed
+        # vl == 0 or vstart >= vl safety: NO memory transactions, NO exceptions, VRF undisturbed, vstart -> 0
         if self.vl == 0 or self.vstart >= self.vl:
             self.vstart = 0
-            return rs1_used, rs2_used, 1, 0, 0, exp_beats
+            return rs1_used, rs2_used, 1, 0, 0, 0, 0, exp_beats
 
         is_ordered = 1 if mop == 0b11 else 0
+        is_ff = (not is_store) and (mop == 0b00) and (rs2_lumop == 0b10000)
         nfields = nf + 1
         # Compute EMUL for field spacing
         if mop in (0b01, 0b11):  # Indexed: data EEW = SEW, index EEW = funct3
@@ -332,6 +368,8 @@ class RVV10GoldenModel:
         stride = s64(self.x[rs2_lumop]) if mop == 0b10 else (nfields * data_bytes)
         # Snapshot v0 mask atomically before any destination register updates
         v0_snap = bytes(self.v[0])
+        ff_exc = 0
+        ff_trunc = 0
 
         for i in range(self.vstart, self.vl):
             if vm == 0 and ((v0_snap[i // 8] >> (i % 8)) & 1) == 0:
@@ -340,6 +378,25 @@ class RVV10GoldenModel:
                 elem_base = u64(base_addr + idx_vals[i])
             else:
                 elem_base = u64(base_addr + i * stride)
+
+            if is_ff:
+                # Check if any field of element i touches the fault window (atomic per element/segment)
+                elem_faults = False
+                for f in range(nfields):
+                    faddr = u64(elem_base + f * data_bytes)
+                    if self._in_fault_region(faddr, data_bytes):
+                        elem_faults = True
+                        break
+                if elem_faults:
+                    if i == 0:
+                        ff_exc = 1
+                        self.ff_exc_cnt += 1
+                    else:
+                        ff_trunc = 1
+                        self.vl = i
+                        self.ff_trunc_cnt += 1
+                    break
+
             for f in range(nfields):
                 faddr = u64(elem_base + f * data_bytes)
                 vreg_base = vd_vs3 + f * rpf
@@ -352,8 +409,9 @@ class RVV10GoldenModel:
                     self.vreg_set_elem(vreg_base, i, data_bytes, val)
                 record_beats(i, faddr, data_bytes)
 
-        self.vstart = 0
-        return rs1_used, rs2_used, 0, 0, is_ordered, exp_beats
+        if not ff_exc:
+            self.vstart = 0
+        return rs1_used, rs2_used, 0, 0, is_ordered, ff_exc, ff_trunc, exp_beats
 
     def _exec_valu(self, instr: int) -> Tuple[int, int, int, int, int, int]:
         """Execute RVV 1.0 OP-V (config / Phase 3A VALU / vmv.x.s / vmv.s.x).
@@ -503,16 +561,66 @@ class RVV10GoldenModel:
         self.vstart = 0
         return rs1_used, 0, 0, 0, 1, 0
 
+    def _exec_vcsr(self, instr: int) -> Tuple[int, int, int, int]:
+        """Execute Zicsr access to RVV 1.0 vector CSRs (vstart=0x008, vl=0xC20, vtype=0xC21, vlenb=0xC22).
+        Returns (rs1_used, rd_wb, rd_val, is_illegal).
+        """
+        rd = (instr >> 7) & 0x1F
+        funct3 = (instr >> 12) & 0x7
+        rs1 = (instr >> 15) & 0x1F
+        csr = (instr >> 20) & 0xFFF
+
+        if csr == 0x008:  # vstart
+            old_val = self.vstart
+        elif csr == 0xC20:  # vl (read-only)
+            old_val = self.vl
+        elif csr == 0xC21:  # vtype (read-only)
+            old_val = (
+                ((1 << 63) if self.vtype.vill else 0)
+                | (self.vtype.vma << 7)
+                | (self.vtype.vta << 6)
+                | (self.vtype.vsew << 3)
+                | self.vtype.vlmul
+            )
+        elif csr == 0xC22:  # vlenb (read-only)
+            old_val = VLENB
+        else:
+            raise ValueError(f"Unsupported CSR 0x{csr:03x} at PC=0x{self.pc:08x}")
+
+        is_imm = funct3 in (5, 6, 7)
+        src_val = rs1 if is_imm else u64(self.x[rs1])
+        rs1_used = 0 if is_imm else 1
+        do_write = (funct3 in (1, 5)) or (rs1 != 0)
+
+        if do_write:
+            if csr != 0x008:
+                return rs1_used, 0, 0, 1  # read-only CSR write is illegal
+            if funct3 in (1, 5):  # CSRRW / CSRRWI
+                new_val = src_val
+            elif funct3 in (2, 6):  # CSRRS / CSRRSI
+                new_val = old_val | src_val
+            elif funct3 in (3, 7):  # CSRRC / CSRRCI
+                new_val = old_val & ~src_val
+            else:
+                raise ValueError(f"Unsupported CSR funct3={funct3}")
+            self.vstart = new_val & 0x3FF
+
+        if rd != 0:
+            self.x[rd] = u64(old_val)
+        return rs1_used, (1 if rd != 0 else 0), u64(old_val), 0
+
     def step_program(
         self,
         text_base: int,
         instrs: List[int],
         disasm_map: Optional[Dict[int, str]] = None,
+        kill_pc_map: Optional[Dict[int, int]] = None,
     ) -> List[VectorOpRecord]:
         """Execute a straight-line RV64I + RVV 1.0 program until ecall/ebreak/end."""
         self.pc = text_base
         end_pc = text_base + len(instrs) * 4
         seq_idx = 0
+        kill_map = kill_pc_map or {}
 
         while text_base <= self.pc < end_pc:
             idx = (self.pc - text_base) // 4
@@ -530,21 +638,61 @@ class RVV10GoldenModel:
 
             next_pc = self.pc + 4
 
-            # ---- RVV 1.0 instructions (offloaded to CV-X-IF VLSU/VPU) ----
-            if opcode in (0x07, 0x27, 0x57):
+            # ---- RVV 1.0 instructions + Vector CSRs (offloaded to CV-X-IF VLSU/VPU) ----
+            is_vcsr = (opcode == 0x73) and (funct3 in (1, 2, 3, 5, 6, 7)) and (((instr >> 20) & 0xFFF) in (0x008, 0xC20, 0xC21, 0xC22))
+            if opcode in (0x07, 0x27, 0x57) or is_vcsr:
                 rs1_val = u64(self.x[rs1])
                 rs2_val = u64(self.x[rs2])
+                is_killed = self.pc in kill_map
+                k_delay = kill_map.get(self.pc, 0)
+
+                if is_killed:
+                    # Snapshot architectural state so a speculatively killed op leaves ZERO side effects
+                    snap_x = list(self.x)
+                    snap_v = [bytearray(r) for r in self.v]
+                    snap_mem = bytearray(self.mem)
+                    snap_vt = VType(
+                        vill=self.vtype.vill,
+                        vma=self.vtype.vma,
+                        vta=self.vtype.vta,
+                        vsew=self.vtype.vsew,
+                        vlmul=self.vtype.vlmul,
+                    )
+                    snap_vl = self.vl
+                    snap_vstart = self.vstart
+                    snap_ff_t = self.ff_trunc_cnt
+                    snap_ff_e = self.ff_exc_cnt
+                    snap_log_len = len(self.mem_access_log)
+
                 if opcode == 0x07:
-                    r1u, r2u, zmem, is_ill, is_ord, beats = self._exec_vls(instr, is_store=False)
+                    r1u, r2u, zmem, is_ill, is_ord, ff_exc, ff_trunc, beats = self._exec_vls(instr, is_store=False)
                     wb, wb_val = 0, 0
                     is_st = 0
                 elif opcode == 0x27:
-                    r1u, r2u, zmem, is_ill, is_ord, beats = self._exec_vls(instr, is_store=True)
+                    r1u, r2u, zmem, is_ill, is_ord, ff_exc, ff_trunc, beats = self._exec_vls(instr, is_store=True)
                     wb, wb_val = 0, 0
                     is_st = 1
+                elif is_vcsr:
+                    r1u, wb, wb_val, is_ill = self._exec_vcsr(instr)
+                    r2u, zmem, is_ord, is_st, ff_exc, ff_trunc, beats = 0, 1, 0, 0, 0, 0, []
                 else:
                     r1u, r2u, wb, wb_val, zmem, is_ill = self._exec_valu(instr)
-                    is_ord, is_st, beats = 0, 0, []
+                    is_ord, is_st, ff_exc, ff_trunc, beats = 0, 0, 0, 0, []
+
+                if is_killed:
+                    # Restore full architectural state: killed op commits NOTHING
+                    self.x = snap_x
+                    self.v = snap_v
+                    self.mem = snap_mem
+                    self.vtype = snap_vt
+                    self.vl = snap_vl
+                    self.vstart = snap_vstart
+                    self.ff_trunc_cnt = snap_ff_t
+                    self.ff_exc_cnt = snap_ff_e
+                    del self.mem_access_log[snap_log_len:]
+                    wb, wb_val = 0, 0
+                    ff_exc, ff_trunc = 0, 0
+                    beats = []
 
                 self.vec_ops.append(
                     VectorOpRecord(
@@ -558,12 +706,17 @@ class RVV10GoldenModel:
                         expect_rd_wb=wb,
                         rd_idx=rd,
                         expect_rd_val=u64(wb_val),
-                        expect_zero_mem_txns=zmem,
+                        expect_zero_mem_txns=(1 if (is_killed and is_st) else zmem),
                         expect_illegal=is_ill,
-                        expect_ordered=is_ord,
+                        expect_ordered=(0 if is_killed else is_ord),
                         is_store=is_st,
+                        expect_kill=(1 if is_killed else 0),
+                        kill_delay=k_delay,
+                        expect_ff_exc=ff_exc,
+                        expect_ff_trunc=ff_trunc,
                         exp_beats=beats,
                         post_vl=self.vl,
+                        post_vstart=self.vstart,
                         desc=(disasm_map or {}).get(self.pc, f"0x{instr:08x}"),
                     )
                 )
