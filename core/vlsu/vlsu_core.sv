@@ -155,6 +155,7 @@ module vlsu_core
   typedef struct packed {
     cq_state_e                    state;
     logic                         no_wait;
+    logic                         is_ordered;
     logic                         is_ff;
     logic                         is_ff_seg;
     logic [1:0]                   ff_iq_idx;
@@ -504,7 +505,8 @@ module vlsu_core
       iq_sub_word_addr[i] = swa;
       iq_sub_vreg[i]      = vreg_i;
 
-      iq_exp_active[i] = e.valid && !e.killed && (e.expand_cnt < e.vl);
+      iq_exp_active[i] = e.valid && !e.killed && (e.expand_cnt < e.vl) &&
+                         (!e.is_ordered || (e.pending_cnt == 10'd0));
       // Inactive masked element (v0[elem_idx] == 0): skip all fields of element in 1 cycle
       iq_mask_skip[i]  = iq_exp_active[i] && !e.sub_phase && (e.field_cnt == 3'd0) &&
                          !e.vm && !v0_mask_i[elem_idx[8:0]] &&
@@ -570,6 +572,7 @@ module vlsu_core
   logic              exp_raw_blocked;
   logic [1:0]        exp_iq_idx;
   logic              exp_no_wait;
+  logic              exp_is_ordered;
   logic              exp_is_ff;
   logic              exp_is_ff_seg;
   logic [2:0]        exp_field_cnt;
@@ -599,9 +602,10 @@ module vlsu_core
     automatic logic [WORD_W-1:0] iwa      = '0;
     automatic logic              rblk     = 1'b0;
 
-    exp_iq_idx    = cand_iq_idx;
-    exp_no_wait   = ce.no_wait;
-    exp_is_ff     = ce.is_ff;
+    exp_iq_idx     = cand_iq_idx;
+    exp_no_wait    = ce.no_wait;
+    exp_is_ordered = ce.is_ordered;
+    exp_is_ff      = ce.is_ff;
     exp_is_ff_seg = ce.is_ff && (ce.nf != 3'd0);
     exp_field_cnt = ce.field_cnt;
     exp_elem_idx  = cand_elem_idx;
@@ -689,7 +693,7 @@ module vlsu_core
         cq_free_idx = TID_W'(i);
       end
 
-      if (ENABLE_VLSU_COALESCE && exp_valid && !cq_merge_hit &&
+      if (ENABLE_VLSU_COALESCE && exp_valid && !exp_is_ordered && !cq_merge_hit &&
           (cq_q[i].word_addr == exp_word_addr) &&
           (cq_q[i].waiter_cnt < max_w)) begin
         if (exp_is_ff) begin
@@ -700,7 +704,7 @@ module vlsu_core
             cq_merge_idx = TID_W'(i);
           end
         end else begin
-          if (!cq_q[i].is_ff &&
+          if (!cq_q[i].is_ff && !cq_q[i].is_ordered &&
               ((cq_q[i].state == CQ_OPEN) ||
                ((cq_q[i].state == CQ_INFLIGHT) && !(load_rsp_fire && (load_rsp_idx == TID_W'(i)))))) begin
             cq_merge_hit = 1'b1;
@@ -871,6 +875,7 @@ module vlsu_core
       cq_issue_eligible[i] = (cq_q[i].state == CQ_OPEN)
                           && (   !ENABLE_VLSU_COALESCE
                               || cq_q[i].no_wait
+                              || cq_q[i].is_ordered
                               || cq_war_flush[i]
                               || cq_ff_flush[i]
                               || (cq_q[i].waiter_cnt == 4'(MAX_WAITERS))
@@ -1151,6 +1156,7 @@ module vlsu_core
       // 4) Load response frees CQ entry & handles Fault-Only-First (vle*ff / vlseg*ff)
       if (load_rsp_fire && (cq_q[load_rsp_idx].state == CQ_INFLIGHT)) begin
         cq_q[load_rsp_idx].state      <= CQ_FREE;
+        cq_q[load_rsp_idx].is_ordered <= 1'b0;
         cq_q[load_rsp_idx].is_ff      <= 1'b0;
         cq_q[load_rsp_idx].is_ff_seg  <= 1'b0;
         cq_q[load_rsp_idx].waiter_cnt <= 4'd0;
@@ -1274,6 +1280,7 @@ module vlsu_core
       end else if (exp_do_alloc) begin
         cq_q[cq_free_idx].state         <= CQ_OPEN;
         cq_q[cq_free_idx].no_wait       <= exp_no_wait;
+        cq_q[cq_free_idx].is_ordered    <= exp_is_ordered;
         cq_q[cq_free_idx].is_ff         <= exp_is_ff;
         cq_q[cq_free_idx].is_ff_seg     <= exp_is_ff_seg;
         cq_q[cq_free_idx].ff_iq_idx     <= exp_iq_idx;

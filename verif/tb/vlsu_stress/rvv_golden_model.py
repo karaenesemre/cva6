@@ -84,6 +84,9 @@ class VectorOpRecord:
     expect_rd_val: int
     expect_zero_mem_txns: int
     expect_illegal: int = 0
+    expect_ordered: int = 0
+    is_store: int = 0
+    exp_beats: List[Tuple[int, int]] = field(default_factory=list)  # list of (elem_idx, paddr)
     # Architectural snapshots AFTER this vector instruction retires
     post_vrf_crc: int = 0
     post_vl: int = 0
@@ -230,9 +233,10 @@ class RVV10GoldenModel:
             raise ValueError(f"Unsupported vector load/store width funct3={funct3:#b}")
         return m[funct3]
 
-    def _exec_vls(self, instr: int, is_store: bool) -> Tuple[int, int, int, int]:
+    def _exec_vls(self, instr: int, is_store: bool) -> Tuple[int, int, int, int, int, List[Tuple[int, int]]]:
         """Execute RVV 1.0 LOAD-FP / STORE-FP.
-        Returns (rs1_used, rs2_used, zero_mem_expected, is_illegal).
+        Returns (rs1_used, rs2_used, zero_mem_expected, is_illegal, is_ordered, exp_beats).
+        exp_beats is the ordered list of 8B-word-split (elem_idx, paddr) beats for active elements.
         """
         vd_vs3 = (instr >> 7) & 0x1F
         funct3 = (instr >> 12) & 0x7
@@ -248,6 +252,14 @@ class RVV10GoldenModel:
         base_addr = u64(self.x[rs1])
         rs1_used = 1
         rs2_used = 1 if mop == 0b10 else 0
+        exp_beats: List[Tuple[int, int]] = []
+
+        def record_beats(elem_i: int, faddr: int, nbytes: int) -> None:
+            boff = faddr & 7
+            avail0 = 8 - boff
+            exp_beats.append((elem_i, faddr))
+            if nbytes > avail0:
+                exp_beats.append((elem_i, (faddr & ~7) + 8))
 
         # Whole-register load/store (mop=00, lumop/sumop=01000)
         if mop == 0b00 and rs2_lumop == 0b01000:
@@ -260,8 +272,11 @@ class RVV10GoldenModel:
                     else:
                         self.v[vd_vs3 + r][b] = self.mem_read_bytes(addr, 1)[0]
                         self.touched_vregs.add(vd_vs3 + r)
+            # Whole-register moves NREGS * 8 x 8B chunks in RTL
+            for chk in range(nregs * 8):
+                record_beats(chk, u64(base_addr + chk * 8), 8)
             self.vstart = 0
-            return rs1_used, 0, 0, 0
+            return rs1_used, 0, 0, 0, 0, exp_beats
 
         # Mask load/store (mop=00, lumop/sumop=01011)
         if mop == 0b00 and rs2_lumop == 0b01011:
@@ -269,7 +284,7 @@ class RVV10GoldenModel:
             evl = (self.vl + 7) // 8
             if evl == 0 or self.vstart >= evl:
                 self.vstart = 0
-                return rs1_used, 0, 1, 0
+                return rs1_used, 0, 1, 0, 0, exp_beats
             for i in range(self.vstart, evl):
                 addr = u64(base_addr + i)
                 if is_store:
@@ -277,20 +292,22 @@ class RVV10GoldenModel:
                 else:
                     self.v[vd_vs3][i] = self.mem_read_bytes(addr, 1)[0]
                     self.touched_vregs.add(vd_vs3)
+                record_beats(i, addr, 1)
             self.vstart = 0
-            return rs1_used, 0, 0, 0
+            return rs1_used, 0, 0, 0, 0, exp_beats
 
         assert not self.vtype.vill, f"Illegal vector LS with vill=1 at PC=0x{self.pc:08x}"
 
         # RVV 1.0 Section 5.3: masked load destination group cannot overlap v0 (even for EMUL<=1)
         if (not is_store) and (vm == 0) and (vd_vs3 == 0):
-            return rs1_used, rs2_used, 1, 1
+            return rs1_used, rs2_used, 1, 1, 0, exp_beats
 
         # vl == 0 safety: NO memory transactions, NO exceptions, VRF undisturbed
         if self.vl == 0 or self.vstart >= self.vl:
             self.vstart = 0
-            return rs1_used, rs2_used, 1, 0
+            return rs1_used, rs2_used, 1, 0, 0, exp_beats
 
+        is_ordered = 1 if mop == 0b11 else 0
         nfields = nf + 1
         # Compute EMUL for field spacing
         if mop in (0b01, 0b11):  # Indexed: data EEW = SEW, index EEW = funct3
@@ -333,9 +350,10 @@ class RVV10GoldenModel:
                     raw = self.mem_read_bytes(faddr, data_bytes)
                     val = int.from_bytes(raw, "little")
                     self.vreg_set_elem(vreg_base, i, data_bytes, val)
+                record_beats(i, faddr, data_bytes)
 
         self.vstart = 0
-        return rs1_used, rs2_used, 0, 0
+        return rs1_used, rs2_used, 0, 0, is_ordered, exp_beats
 
     def _exec_valu(self, instr: int) -> Tuple[int, int, int, int, int, int]:
         """Execute RVV 1.0 OP-V (config / Phase 3A VALU / vmv.x.s / vmv.s.x).
@@ -517,13 +535,16 @@ class RVV10GoldenModel:
                 rs1_val = u64(self.x[rs1])
                 rs2_val = u64(self.x[rs2])
                 if opcode == 0x07:
-                    r1u, r2u, zmem, is_ill = self._exec_vls(instr, is_store=False)
+                    r1u, r2u, zmem, is_ill, is_ord, beats = self._exec_vls(instr, is_store=False)
                     wb, wb_val = 0, 0
+                    is_st = 0
                 elif opcode == 0x27:
-                    r1u, r2u, zmem, is_ill = self._exec_vls(instr, is_store=True)
+                    r1u, r2u, zmem, is_ill, is_ord, beats = self._exec_vls(instr, is_store=True)
                     wb, wb_val = 0, 0
+                    is_st = 1
                 else:
                     r1u, r2u, wb, wb_val, zmem, is_ill = self._exec_valu(instr)
+                    is_ord, is_st, beats = 0, 0, []
 
                 self.vec_ops.append(
                     VectorOpRecord(
@@ -539,6 +560,9 @@ class RVV10GoldenModel:
                         expect_rd_val=u64(wb_val),
                         expect_zero_mem_txns=zmem,
                         expect_illegal=is_ill,
+                        expect_ordered=is_ord,
+                        is_store=is_st,
+                        exp_beats=beats,
                         post_vl=self.vl,
                         desc=(disasm_map or {}).get(self.pc, f"0x{instr:08x}"),
                     )

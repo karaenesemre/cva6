@@ -48,6 +48,7 @@ TEST_LIST = [
     ("S6_deep_torture_edge_cases", "t6_deep_torture_edge_cases.S"),
     ("S7_masked_v0_dest_hazard", "t7_masked_v0_dest_hazard.S"),
     ("S8_legal_v0_mask_hazards", "t8_legal_v0_mask_hazards.S"),
+    ("S9_ordered_indexed_ordering", "t9_ordered_indexed.S"),
 ]
 
 # (seed, profile, commit_delay, label)
@@ -193,13 +194,17 @@ def generate_golden_artifacts(
     gold_vrf_path.write_bytes(model.dump_vrf_bytes())
 
     with open(ops_path, "w", encoding="utf-8") as f:
-        f.write("# seq pc instr rs1 rs2 rs1_v rs2_v exp_wb rd exp_rd zero_mem exp_ill desc\n")
+        f.write("# seq pc instr rs1 rs2 rs1_v rs2_v exp_wb rd exp_rd zero_mem exp_ill exp_ord is_st desc\n")
         for op in vec_ops:
             f.write(
                 f"{op.seq_idx} {op.pc:08x} {op.instr:08x} {op.rs1_val:016x} {op.rs2_val:016x} "
                 f"{op.rs1_valid} {op.rs2_valid} {op.expect_rd_wb} {op.rd_idx} "
-                f"{op.expect_rd_val:016x} {op.expect_zero_mem_txns} {op.expect_illegal} {op.desc}\n"
+                f"{op.expect_rd_val:016x} {op.expect_zero_mem_txns} {op.expect_illegal} "
+                f"{op.expect_ordered} {op.is_store} {op.desc}\n"
             )
+            if (op.is_store or op.expect_ordered) and op.exp_beats:
+                for elem_idx, paddr in op.exp_beats:
+                    f.write(f"B {op.seq_idx} {elem_idx} {paddr:016x}\n")
     return ops_path, init_path, gold_mem_path, gold_vrf_path
 
 

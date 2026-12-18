@@ -28,6 +28,12 @@
 #include "Vtb_vlsu_stress_wrap.h"
 #include "verilated.h"
 
+struct ExpectedBeat {
+  uint32_t elem_idx;
+  uint64_t paddr;
+  uint64_t word_addr;
+};
+
 struct VecOp {
   uint32_t    seq_idx;
   uint64_t    pc;
@@ -41,6 +47,20 @@ struct VecOp {
   uint64_t    expect_rd_val;
   uint8_t     expect_zero_mem;
   uint8_t     expect_illegal;
+  uint8_t     expect_ordered;
+  uint8_t     is_store;
+  std::vector<ExpectedBeat> exp_beats;
+  std::string desc;
+};
+
+struct ActiveOrderedTrack {
+  uint32_t    seq_idx = 0;
+  uint64_t    pc = 0;
+  uint32_t    instr = 0;
+  uint8_t     expect_ordered = 0;
+  uint8_t     is_store = 0;
+  size_t      beat_idx = 0;
+  std::vector<ExpectedBeat> exp_beats;
   std::string desc;
 };
 
@@ -56,6 +76,9 @@ struct InflightOp {
   uint8_t  rd_idx = 0;
   uint64_t expect_rd_val = 0;
   uint8_t  expect_zero_mem = 0;
+  uint8_t  expect_ordered = 0;
+  uint8_t  is_store = 0;
+  bool     is_unordered_load = false;
   std::string desc;
 };
 
@@ -71,6 +94,9 @@ struct PendingMemRsp {
   uint64_t trigger_pc;
   uint32_t trigger_instr;
   std::string trigger_desc;
+  bool     has_ord_tag = false;
+  uint32_t ord_seq_idx = 0;
+  uint32_t ord_elem_idx = 0;
 };
 
 struct MemWriteTrace {
@@ -105,11 +131,21 @@ static bool load_ops_file(const std::string &path, std::vector<VecOp> &ops) {
   std::string line;
   while (std::getline(f, line)) {
     if (line.empty() || line[0] == '#') continue;
+    if (line[0] == 'B' && line.size() > 1 && line[1] == ' ') {
+      std::istringstream bss(line.substr(2));
+      uint32_t bseq = 0, belem = 0;
+      std::string bpaddr_s;
+      if (!(bss >> bseq >> belem >> bpaddr_s)) return false;
+      if (ops.empty() || ops.back().seq_idx != bseq) return false;
+      uint64_t bpaddr = std::stoull(bpaddr_s, nullptr, 16);
+      ops.back().exp_beats.push_back({belem, bpaddr, bpaddr & ~7ULL});
+      continue;
+    }
     std::istringstream iss(line);
     VecOp op{};
     std::string pc_s, instr_s, rs1_s, rs2_s, exp_rd_s;
-    unsigned r1v = 0, r2v = 0, wb = 0, rdi = 0, zmem = 0, ill = 0;
-    if (!(iss >> op.seq_idx >> pc_s >> instr_s >> rs1_s >> rs2_s >> r1v >> r2v >> wb >> rdi >> exp_rd_s >> zmem >> ill)) {
+    unsigned r1v = 0, r2v = 0, wb = 0, rdi = 0, zmem = 0, ill = 0, ord = 0, is_st = 0;
+    if (!(iss >> op.seq_idx >> pc_s >> instr_s >> rs1_s >> rs2_s >> r1v >> r2v >> wb >> rdi >> exp_rd_s >> zmem >> ill >> ord >> is_st)) {
       return false;
     }
     op.pc = std::stoull(pc_s, nullptr, 16);
@@ -123,6 +159,8 @@ static bool load_ops_file(const std::string &path, std::vector<VecOp> &ops) {
     op.expect_rd_val = std::stoull(exp_rd_s, nullptr, 16);
     op.expect_zero_mem = static_cast<uint8_t>(zmem);
     op.expect_illegal = static_cast<uint8_t>(ill);
+    op.expect_ordered = static_cast<uint8_t>(ord);
+    op.is_store = static_cast<uint8_t>(is_st);
     std::getline(iss, op.desc);
     // Trim leading tabs/spaces
     size_t pos = op.desc.find_first_not_of(" \t");
@@ -223,9 +261,31 @@ int main(int argc, char **argv) {
     }
   };
 
-  auto next_store_latency = [&]() -> uint64_t {
-    std::uniform_int_distribution<int> d(1, 15);
-    return static_cast<uint64_t>(d(rng));
+  auto next_store_latency = [&](uint64_t req_num) -> uint64_t {
+    if (profile == 1) {
+      // Bimodal adversarial store response latency: 50% very fast (1..2), 50% very slow (20..25)
+      std::uniform_int_distribution<int> coin(0, 1);
+      if (coin(rng) == 0) {
+        std::uniform_int_distribution<int> fast(1, 2);
+        return static_cast<uint64_t>(fast(rng));
+      } else {
+        std::uniform_int_distribution<int> slow(20, 25);
+        return static_cast<uint64_t>(slow(rng));
+      }
+    } else if (profile == 2) {
+      // Inverted/descending wave: earlier store requests slow (18..25), later fast (1..4)
+      uint64_t phase = req_num % 16;
+      if (phase < 8) {
+        std::uniform_int_distribution<int> slow(18, 25);
+        return static_cast<uint64_t>(slow(rng));
+      } else {
+        std::uniform_int_distribution<int> fast(1, 4);
+        return static_cast<uint64_t>(fast(rng));
+      }
+    } else {
+      std::uniform_int_distribution<int> d(1, 15);
+      return static_cast<uint64_t>(d(rng));
+    }
   };
 
   int burst_stall_rem = 0;
@@ -295,6 +355,9 @@ int main(int argc, char **argv) {
 
   std::vector<PendingMemRsp> pending_rsps;
   bool tid_busy[16] = {false};
+  std::deque<ActiveOrderedTrack> store_op_queue;
+  std::deque<ActiveOrderedTrack> ordered_load_queue;
+  int active_unordered_loads = 0;
 
   size_t   issue_ptr = 0;
   uint64_t cycle = 0;
@@ -554,6 +617,53 @@ int main(int argc, char **argv) {
             record_fail(oss.str());
           }
         }
+        bool     ord_tag_valid = false;
+        uint32_t ord_seq_tag = 0;
+        uint32_t ord_elem_tag = 0;
+
+        // Track in-order store queue & enforce strict element-order serialization for vsoxei*
+        if (!store_op_queue.empty()) {
+          ActiveOrderedTrack &st = store_op_queue.front();
+          if (st.beat_idx < st.exp_beats.size()) {
+            const ExpectedBeat &eb = st.exp_beats[st.beat_idx];
+            if (st.expect_ordered) {
+              if (dreq_paddr != eb.paddr) {
+                std::ostringstream oss;
+                oss << "FAIL [ORDERED_STORE_ORDER] cycle=" << cycle
+                    << " pc=0x" << std::hex << std::setw(8) << std::setfill('0') << st.pc
+                    << " instr=0x" << std::setw(8) << st.instr
+                    << " (" << st.desc << ") elem=" << std::dec << eb.elem_idx
+                    << " expected_addr=0x" << std::hex << eb.paddr
+                    << " observed_addr=0x" << dreq_paddr;
+                record_fail(oss.str());
+              }
+              // Check strict element serialization: element k+1 must NEVER issue while element k is pending
+              // (2-piece unaligned split-beats share the same eb.elem_idx and are allowed)
+              for (const auto &pr : pending_rsps) {
+                if (pr.is_store && pr.has_ord_tag && pr.ord_seq_idx == st.seq_idx &&
+                    pr.ord_elem_idx != eb.elem_idx) {
+                  std::ostringstream oss;
+                  oss << "FAIL [ORDERED_STORE_OVERLAP] cycle=" << cycle
+                      << " pc=0x" << std::hex << std::setw(8) << std::setfill('0') << st.pc
+                      << " instr=0x" << std::setw(8) << st.instr
+                      << " (" << st.desc << ") addr=0x" << std::setw(14) << dreq_paddr
+                      << " elem=" << std::dec << eb.elem_idx
+                      << " issued while earlier elem=" << pr.ord_elem_idx
+                      << " (TID=" << int(pr.tid) << ") write response still pending";
+                  record_fail(oss.str());
+                }
+              }
+              ord_tag_valid = true;
+              ord_seq_tag = st.seq_idx;
+              ord_elem_tag = eb.elem_idx;
+            }
+            st.beat_idx++;
+            if (st.beat_idx == st.exp_beats.size()) {
+              store_op_queue.pop_front();
+            }
+          }
+        }
+
         // Apply byte-enabled store to simulated memory
         for (int b = 0; b < 8; b++) {
           if ((dreq_be >> b) & 1) {
@@ -563,14 +673,73 @@ int main(int argc, char **argv) {
                                      word_addr + b, bv, lo ? lo->desc : ""};
           }
         }
-        uint64_t lat = next_store_latency();
+        uint64_t lat = next_store_latency(total_mem_writes);
         pending_rsps.push_back({
             true, dreq_tid, dreq_paddr, word_addr, cycle, cycle + lat, 0,
-            lo ? lo->seq_idx : 0, lo ? lo->pc : 0, lo ? lo->instr : 0, lo ? lo->desc : ""
+            lo ? lo->seq_idx : 0, lo ? lo->pc : 0, lo ? lo->instr : 0, lo ? lo->desc : "",
+            ord_tag_valid, ord_seq_tag, ord_elem_tag
         });
         tid_busy[dreq_tid] = true;
         total_mem_writes++;
       } else {
+        bool     ord_tag_valid = false;
+        uint32_t ord_seq_tag = 0;
+        uint32_t ord_elem_tag = 0;
+
+        // Enforce strict element-order serialization & no cross-element coalescing for vloxei*
+        if (!ordered_load_queue.empty()) {
+          ActiveOrderedTrack *matched_ol = nullptr;
+          for (auto &ol : ordered_load_queue) {
+            if (ol.beat_idx < ol.exp_beats.size() && ol.exp_beats[ol.beat_idx].word_addr == word_addr) {
+              matched_ol = &ol;
+              break;
+            }
+          }
+          if (matched_ol != nullptr) {
+            const ExpectedBeat &eb = matched_ol->exp_beats[matched_ol->beat_idx];
+            // Assert element k+1 read is NEVER issued while element k read response is still pending
+            for (const auto &pr : pending_rsps) {
+              if (!pr.is_store && pr.has_ord_tag && pr.ord_seq_idx == matched_ol->seq_idx &&
+                  pr.ord_elem_idx != eb.elem_idx) {
+                std::ostringstream oss;
+                oss << "FAIL [ORDERED_LOAD_OVERLAP] cycle=" << cycle
+                    << " pc=0x" << std::hex << std::setw(8) << std::setfill('0') << matched_ol->pc
+                    << " instr=0x" << std::setw(8) << matched_ol->instr
+                    << " (" << matched_ol->desc << ") addr=0x" << std::setw(14) << word_addr
+                    << " elem=" << std::dec << eb.elem_idx
+                    << " issued while earlier elem=" << pr.ord_elem_idx
+                    << " (TID=" << int(pr.tid) << ") read response still pending";
+                record_fail(oss.str());
+              }
+            }
+            ord_tag_valid = true;
+            ord_seq_tag = matched_ol->seq_idx;
+            ord_elem_tag = eb.elem_idx;
+            matched_ol->beat_idx++;
+          } else if (active_unordered_loads == 0) {
+            // No unordered load is inflight, so this read MUST belong to the active ordered load -> out-of-order!
+            const ActiveOrderedTrack &ol = ordered_load_queue.front();
+            uint64_t exp_waddr = (ol.beat_idx < ol.exp_beats.size()) ? ol.exp_beats[ol.beat_idx].word_addr : 0;
+            uint32_t exp_elem  = (ol.beat_idx < ol.exp_beats.size()) ? ol.exp_beats[ol.beat_idx].elem_idx : 0;
+            bool earlier_pending = false;
+            for (const auto &pr : pending_rsps) {
+              if (!pr.is_store && pr.has_ord_tag && pr.ord_seq_idx == ol.seq_idx) {
+                earlier_pending = true;
+                break;
+              }
+            }
+            std::ostringstream oss;
+            oss << (earlier_pending ? "FAIL [ORDERED_LOAD_OVERLAP] cycle=" : "FAIL [ORDERED_LOAD_ORDER] cycle=")
+                << cycle
+                << " pc=0x" << std::hex << std::setw(8) << std::setfill('0') << ol.pc
+                << " instr=0x" << std::setw(8) << ol.instr
+                << " (" << ol.desc << ") expected_elem=" << std::dec << exp_elem
+                << " expected_word=0x" << std::hex << exp_waddr
+                << " observed_word=0x" << word_addr;
+            record_fail(oss.str());
+          }
+        }
+
         uint64_t snap = 0;
         for (int b = 0; b < 8; b++) {
           snap |= (static_cast<uint64_t>(sim_mem[off + b]) << (b * 8));
@@ -580,7 +749,8 @@ int main(int argc, char **argv) {
         max_rd_lat_seen = std::max(max_rd_lat_seen, lat);
         pending_rsps.push_back({
             false, dreq_tid, dreq_paddr, word_addr, cycle, cycle + lat, snap,
-            lo ? lo->seq_idx : 0, lo ? lo->pc : 0, lo ? lo->instr : 0, lo ? lo->desc : ""
+            lo ? lo->seq_idx : 0, lo ? lo->pc : 0, lo ? lo->instr : 0, lo ? lo->desc : "",
+            ord_tag_valid, ord_seq_tag, ord_elem_tag
         });
         tid_busy[dreq_tid] = true;
         total_mem_reads++;
@@ -647,7 +817,22 @@ int main(int argc, char **argv) {
         slot.rd_idx = op.rd_idx;
         slot.expect_rd_val = op.expect_rd_val;
         slot.expect_zero_mem = op.expect_zero_mem;
+        slot.expect_ordered = op.expect_ordered;
+        slot.is_store = op.is_store;
+        slot.is_unordered_load = (!op.is_store && !op.expect_ordered && !op.expect_zero_mem &&
+                                  ((op.instr & 0x7FU) == 0x07U));
         slot.desc = op.desc;
+        if (op.is_store && !op.exp_beats.empty()) {
+          store_op_queue.push_back({
+              op.seq_idx, op.pc, op.instr, op.expect_ordered, op.is_store, 0, op.exp_beats, op.desc
+          });
+        } else if (!op.is_store && op.expect_ordered && !op.exp_beats.empty()) {
+          ordered_load_queue.push_back({
+              op.seq_idx, op.pc, op.instr, op.expect_ordered, op.is_store, 0, op.exp_beats, op.desc
+          });
+        } else if (slot.is_unordered_load) {
+          active_unordered_loads++;
+        }
         issue_ptr++;
       }
     }
@@ -671,6 +856,27 @@ int main(int argc, char **argv) {
                 << " observed_hex=0x" << std::setw(16) << res_data
                 << " (we=" << int(res_we) << " obs_rd=x" << std::dec << int(res_rd) << ")";
             record_fail(oss.str());
+          }
+        }
+        if (slot.is_unordered_load && active_unordered_loads > 0) {
+          active_unordered_loads--;
+        }
+        if (slot.expect_ordered && !slot.is_store) {
+          for (auto it = ordered_load_queue.begin(); it != ordered_load_queue.end(); ++it) {
+            if (it->seq_idx == slot.seq_idx) {
+              if (it->beat_idx != it->exp_beats.size()) {
+                std::ostringstream oss;
+                oss << "FAIL [ORDERED_LOAD_COALESCED] cycle=" << cycle
+                    << " pc=0x" << std::hex << std::setw(8) << std::setfill('0') << it->pc
+                    << " instr=0x" << std::setw(8) << it->instr
+                    << " (" << it->desc << ") expected_reads=" << std::dec << it->exp_beats.size()
+                    << " observed_reads=" << it->beat_idx
+                    << " (cross-element CQ coalescing or missing ordered read beats)";
+                record_fail(oss.str());
+              }
+              ordered_load_queue.erase(it);
+              break;
+            }
           }
         }
         slot.active = false;

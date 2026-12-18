@@ -1,0 +1,787 @@
+#!/usr/bin/env python3
+"""
+Non-destructive RTL Mutation Testing Suite for the Portable RVV 1.0 VLSU.
+
+- NEVER modifies any real RTL file under core/vlsu/ or core/cache_subsystem/hpdcache.
+- Copies core/vlsu/ into build/vlsu_mutation/<m_id>/rtl/ for every baseline/mutant.
+- Runs M0_baseline first (32/32 S1-S8 stress + tb_vlsu_order_sync) to verify 100% PASS.
+- Compiles each mutant cleanly with Verilator (compile error => INVALID, never KILLED).
+- Runs tests in fail-fast mode across all 4 deterministic seeds (or tb_vlsu_order_sync
+  for M10) with a hard per-simulation timeout (default 30s).
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_DIR = SCRIPT_DIR.parents[2]
+VLSU_SRC_DIR = REPO_DIR / "core" / "vlsu"
+MUT_BUILD_DIR = REPO_DIR / "build" / "vlsu_mutation"
+
+sys.path.insert(0, str(SCRIPT_DIR))
+import run_vlsu_stress as stress  # noqa: E402
+
+
+@dataclasses.dataclass(frozen=True)
+class EditSpec:
+    old: str
+    new: str
+    count: int = 1  # expected number of exact occurrences
+
+
+@dataclasses.dataclass(frozen=True)
+class MutantSpec:
+    mutant_id: str
+    target_file: str          # relative to core/vlsu/
+    target_line_hint: str     # human-readable File:Line summary
+    suite: str                # "stress" or "order_sync"
+    description: str
+    edits: Tuple[EditSpec, ...]
+
+
+MUTANT_CATALOG: List[MutantSpec] = [
+    MutantSpec(
+        mutant_id="M1_mask_v0_decode_exempt",
+        target_file="vpu_sequencer.sv",
+        target_line_hint="vpu_sequencer.sv:519-520",
+        suite="stress",
+        description="Re-introduce RVV 1.0 Sec 5.3 single-register vd=v0 exemption in mask_overlap_ok / idx_mask_overlap_ok",
+        edits=(
+            EditSpec(
+                old=(
+                    "    mask_overlap_ok     = vm_bit || (rd_idx != 5'd0);\n"
+                    "    idx_mask_overlap_ok = vm_bit || (rd_idx != 5'd0);"
+                ),
+                new=(
+                    "    mask_overlap_ok     = vm_bit || (rd_idx != 5'd0) || (seg_total_nregs == 7'd1);\n"
+                    "    idx_mask_overlap_ok = vm_bit || (rd_idx != 5'd0) || (idx_seg_total_nregs == 7'd1);"
+                ),
+                count=1,
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M2_mask_war_sb_drop",
+        target_file="vpu_sequencer.sv",
+        target_line_hint="vpu_sequencer.sv:743,745,771,773,804,806",
+        suite="stress",
+        description="Omit v0 (bit 0) from dec_vrf_rd_mask on masked VLSU loads/stores",
+        edits=(
+            EditSpec(
+                old="                dec_vrf_rd_mask = vm_bit ? 32'd0 : 32'h0000_0001; // v0 mask RAW",
+                new="                dec_vrf_rd_mask = 32'd0; // MUTANT: dropped v0 mask RAW",
+                count=1,
+            ),
+            EditSpec(
+                old="                dec_vrf_rd_mask = dec_vlsu_uop.vreg_mask | (vm_bit ? 32'd0 : 32'h0000_0001);",
+                new="                dec_vrf_rd_mask = dec_vlsu_uop.vreg_mask;",
+                count=1,
+            ),
+            EditSpec(
+                old="              dec_vrf_rd_mask = vm_bit ? 32'd0 : 32'h0000_0001;",
+                new="              dec_vrf_rd_mask = 32'd0;",
+                count=1,
+            ),
+            EditSpec(
+                old="              dec_vrf_rd_mask = dec_vlsu_uop.vreg_mask | (vm_bit ? 32'd0 : 32'h0000_0001);",
+                new="              dec_vrf_rd_mask = dec_vlsu_uop.vreg_mask;",
+                count=1,
+            ),
+            EditSpec(
+                old="              dec_vrf_rd_mask = idx_vs2_mask | (vm_bit ? 32'd0 : 32'h0000_0001);",
+                new="              dec_vrf_rd_mask = idx_vs2_mask;",
+                count=1,
+            ),
+            EditSpec(
+                old="              dec_vrf_rd_mask = idx_data_mask | idx_vs2_mask | (vm_bit ? 32'd0 : 32'h0000_0001);",
+                new="              dec_vrf_rd_mask = idx_data_mask | idx_vs2_mask;",
+                count=1,
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M3_waw_hazard_drop",
+        target_file="vpu_sequencer.sv",
+        target_line_hint="vpu_sequencer.sv:919",
+        suite="stress",
+        description="Remove ONLY the WAW check (vrf_waw_hazard) from vrf_hazard",
+        edits=(
+            EditSpec(
+                old="  assign vrf_hazard     = vrf_raw_hazard || vrf_waw_hazard || vrf_war_hazard;",
+                new="  assign vrf_hazard     = vrf_raw_hazard || vrf_war_hazard;",
+                count=1,
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M4_lmul_base_reg_only",
+        target_file="vpu_sequencer.sv",
+        target_line_hint="vpu_sequencer.sv:234",
+        suite="stress",
+        description="Break make_vreg_mask to mark only base vector register (32'h1 << base_reg)",
+        edits=(
+            EditSpec(
+                old="    return base_mask << base_reg;",
+                new="    return 32'h0000_0001 << base_reg;",
+                count=1,
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M5_vl0_mem_guard_drop",
+        target_file="vpu_sequencer.sv",
+        target_line_hint="vpu_sequencer.sv:727,736",
+        suite="stress",
+        description="Break vl == 0 zero-transaction guard on unit-stride loads/stores so vl == 0 dispatches element 0",
+        edits=(
+            EditSpec(
+                old=(
+                    "            if ((vl_q == 10'd0) || (vstart_q >= vl_q)) begin\n"
+                    "              dec_is_local = 1'b1; // vl == 0 no-op\n"
+                    "            end else begin\n"
+                    "              dec_is_vlsu                 = 1'b1;\n"
+                    "              dec_vlsu_uop.is_store       = is_rvv_store_op;\n"
+                    "              dec_vlsu_uop.mode           = VLSU_UNIT;\n"
+                    "              dec_vlsu_uop.eew            = ls_eew;\n"
+                    "              dec_vlsu_uop.nf             = nf_field;\n"
+                    "              dec_vlsu_uop.regs_per_field = nregs;\n"
+                    "              dec_vlsu_uop.vl             = vl_q;"
+                ),
+                new=(
+                    "            if (vstart_q > vl_q) begin\n"
+                    "              dec_is_local = 1'b1; // vl == 0 no-op\n"
+                    "            end else begin\n"
+                    "              dec_is_vlsu                 = 1'b1;\n"
+                    "              dec_vlsu_uop.is_store       = is_rvv_store_op;\n"
+                    "              dec_vlsu_uop.mode           = VLSU_UNIT;\n"
+                    "              dec_vlsu_uop.eew            = ls_eew;\n"
+                    "              dec_vlsu_uop.nf             = nf_field;\n"
+                    "              dec_vlsu_uop.regs_per_field = nregs;\n"
+                    "              dec_vlsu_uop.vl             = (vl_q == 10'd0) ? 10'd1 : vl_q;"
+                ),
+                count=1,
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M6_unaligned_be_shift_bug",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:792",
+        suite="stress",
+        description="Drop LSB of byte-offset when shifting unaligned store byte-enable (aligned accesses unaffected)",
+        edits=(
+            EditSpec(
+                old="    st_be    = nbytes_to_mask(st_sub_nbytes) << st_sub_mem_boff;",
+                new="    st_be    = nbytes_to_mask(st_sub_nbytes) << {st_sub_mem_boff[2:1], 1'b0};",
+                count=1,
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M7_coalescer_match_bug",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:697",
+        suite="stress",
+        description="Drop bit 0 of word_addr in CQ CAM match (matches 16B line instead of 8B word)",
+        edits=(
+            EditSpec(
+                old="          (cq_q[i].word_addr == exp_word_addr) &&",
+                new="          (cq_q[i].word_addr[WORD_W-1:1] == exp_word_addr[WORD_W-1:1]) &&",
+                count=1,
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M8_ordered_idx_relax",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:847-848",
+        suite="stress",
+        description="Disable strict single-inflight ordering on indexed-ordered stores (vsoxei*)",
+        edits=(
+            EditSpec(
+                old=(
+                    "    req_store_valid = st_head_active && st_has_free_tid && !st_war_blocked && !st_waw_inflight\n"
+                    "                   && (!sc.is_ordered || (sc.inflight_cnt == 2'd0));"
+                ),
+                new="    req_store_valid = st_head_active && st_has_free_tid && !st_war_blocked && !st_waw_inflight;",
+                count=1,
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M9_tail_or_mask_write_leak",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:512",
+        suite="stress",
+        description="Drop mask-skip on element 0 so an inactive masked-off element 0 issues and writes through to VRF",
+        edits=(
+            EditSpec(
+                old="                         !e.vm && !v0_mask_i[elem_idx[8:0]] &&",
+                new="                         !e.vm && !v0_mask_i[elem_idx[8:0]] && (elem_idx != 10'd0) &&",
+                count=1,
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M10_order_sync_gate_drop",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:927",
+        suite="order_sync",
+        description="Ignore host_stbuf_empty_i when ENABLE_HOST_ORDER_SYNC==1",
+        edits=(
+            EditSpec(
+                old="  assign load_order_stall = ENABLE_HOST_ORDER_SYNC && !host_stbuf_empty_i;",
+                new="  assign load_order_stall = 1'b0;",
+                count=1,
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M11_ordered_load_relax",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:1391",
+        suite="stress",
+        description="Disable is_ordered serialization and CQ coalescing bypass on indexed-ordered loads (vloxei*) only",
+        edits=(
+            EditSpec(
+                old="          iq_q[iq_free_idx].is_ordered    <= vlsu_disp_uop_i.is_ordered;",
+                new="          iq_q[iq_free_idx].is_ordered    <= 1'b0;",
+                count=1,
+            ),
+        ),
+    ),
+]
+
+
+def copy_vlsu_rtl(dst_rtl_dir: Path) -> None:
+    if dst_rtl_dir.exists():
+        shutil.rmtree(dst_rtl_dir)
+    shutil.copytree(VLSU_SRC_DIR, dst_rtl_dir)
+
+
+def apply_mutant(rtl_dir: Path, spec: MutantSpec) -> str:
+    """Apply mutant edits to isolated copy and return unified diff. Asserts >=1 non-comment RTL line changed."""
+    target_path = rtl_dir / spec.target_file
+    if not target_path.exists():
+        raise FileNotFoundError(f"Mutant target missing in copy: {target_path}")
+
+    orig_text = target_path.read_text(encoding="utf-8")
+    new_text = orig_text
+
+    for idx, edit in enumerate(spec.edits):
+        occ = new_text.count(edit.old)
+        if occ != edit.count:
+            raise RuntimeError(
+                f"Mutant {spec.mutant_id} edit #{idx} matched {occ} times (expected {edit.count}) in {spec.target_file}"
+            )
+        new_text = new_text.replace(edit.old, edit.new, edit.count)
+
+    diff_lines = list(
+        difflib.unified_diff(
+            orig_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"a/core/vlsu/{spec.target_file}",
+            tofile=f"b/core/vlsu/{spec.target_file}",
+            n=1,
+        )
+    )
+    if not diff_lines:
+        raise RuntimeError(f"Mutant {spec.mutant_id} produced an empty diff!")
+
+    # Verify at least one non-comment RTL line changed
+    non_comment_changes = 0
+    for dl in diff_lines:
+        if dl.startswith(("+++", "---", "@@")):
+            continue
+        if dl.startswith(("+", "-")):
+            stripped = dl[1:].strip()
+            if stripped and not stripped.startswith("//"):
+                non_comment_changes += 1
+    if non_comment_changes < 1:
+        raise RuntimeError(f"Mutant {spec.mutant_id} did not modify any non-comment RTL line!")
+
+    target_path.write_text(new_text, encoding="utf-8")
+    return "".join(diff_lines)
+
+
+VERILATOR_COMMON_FLAGS = [
+    "-Wno-WIDTH",
+    "-Wno-WIDTHEXPAND",
+    "-Wno-WIDTHTRUNC",
+    "-Wno-UNUSEDSIGNAL",
+    "-Wno-UNUSEDPARAM",
+    "-Wno-PINCONNECTEMPTY",
+    "-Wno-CASEINCOMPLETE",
+    "-Wno-UNSIGNED",
+    "-Wno-SELRANGE",
+    "-Wno-UNOPTFLAT",
+]
+
+
+def build_stress_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, Optional[Path], str]:
+    if obj_dir.exists():
+        shutil.rmtree(obj_dir)
+    sv_files = [
+        REPO_DIR / "core" / "cvxif_example" / "include" / "cvxif_instr_pkg.sv",
+        REPO_DIR / "core" / "cvxif_example" / "compressed_instr_decoder.sv",
+        REPO_DIR / "core" / "cvxif_example" / "instr_decoder.sv",
+        REPO_DIR / "core" / "cvxif_example" / "copro_alu.sv",
+        REPO_DIR / "core" / "cvxif_example" / "cvxif_example_coprocessor.sv",
+        rtl_dir / "vpu_pkg.sv",
+        rtl_dir / "vlsu_if_pkg.sv",
+        rtl_dir / "vpu_vrf.sv",
+        rtl_dir / "vpu_valu_behav.sv",
+        rtl_dir / "vlsu_core.sv",
+        rtl_dir / "vpu_sequencer.sv",
+        rtl_dir / "vpu_portable_top.sv",
+        rtl_dir / "vlsu_cvxif_adapter.sv",
+        rtl_dir / "vlsu_hpdcache_adapter.sv",
+        rtl_dir / "vlsu_top.sv",
+        SCRIPT_DIR / "tb_vlsu_stress_wrap.sv",
+    ]
+    cpp_file = SCRIPT_DIR / "tb_vlsu_stress.cpp"
+    cmd = (
+        [
+            "verilator",
+            "--cc",
+            "--exe",
+            "--build",
+            "-j",
+            str(jobs),
+            "--Mdir",
+            str(obj_dir),
+            "--top-module",
+            "tb_vlsu_stress_wrap",
+            f"-I{REPO_DIR / 'core' / 'include'}",
+        ]
+        + VERILATOR_COMMON_FLAGS
+        + ["-CFLAGS", "-O2 -std=c++17"]
+        + [str(f) for f in sv_files]
+        + [str(cpp_file)]
+    )
+    res = subprocess.run(cmd, cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    exe = obj_dir / "Vtb_vlsu_stress_wrap"
+    ok = (res.returncode == 0) and exe.exists()
+    return ok, (exe if ok else None), res.stdout
+
+
+def build_order_sync_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, Optional[Path], str]:
+    if obj_dir.exists():
+        shutil.rmtree(obj_dir)
+    sv_files = [
+        rtl_dir / "vpu_pkg.sv",
+        rtl_dir / "vlsu_if_pkg.sv",
+        rtl_dir / "vpu_vrf.sv",
+        rtl_dir / "vpu_valu_behav.sv",
+        rtl_dir / "vlsu_core.sv",
+        rtl_dir / "vpu_sequencer.sv",
+        rtl_dir / "vpu_portable_top.sv",
+        SCRIPT_DIR / "tb_vlsu_order_sync.sv",
+    ]
+    cpp_file = SCRIPT_DIR / "tb_vlsu_order_sync.cpp"
+    cmd = (
+        [
+            "verilator",
+            "--cc",
+            "--exe",
+            "--build",
+            "-j",
+            str(jobs),
+            "--Mdir",
+            str(obj_dir),
+            "--top-module",
+            "tb_vlsu_order_sync",
+        ]
+        + VERILATOR_COMMON_FLAGS
+        + ["-CFLAGS", "-O2 -std=c++17"]
+        + [str(f) for f in sv_files]
+        + [str(cpp_file)]
+    )
+    res = subprocess.run(cmd, cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    exe = obj_dir / "Vtb_vlsu_order_sync"
+    ok = (res.returncode == 0) and exe.exists()
+    return ok, (exe if ok else None), res.stdout
+
+
+def classify_failure(stdout: str, timed_out: bool) -> Tuple[str, str, str]:
+    """Return (kill_kind, cycle_str, signature_line)."""
+    if timed_out:
+        return "KILLED (TIMEOUT)", "wall-timeout", "Simulation exceeded per-run timeout (deadlock/livelock)"
+
+    sig_line = ""
+    # Prefer specific checker/protocol FAIL [...] diagnostics over the top-level summary line
+    for line in stdout.splitlines():
+        s = line.strip()
+        if "FAIL [" in s:
+            sig_line = s
+            break
+    if not sig_line:
+        for line in stdout.splitlines():
+            s = line.strip()
+            if "ERROR:" in s or "FAIL:" in s or "result=FAIL" in s or "ERROR" in s:
+                sig_line = s
+                break
+    if not sig_line:
+        lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+        sig_line = lines[-1] if lines else "Non-zero exit code with empty output"
+
+    cyc_m = re.search(r"cycle=(\d+)", sig_line)
+    if not cyc_m:
+        cyc_m = re.search(r"cycles=(\d+)", stdout)
+    cyc_str = f"cyc {cyc_m.group(1)}" if cyc_m else "cyc ?"
+
+    if "TIMEOUT_OR_DEADLOCK" in sig_line:
+        kind = "KILLED (TIMEOUT)"
+    elif "EXPECTED_ILLEGAL_ACCEPTED" in sig_line or "ILLEGAL_INSTR_REJECT" in sig_line:
+        kind = "KILLED (ILLEGAL)"
+    elif any(
+        tok in sig_line
+        for tok in ("MEM_MISMATCH", "VRF_MISMATCH", "XIF_SCALAR_WB_MISMATCH", "UNALIGNED_BE")
+    ):
+        kind = "KILLED (MISMATCH)"
+    else:
+        kind = "KILLED (ASSERT)"
+
+    return kind, cyc_str, sig_line
+
+
+def prepare_golden_artifacts(golden_dir: Path) -> Dict[str, Tuple[Path, Path, Path, Path]]:
+    golden_dir.mkdir(parents=True, exist_ok=True)
+    init_mem = stress.make_initial_memory()
+    artifacts: Dict[str, Tuple[Path, Path, Path, Path]] = {}
+    for test_label, asm_file in stress.TEST_LIST:
+        artifacts[test_label] = stress.generate_golden_artifacts(
+            test_label, asm_file, init_mem, golden_dir
+        )
+    return artifacts
+
+
+def run_stress_suite(
+    exe: Path,
+    golden: Dict[str, Tuple[Path, Path, Path, Path]],
+    timeout_s: int,
+    fail_fast: bool,
+) -> Tuple[bool, int, int, Optional[dict]]:
+    """Run S1-S8 x 4 seeds. Returns (all_passed, passed_cnt, total_cnt, first_fail_info)."""
+    passed = 0
+    total = len(stress.TEST_LIST) * len(stress.SEED_CONFIGS)
+    first_fail: Optional[dict] = None
+
+    for test_label, _asm_file in stress.TEST_LIST:
+        ops_p, init_p, gmem_p, gvrf_p = golden[test_label]
+        for seed, profile, commit_delay, seed_lbl in stress.SEED_CONFIGS:
+            cmd = [
+                str(exe),
+                "--name",
+                test_label,
+                "--ops",
+                str(ops_p),
+                "--init-mem",
+                str(init_p),
+                "--gold-mem",
+                str(gmem_p),
+                "--gold-vrf",
+                str(gvrf_p),
+                "--mem-base",
+                hex(stress.MEM_BASE),
+                "--seed",
+                str(seed),
+                "--profile",
+                str(profile),
+                "--commit-delay",
+                str(commit_delay),
+            ]
+            timed_out = False
+            try:
+                res = subprocess.run(
+                    cmd,
+                    cwd=REPO_DIR,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=timeout_s,
+                )
+                rc = res.returncode
+                out = res.stdout
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                rc = -1
+                out = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
+
+            ok = (not timed_out) and (rc == 0) and ("result=PASS" in out)
+            if ok:
+                passed += 1
+            else:
+                kind, cyc_str, sig_line = classify_failure(out, timed_out)
+                if first_fail is None:
+                    first_fail = {
+                        "status": kind,
+                        "test": test_label,
+                        "seed": seed_lbl,
+                        "cycle": cyc_str,
+                        "signature": sig_line,
+                        "raw_output": out,
+                    }
+                if fail_fast:
+                    return False, passed, total, first_fail
+
+    return (first_fail is None), passed, total, first_fail
+
+
+def run_order_sync_check(exe: Path, timeout_s: int) -> Tuple[bool, Optional[dict], str]:
+    timed_out = False
+    try:
+        res = subprocess.run(
+            [str(exe)],
+            cwd=REPO_DIR,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout_s,
+        )
+        rc = res.returncode
+        out = res.stdout
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        rc = -1
+        out = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
+
+    ok = (not timed_out) and (rc == 0) and ("result=PASS" in out)
+    if ok:
+        return True, None, out
+
+    kind, cyc_str, sig_line = classify_failure(out, timed_out)
+    fail_info = {
+        "status": kind,
+        "test": "tb_vlsu_order_sync",
+        "seed": "deterministic",
+        "cycle": cyc_str,
+        "signature": sig_line,
+        "raw_output": out,
+    }
+    return False, fail_info, out
+
+
+def run_baseline(golden: Dict[str, Tuple[Path, Path, Path, Path]], jobs: int, timeout_s: int) -> dict:
+    print("\n" + "=" * 78)
+    print("[M0_baseline] Verifying unmutated copy of core/vlsu/ (32/32 stress + order_sync)")
+    print("=" * 78)
+    mdir = MUT_BUILD_DIR / "M0_baseline"
+    rtl_dir = mdir / "rtl"
+    copy_vlsu_rtl(rtl_dir)
+
+    t0 = time.time()
+    ok_s, exe_s, log_s = build_stress_tb(rtl_dir, mdir / "obj_stress", jobs)
+    (mdir / "build_stress.log").write_text(log_s, encoding="utf-8")
+    if not ok_s or exe_s is None:
+        print("[M0_baseline] ERROR: Stress TB failed to compile!")
+        print(log_s[-1500:])
+        return {"passed": False, "compile_stress": False}
+
+    ok_o, exe_o, log_o = build_order_sync_tb(rtl_dir, mdir / "obj_order_sync", jobs)
+    (mdir / "build_order_sync.log").write_text(log_o, encoding="utf-8")
+    if not ok_o or exe_o is None:
+        print("[M0_baseline] ERROR: Order-sync TB failed to compile!")
+        print(log_o[-1500:])
+        return {"passed": False, "compile_order_sync": False}
+
+    s_ok, s_pass, s_tot, s_fail = run_stress_suite(exe_s, golden, timeout_s, fail_fast=False)
+    o_ok, o_fail, o_out = run_order_sync_check(exe_o, timeout_s)
+    dt = time.time() - t0
+
+    print(f"[M0_baseline] Stress Suite : {s_pass}/{s_tot} {'PASS' if s_ok else 'FAIL'}")
+    print(f"[M0_baseline] Order-Sync TB: {'PASS' if o_ok else 'FAIL'} | {o_out.strip().splitlines()[0] if o_out.strip() else ''}")
+    print(f"[M0_baseline] Elapsed      : {dt:.1f}s")
+    if not s_ok and s_fail:
+        print(f"[M0_baseline] First stress failure: {s_fail['test']} ({s_fail['seed']}): {s_fail['signature']}")
+    if not o_ok and o_fail:
+        print(f"[M0_baseline] Order-sync failure: {o_fail['signature']}")
+
+    return {
+        "passed": s_ok and o_ok,
+        "stress_passed": s_pass,
+        "stress_total": s_tot,
+        "order_sync_passed": o_ok,
+        "order_sync_line": o_out.strip().splitlines()[0] if o_out.strip() else "",
+        "elapsed_s": round(dt, 2),
+    }
+
+
+def run_single_mutant(
+    spec: MutantSpec,
+    golden: Dict[str, Tuple[Path, Path, Path, Path]],
+    jobs: int,
+    timeout_s: int,
+) -> dict:
+    print("\n" + "-" * 78)
+    print(f"[{spec.mutant_id}] Target: {spec.target_line_hint} | Suite: {spec.suite}")
+    print(f"  Desc: {spec.description}")
+
+    mdir = MUT_BUILD_DIR / spec.mutant_id
+    rtl_dir = mdir / "rtl"
+    copy_vlsu_rtl(rtl_dir)
+    diff_text = apply_mutant(rtl_dir, spec)
+    (mdir / "patch.diff").write_text(diff_text, encoding="utf-8")
+
+    print("  Unified Diff:")
+    for dl in diff_text.splitlines():
+        print(f"    {dl}")
+
+    t0 = time.time()
+    if spec.suite == "stress":
+        c_ok, exe, clog = build_stress_tb(rtl_dir, mdir / "obj_stress", jobs)
+    elif spec.suite == "order_sync":
+        c_ok, exe, clog = build_order_sync_tb(rtl_dir, mdir / "obj_order_sync", jobs)
+    else:
+        raise ValueError(f"Unknown suite {spec.suite}")
+    (mdir / "compile.log").write_text(clog, encoding="utf-8")
+
+    if not c_ok or exe is None:
+        print(f"  Compile: FAIL (INVALID MUTANT - never counted as KILLED!)")
+        print(clog[-1500:])
+        return {
+            "mutant_id": spec.mutant_id,
+            "target": spec.target_line_hint,
+            "suite": spec.suite,
+            "compile": "FAIL",
+            "status": "INVALID (COMPILE_ERROR)",
+            "first_killer": "-",
+            "signature": "Verilator compilation failed (see compile.log)",
+            "diff": diff_text,
+            "elapsed_s": round(time.time() - t0, 2),
+        }
+
+    print("  Compile: PASS (exit 0)")
+    if spec.suite == "stress":
+        all_pass, p_cnt, t_cnt, first_fail = run_stress_suite(exe, golden, timeout_s, fail_fast=True)
+        if all_pass:
+            status = "SURVIVED"
+            first_killer = f"None ({p_cnt}/{t_cnt} passed)"
+            signature = "All 32/32 stress runs passed"
+        else:
+            assert first_fail is not None
+            status = first_fail["status"]
+            first_killer = f"{first_fail['test']} + {first_fail['seed']} + {first_fail['cycle']}"
+            signature = first_fail["signature"]
+            (mdir / "first_failure.log").write_text(first_fail["raw_output"], encoding="utf-8")
+    else:
+        o_ok, o_fail, o_out = run_order_sync_check(exe, timeout_s)
+        (mdir / "order_sync.log").write_text(o_out, encoding="utf-8")
+        if o_ok:
+            status = "SURVIVED"
+            first_killer = "None (order_sync passed)"
+            signature = o_out.strip().splitlines()[0] if o_out.strip() else "PASS"
+        else:
+            assert o_fail is not None
+            status = o_fail["status"]
+            first_killer = f"{o_fail['test']} + {o_fail['seed']} + {o_fail['cycle']}"
+            signature = o_fail["signature"]
+
+    dt = time.time() - t0
+    print(f"  Result : {status} ({dt:.1f}s)")
+    print(f"  Killer : {first_killer}")
+    print(f"  Sig    : {signature}")
+
+    return {
+        "mutant_id": spec.mutant_id,
+        "target": spec.target_line_hint,
+        "suite": spec.suite,
+        "compile": "PASS",
+        "status": status,
+        "first_killer": first_killer,
+        "signature": signature,
+        "diff": diff_text,
+        "elapsed_s": round(dt, 2),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Non-destructive RTL Mutation Testing Suite for Portable VLSU")
+    parser.add_argument("--mutant", type=str, default="", help="Run a specific mutant ID (or substring), or M0_baseline")
+    parser.add_argument("--skip-baseline", action="store_true", help="Skip M0_baseline when re-running a single --mutant")
+    parser.add_argument("--timeout", type=int, default=30, help="Hard per-simulation timeout in seconds (default: 30)")
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="Parallel compile jobs for Verilator --build")
+    args = parser.parse_args()
+
+    MUT_BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    golden = prepare_golden_artifacts(MUT_BUILD_DIR / "golden")
+
+    if args.mutant == "M0_baseline":
+        base = run_baseline(golden, args.jobs, args.timeout)
+        return 0 if base["passed"] else 1
+
+    baseline_res: Optional[dict] = None
+    if not (args.mutant and args.skip_baseline):
+        baseline_res = run_baseline(golden, args.jobs, args.timeout)
+        if not baseline_res["passed"]:
+            print("\nABORTING: M0_baseline did not achieve 100% PASS! Fix baseline before mutation testing.")
+            return 1
+
+    selected = [
+        m for m in MUTANT_CATALOG
+        if (not args.mutant) or (args.mutant in m.mutant_id)
+    ]
+    if not selected:
+        print(f"ERROR: No mutant matched '--mutant {args.mutant}'. Available:")
+        for m in MUTANT_CATALOG:
+            print(f"  - {m.mutant_id}")
+        return 2
+
+    results: List[dict] = []
+    for spec in selected:
+        results.append(run_single_mutant(spec, golden, args.jobs, args.timeout))
+
+    killed = sum(1 for r in results if r["status"].startswith("KILLED"))
+    survived = sum(1 for r in results if r["status"] == "SURVIVED")
+    invalid = sum(1 for r in results if r["status"].startswith("INVALID"))
+    valid_total = len(results) - invalid
+    score_pct = (100.0 * killed / valid_total) if valid_total > 0 else 0.0
+
+    print("\n" + "=" * 110)
+    print("VLSU RTL MUTATION TESTING SUMMARY")
+    print("=" * 110)
+    print(f"{'Mutant ID':<28} | {'Target File:Line':<34} | {'Compile':<7} | {'Status':<18} | {'First Killer'}")
+    print("-" * 110)
+    for r in results:
+        print(
+            f"{r['mutant_id']:<28} | {r['target']:<34} | {r['compile']:<7} | "
+            f"{r['status']:<18} | {r['first_killer']}"
+        )
+    print("=" * 110)
+    print(
+        f"Overall Mutation Score: {killed} / {len(results)} KILLED "
+        f"({score_pct:.1f}%), {survived} SURVIVED, {invalid} INVALID"
+    )
+
+    report_path = MUT_BUILD_DIR / "mutation_report.json"
+    report_data = {
+        "baseline": baseline_res,
+        "results": results,
+        "summary": {
+            "killed": killed,
+            "survived": survived,
+            "invalid": invalid,
+            "total": len(results),
+            "score_pct": round(score_pct, 2),
+        },
+    }
+    report_path.write_text(json.dumps(report_data, indent=2), encoding="utf-8")
+    print(f"Report written to: {report_path}")
+
+    return 2 if invalid > 0 else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
