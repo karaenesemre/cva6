@@ -1,0 +1,476 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="Electron" modified="2026-12-18T00:00:00.000Z" agent="gen_vlsu_drawio.py" version="24.7.17" type="device">
+  <diagram id="vlsu_microarch_v2" name="Portable RVV 1.0 VPU / VLSU Microarchitecture">
+    <mxGraphModel dx="1422" dy="840" grid="1" gridSize="20" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="2480" pageHeight="1460" math="0" shadow="0" background="#FFFFFF">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title_banner" value="&lt;b&gt;Portable RVV 1.0 VPU / VLSU Microarchitecture (core/vlsu/)&lt;/b&gt; &amp;nbsp;—&amp;nbsp; Post-Phase-2 Host- &amp;amp; Memory-Backend-Agnostic Architecture (VLEN=512, ELEN=64, PLEN=56, 0-Cycle Adapters)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#1A365D;strokeColor=#1A365D;strokeWidth=1.5;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=15;fontColor=#1A202C;fontColor=#FFFFFF;spacing=4;" vertex="1" parent="1">
+          <mxGeometry x="40" y="10" width="2400" height="36" as="geometry" />
+        </mxCell>
+        <mxCell id="band_vlsu_top" value="vlsu_top — CVA6 Integration Shell (Zero-Cycle Combinational Host &amp;amp; Cache Adapters + Companion Coprocessor Bypass)" style="rounded=1;whiteSpace=wrap;html=1;container=0;collapsible=0;fillColor=#FFFDE0;strokeColor=#B59B2A;strokeWidth=2;dashed=1;dashPattern=8 4;verticalAlign=top;align=left;spacingTop=8;spacingLeft=12;spacingRight=12;fontFamily=Helvetica;fontSize=13;fontStyle=1;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="40" y="60" width="2400" height="200" as="geometry" />
+        </mxCell>
+        <mxCell id="cva6_host" value="&lt;b&gt;CVA6 Host Core (CV-X-IF)&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:10px'&gt;cvxif_fu.sv / issue_commit_driver&lt;br/&gt;• issue / register (NrRgprPorts=2)&lt;br/&gt;• commit (same-cyc or deferred kill)&lt;br/&gt;• result + &lt;b&gt;exc / exccode[5:0]&lt;/b&gt;&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF9C4;strokeColor=#8C6D1F;strokeWidth=1.8;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=12;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="80" y="105" width="270" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="cvxif_adapter" value="&lt;b&gt;vlsu_cvxif_adapter&lt;/b&gt; (0-cyc comb)&lt;br/&gt;&lt;font style='font-size:10px'&gt;CV-X-IF ↔ vlsu_host_* (vlsu_if_pkg)&lt;br/&gt;• XLEN=64, ID_W=8, HART_W=64&lt;br/&gt;• claimed==0 → copro bypass&lt;br/&gt;• result.exc/exccode[5:0] pass-thru&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#8C6D1F;strokeWidth=1.8;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=12;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="460" y="105" width="310" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="cvxif_copro" value="&lt;b&gt;cvxif_example_coprocessor&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:10px'&gt;Non-VPU Bypass Path&lt;br/&gt;• CUS_ADD / CUS_NOP&lt;br/&gt;• Compressed instr decode&lt;br/&gt;• Result prio: copro &amp;gt; VPU&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#718096;strokeWidth=1.4;dashed=1;dashPattern=4 3;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=11;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="880" y="105" width="250" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="order_sync_bundle" value="&lt;b&gt;Ordering Sync Port Bundle&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:10px'&gt;vlsu_order_sync_t (explicit scalar ports)&lt;br/&gt;• host_stbuf_empty_i (1b)&lt;br/&gt;• vlsu_st_pending_o (1b)&lt;br/&gt;• vlsu_st_addr_valid_o, vlsu_st_addr_o[55:0]&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF3E0;strokeColor=#C45B00;strokeWidth=1.8;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=11;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="1210" y="105" width="350" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="hpdcache_adapter" value="&lt;b&gt;vlsu_hpdcache_adapter&lt;/b&gt; (0-cyc comb)&lt;br/&gt;&lt;font style='font-size:10px'&gt;vlsu_mem_req_t/rsp_t ↔ HPDcache Port&lt;br/&gt;• ADDR_W=56, DATA_W=64, TID_W=4&lt;br/&gt;• op→we, addr→paddr, be[7:0], size[2:0]&lt;br/&gt;• cacheable=1, bufferable=1, rsp.error&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#326CA8;strokeWidth=1.8;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=12;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="1660" y="105" width="330" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="hpdcache_mem" value="&lt;b&gt;HPDcache L1D + AXI4 Burst Merger&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:10px'&gt;Physically-Indexed Requester Port&lt;br/&gt;• Direct L1D access (PLEN=56, 64b)&lt;br/&gt;• 16 TIDs (0..13 LD, 14..15 ST)&lt;br/&gt;• AXI4 downstream burst coalescing&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E3F2FD;strokeColor=#1E5A99;strokeWidth=1.8;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=12;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="2100" y="105" width="300" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="vr_cvxif" value="&lt;b&gt;[V/R]&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF5B8;strokeColor=#9C7A00;strokeWidth=1;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacing=1;fontColor=#664D00;" vertex="1" parent="1">
+          <mxGeometry x="386" y="130" width="38" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="vr_hpd" value="&lt;b&gt;[V/R]&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF5B8;strokeColor=#9C7A00;strokeWidth=1;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacing=1;fontColor=#664D00;" vertex="1" parent="1">
+          <mxGeometry x="2026" y="130" width="38" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="core_portable_top" value="vpu_portable_top — 100% Host- &amp;amp; Cache-Agnostic Portable VPU / VLSU Core  (imports ONLY vlsu_if_pkg + vpu_pkg; 0 CV-X-IF / HPDcache refs)" style="rounded=1;whiteSpace=wrap;html=1;container=0;collapsible=0;fillColor=#FCFCFC;strokeColor=#1A365D;strokeWidth=3;dashed=1;dashPattern=8 4;verticalAlign=top;align=left;spacingTop=8;spacingLeft=12;spacingRight=12;fontFamily=Helvetica;fontSize=14;fontStyle=1;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="40" y="350" width="2400" height="1060" as="geometry" />
+        </mxCell>
+        <mxCell id="lane1_frontend" value="Decode, CSR &amp;amp; Legality (vpu_sequencer)" style="rounded=1;whiteSpace=wrap;html=1;container=0;collapsible=0;fillColor=#E6F7D9;strokeColor=#4F8A32;strokeWidth=2;dashed=0;verticalAlign=top;align=center;spacingTop=8;spacingLeft=12;spacingRight=12;fontFamily=Helvetica;fontSize=12;fontStyle=1;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="60" y="400" width="360" height="640" as="geometry" />
+        </mxCell>
+        <mxCell id="rvv_decoder" value="&lt;b&gt;RVV 1.0 Decoder &amp;amp; Legality Checker&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:10px'&gt;• LOAD-FP (0x07), STORE-FP (0x27), OP-V (0x57)&lt;br/&gt;• OPCODE_SYSTEM (0x73) Zicsr &lt;b&gt;vstart (0x008)&lt;/b&gt;&lt;br/&gt;• Legacy CUSTOM0 (0x0b) compat&lt;br/&gt;• Sec 5.3 masked &lt;b&gt;vd != v0&lt;/b&gt; (mask_overlap_ok)&lt;br/&gt;• EMUL / reg-align / vd-vs2 overlap check&lt;br/&gt;• Illegal → accept=0, ready=1 (preserves vstart)&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#4F8A32;strokeWidth=1.5;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=11;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="80" y="445" width="320" height="175" as="geometry" />
+        </mxCell>
+        <mxCell id="csr_state" value="&lt;b&gt;Architectural CSR State&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:10px'&gt;• &lt;b&gt;vtype_q&lt;/b&gt;: {vill, vma, vta, vsew[2:0], vlmul[2:0]}&lt;br/&gt;• &lt;b&gt;vl_q[9:0]&lt;/b&gt; (0..512, VLMAX for e8,m8)&lt;br/&gt;• &lt;b&gt;vstart_q[9:0]&lt;/b&gt; (masked to 9b, commit-gated reset)&lt;br/&gt;• &lt;b&gt;ff_exc_cnt_q[63:0]&lt;/b&gt; (elem-0 FF fault counter)&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#4F8A32;strokeWidth=1.5;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=11;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="80" y="655" width="320" height="145" as="geometry" />
+        </mxCell>
+        <mxCell id="local_staging" value="&lt;b&gt;Local Op Deferred-Commit Staging&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:10px'&gt;• vsetvli / vsetivli / vsetvl / vstart CSR / vmv.s.x / vmv.x.s&lt;br/&gt;• Fast path (same_cyc_commit): 0-cyc update &amp;amp; seq_res_valid_q&lt;br/&gt;• Deferred path: &lt;b&gt;loc_pend_valid_q&lt;/b&gt; stages CSR/VRF update&lt;br/&gt;  until host_commit_i; commit_kill=1 cleanly rolls back&lt;br/&gt;• Stalls next decode while loc_pend_valid_q==1&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#4F8A32;strokeWidth=1.5;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=11;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="80" y="835" width="320" height="180" as="geometry" />
+        </mxCell>
+        <mxCell id="legend_box" value="&lt;b&gt;Legend &amp;amp; Verified RTL Parameters&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:9.5px'&gt;&lt;b&gt;Color Zones:&lt;/b&gt; Yellow=vlsu_top Adapters | Green=Frontend/CSR | Gray=Queues/VALU | Blue=vlsu_core Datapath | Pink=VRF/Commit | White=Sep Bars&lt;br/&gt;&lt;b&gt;Badges:&lt;/b&gt; &lt;font color='#9C7A00'&gt;&lt;b&gt;[V/R]&lt;/b&gt;&lt;/font&gt; Valid/Ready Handshake &amp;nbsp;|&amp;nbsp; &lt;b&gt;Wire Colors:&lt;/b&gt; &lt;font color='#1F3A5F'&gt;Ctrl&lt;/font&gt;, &lt;font color='#1B6E3A'&gt;Data/Mem&lt;/font&gt;, &lt;font color='#8E24AA'&gt;v0_mask&lt;/font&gt;, &lt;font color='#C62828'&gt;Done/FF-Exc&lt;/font&gt;, &lt;font color='#C45B00'&gt;OrderSync&lt;/font&gt;&lt;br/&gt;&lt;b&gt;RTL Params:&lt;/b&gt; VLEN=512, ELEN=64, VLENB=64, VRF=32×512b | sb_q=8, iq_q=4, sq_q=4 (+2 ST TIDs), cq_q=14 (8 waiters) | ENABLE_VLSU_COALESCE=1 (WAIT=4), VALU_LATENCY=1, ENABLE_HOST_ORDER_SYNC=0&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#4A5568;strokeWidth=1.5;dashed=0;verticalAlign=top;align=left;spacing=6;fontFamily=Helvetica;fontSize=10;fontColor=#1A202C;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="60" y="1075" width="360" height="185" as="geometry" />
+        </mxCell>
+        <mxCell id="sep1_scoreboard" value="Scoreboard (sb_q[0..7])" style="rounded=1;whiteSpace=wrap;html=1;container=0;collapsible=0;fillColor=#FFFFFF;strokeColor=#2D3748;strokeWidth=2.2;dashed=0;verticalAlign=top;align=center;spacingTop=8;spacingLeft=12;spacingRight=12;fontFamily=Helvetica;fontSize=12;fontStyle=1;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="480" y="400" width="220" height="860" as="geometry" />
+        </mxCell>
+        <mxCell id="sb_slots" value="&lt;b&gt;sb_q[0..7] (SB_DEPTH=8)&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;container=0;collapsible=0;fillColor=#FFFFFF;strokeColor=#2D3748;strokeWidth=1.8;dashed=0;verticalAlign=top;align=center;spacingTop=8;spacingLeft=12;spacingRight=12;fontFamily=Helvetica;fontSize=11;fontStyle=1;fontColor=#1A202C;spacingTop=5;fillColor=#FFFFFF;" vertex="1" parent="1">
+          <mxGeometry x="495" y="445" width="190" height="255" as="geometry" />
+        </mxCell>
+        <mxCell id="sb_slots_slot0" value="Slot 0 (cmd_id=0): valid | comm | clr_vst" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="507" y="477" width="166" height="36" as="geometry" />
+        </mxCell>
+        <mxCell id="sb_slots_slot1" value="Slot 1 (cmd_id=1): is_st | is_ff | res_pnd" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="507" y="517" width="166" height="36" as="geometry" />
+        </mxCell>
+        <mxCell id="sb_slots_slot2" value="Slot 2..6: wr_mask[31:0] | rd_mask[31:0]" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="507" y="557" width="166" height="36" as="geometry" />
+        </mxCell>
+        <mxCell id="sb_slots_slot3" value="Slot 7 (cmd_id=7): host_id[7:0] | exc/code" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="507" y="597" width="166" height="36" as="geometry" />
+        </mxCell>
+        <mxCell id="sb_slots_meta" value="Tracks in-flight LD(4)+ST(4)/VALU;&lt;br/&gt;holds exc &amp;amp; exccode[5:0] per cmd_id" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EDF2F7;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=2;spacingBottom=2;" vertex="1" parent="1">
+          <mxGeometry x="507" y="640" width="166" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="sb_hazards" value="&lt;b&gt;VRF Hazard Masks&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:9.5px'&gt;• &lt;b&gt;vreg_busy_read[31:0]&lt;/b&gt;&lt;br/&gt;• &lt;b&gt;vreg_busy_write[31:0]&lt;/b&gt;&lt;br/&gt;• &lt;b&gt;v0&lt;/b&gt; mask RAW/WAR lock&lt;br/&gt;  (bit 0 on masked ops)&lt;br/&gt;• vrf_raw / waw / war_hazard&lt;br/&gt;• sb_has_ff_inflight stall&lt;br/&gt;• sb_has_uncomm_vstart stall&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#2D3748;strokeWidth=1.5;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=10;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="495" y="740" width="190" height="220" as="geometry" />
+        </mxCell>
+        <mxCell id="sb_commit" value="&lt;b&gt;Commit/Kill &amp;amp; Result Arb&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:9.5px'&gt;• same_cyc_commit / kill&lt;br/&gt;• def_commit_hit gated by&lt;br/&gt;  !committed &amp;amp;&amp;amp; !res_pending&lt;br/&gt;• Clears vstart_q on commit&lt;br/&gt;• Result arb: seq_res &amp;gt; sb_res&lt;br/&gt;• Drives host_result_o (exc/5)&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#2D3748;strokeWidth=1.5;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=10;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="495" y="1000" width="190" height="220" as="geometry" />
+        </mxCell>
+        <mxCell id="lane2_queues" value="In-Order Dispatch &amp;amp; Execution Queues" style="rounded=1;whiteSpace=wrap;html=1;container=0;collapsible=0;fillColor=#EBEBEB;strokeColor=#666666;strokeWidth=2;dashed=0;verticalAlign=top;align=center;spacingTop=8;spacingLeft=12;spacingRight=12;fontFamily=Helvetica;fontSize=12;fontStyle=1;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="780" y="400" width="360" height="860" as="geometry" />
+        </mxCell>
+        <mxCell id="iq_group" value="&lt;b&gt;Load Issue Queue — iq_q[0..3] (IQ_DEPTH=4)&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;container=0;collapsible=0;fillColor=#FFFFFF;strokeColor=#666666;strokeWidth=1.8;dashed=0;verticalAlign=top;align=center;spacingTop=8;spacingLeft=12;spacingRight=12;fontFamily=Helvetica;fontSize=11;fontStyle=1;fontColor=#1A202C;spacingTop=5;fillColor=#FFFFFF;" vertex="1" parent="1">
+          <mxGeometry x="800" y="445" width="320" height="255" as="geometry" />
+        </mxCell>
+        <mxCell id="iq_group_slot0" value="IQ[0]: valid | committed | killed | is_ordered | is_ff" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="812" y="477" width="296" height="36" as="geometry" />
+        </mxCell>
+        <mxCell id="iq_group_slot1" value="IQ[1]: mode | eew/idx_eew | nf[2:0] | vstart/expand_cnt" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="812" y="517" width="296" height="36" as="geometry" />
+        </mxCell>
+        <mxCell id="iq_group_slot2" value="IQ[2]: vl[9:0] | pending_cnt[9:0] | older_sq_mask[3:0]" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="812" y="557" width="296" height="36" as="geometry" />
+        </mxCell>
+        <mxCell id="iq_group_slot3" value="IQ[3]: v0_mask_i skip (iq_mask_skip) | cmd_id[3:0]" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="812" y="597" width="296" height="36" as="geometry" />
+        </mxCell>
+        <mxCell id="iq_group_meta" value="Commit-gated load expansion (!killed &amp;amp; committed);&lt;br/&gt;ordered loads serialize (pending_cnt==0); RAW vs sq_q" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EDF2F7;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=2;spacingBottom=2;" vertex="1" parent="1">
+          <mxGeometry x="812" y="640" width="296" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="sq_group" value="&lt;b&gt;Store Queue — sq_q[0..3] (SQ_DEPTH=4)&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;container=0;collapsible=0;fillColor=#FFFFFF;strokeColor=#666666;strokeWidth=1.8;dashed=0;verticalAlign=top;align=center;spacingTop=8;spacingLeft=12;spacingRight=12;fontFamily=Helvetica;fontSize=11;fontStyle=1;fontColor=#1A202C;spacingTop=5;fillColor=#FFFFFF;" vertex="1" parent="1">
+          <mxGeometry x="800" y="740" width="320" height="235" as="geometry" />
+        </mxCell>
+        <mxCell id="sq_group_slot0" value="SQ[0]: valid | committed | killed | is_ordered" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="812" y="772" width="296" height="31" as="geometry" />
+        </mxCell>
+        <mxCell id="sq_group_slot1" value="SQ[1]: st_war_blocked (vs older_iq_mask[3:0])" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="812" y="807" width="296" height="31" as="geometry" />
+        </mxCell>
+        <mxCell id="sq_group_slot2" value="SQ[2]: st_waw_inflight (vs st_inflight_q[0..1])" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="812" y="842" width="296" height="31" as="geometry" />
+        </mxCell>
+        <mxCell id="sq_group_slot3" value="SQ[3]: min_word/max_word | v0_mask_i | cmd_id[3:0]" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="812" y="877" width="296" height="31" as="geometry" />
+        </mxCell>
+        <mxCell id="sq_group_meta" value="Bypasses Load CQ directly to Mem Arbiter; TIDs 14..15&lt;br/&gt;(ST_MAX_INFLIGHT=2); ordered stores serialize 1-in-flight" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EDF2F7;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=2;spacingBottom=2;" vertex="1" parent="1">
+          <mxGeometry x="812" y="915" width="296" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="valu_unit" value="&lt;b&gt;vpu_valu_behav&lt;/b&gt; (Phase 3A Integer VALU)&lt;br/&gt;&lt;font style='font-size:10px'&gt;• VALU_LATENCY=1 + 1 reg/cyc (LMUL m1..m8)&lt;br/&gt;• &lt;b&gt;committed_q&lt;/b&gt; gate (0-cyc fast path / deferred wait)&lt;br/&gt;• Prestart (&lt;b&gt;elem &amp;gt;= vstart&lt;/b&gt;), tail &amp;amp; &lt;b&gt;v0_mask_i&lt;/b&gt; gating&lt;br/&gt;• SEW=8/16/32/64: vadd/vsub/vmul/vmacc/vsrl/vsll/vand/vor/vmv&lt;br/&gt;• Reads VRF rd0/rd1/rd2; byte-granular write vd&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#666666;strokeWidth=1.5;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=11;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="800" y="1015" width="320" height="205" as="geometry" />
+        </mxCell>
+        <mxCell id="lane3_vlsu_core" value="Coalescing, Unaligned Datapath &amp;amp; Arbiter (vlsu_core)" style="rounded=1;whiteSpace=wrap;html=1;container=0;collapsible=0;fillColor=#D4E8FC;strokeColor=#326CA8;strokeWidth=2;dashed=0;verticalAlign=top;align=center;spacingTop=8;spacingLeft=12;spacingRight=12;fontFamily=Helvetica;fontSize=12;fontStyle=1;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="1220" y="400" width="400" height="860" as="geometry" />
+        </mxCell>
+        <mxCell id="cq_group" value="&lt;b&gt;Coalescing Queue — cq_q[0..13] (CQ_DEPTH=14, TIDs 0..13)&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;container=0;collapsible=0;fillColor=#FFFFFF;strokeColor=#326CA8;strokeWidth=1.8;dashed=0;verticalAlign=top;align=center;spacingTop=8;spacingLeft=12;spacingRight=12;fontFamily=Helvetica;fontSize=11;fontStyle=1;fontColor=#1A202C;spacingTop=5;fillColor=#FFFFFF;" vertex="1" parent="1">
+          <mxGeometry x="1240" y="445" width="360" height="265" as="geometry" />
+        </mxCell>
+        <mxCell id="cq_group_slot0" value="CQ[0]  (TID 0):  state(OPEN/INFLIGHT) | word_addr[52:0] | waiters[0..7]" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="1252" y="477" width="336" height="38" as="geometry" />
+        </mxCell>
+        <mxCell id="cq_group_slot1" value="CQ[1]  (TID 1):  wait_cnt[3:0] &amp;lt; VLSU_COALESCE_WAIT(4) | no_wait" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="1252" y="519" width="336" height="38" as="geometry" />
+        </mxCell>
+        <mxCell id="cq_group_slot2" value="CQ[2..12]:       ENABLE_VLSU_COALESCE=1 CAM match (intra/inter-IQ)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="1252" y="561" width="336" height="38" as="geometry" />
+        </mxCell>
+        <mxCell id="cq_group_slot3" value="CQ[13] (TID 13): is_ordered / is_ff bypass (no cross-elem merge)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#F7FAFC;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=1;spacingBottom=1;" vertex="1" parent="1">
+          <mxGeometry x="1252" y="603" width="336" height="38" as="geometry" />
+        </mxCell>
+        <mxCell id="cq_group_meta" value="Up to MAX_WAITERS=8 scatter waiters per 8 B word (VLSU_WR_PORTS=8);&lt;br/&gt;EARTH fan-out writes up to 8 narrow VRF slices on 1 response" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EBF8FF;strokeColor=#4A5568;strokeWidth=1;dashed=0;verticalAlign=middle;align=left;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacingLeft=6;spacingRight=4;spacingTop=2;spacingBottom=2;" vertex="1" parent="1">
+          <mxGeometry x="1252" y="650" width="336" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="unaligned_ff_unit" value="&lt;b&gt;Unaligned Split-Beat, Byte-Enable &amp;amp; FF Rollback&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:10px'&gt;• EARTH Gearbox: 8 B word splitter, &lt;b&gt;st_be[7:0]&lt;/b&gt;, sub-word align/shift&lt;br/&gt;• &lt;b&gt;Fault-Only-First Rollback (vle*ff / vlseg*ff)&lt;/b&gt;:&lt;br/&gt;  - &lt;b&gt;ff_hold_valid_q&lt;/b&gt; / ff_hold_{vreg,boff,be,data}_q (split-beat atomic)&lt;br/&gt;  - &lt;b&gt;ff_seg_buf_q[0..7]&lt;/b&gt; + ff_seg_commit_q (multi-field atomic)&lt;br/&gt;  - elem&amp;gt;0 err → &lt;b&gt;vlsu_ff_vl_valid / vlsu_ff_vl[9:0]&lt;/b&gt; (trunc)&lt;br/&gt;  - elem==0 err → &lt;b&gt;vlsu_ff_exc&lt;/b&gt; (no VRF/vl write, cause=5)&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#326CA8;strokeWidth=1.5;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=11;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="1240" y="745" width="360" height="225" as="geometry" />
+        </mxCell>
+        <mxCell id="mem_arbiter" value="&lt;b&gt;Memory Arbiter &amp;amp; Order-Sync Gate&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:10px'&gt;• Priority: Store (sq_q) &amp;gt; WAR-flush CQ &amp;gt; next-16B-even&lt;br/&gt;  &amp;gt; even 8 B word &amp;gt; odd 8 B word (burst-friendly)&lt;br/&gt;• &lt;b&gt;load_order_stall = ENABLE_HOST_ORDER_SYNC &amp;amp;&amp;amp; !host_stbuf_empty_i&lt;/b&gt;&lt;br/&gt;  (0-cyc bypassed when ENABLE_HOST_ORDER_SYNC==0)&lt;br/&gt;• Drives vlsu_st_pending_o, vlsu_st_addr_valid_o, vlsu_st_addr_o[55:0]&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#326CA8;strokeWidth=1.5;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=11;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="1240" y="1010" width="360" height="210" as="geometry" />
+        </mxCell>
+        <mxCell id="sep2_mem_if" value="Generic Memory I/F (vlsu_if_pkg)" style="rounded=1;whiteSpace=wrap;html=1;container=0;collapsible=0;fillColor=#FFFFFF;strokeColor=#2D3748;strokeWidth=2.2;dashed=0;verticalAlign=top;align=center;spacingTop=8;spacingLeft=12;spacingRight=12;fontFamily=Helvetica;fontSize=12;fontStyle=1;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="1680" y="400" width="220" height="860" as="geometry" />
+        </mxCell>
+        <mxCell id="mem_req_box" value="&lt;b&gt;vlsu_mem_req_t&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:9.5px'&gt;mem_req_valid_o / ready_i&lt;br/&gt;• op[1:0] (LOAD=0, STORE=1)&lt;br/&gt;• addr[55:0] (ADDR_W=56)&lt;br/&gt;• size[2:0], be[7:0]&lt;br/&gt;• wdata[63:0] (DATA_W=64)&lt;br/&gt;• tid[3:0] (0..13 LD, 14..15 ST)&lt;br/&gt;• cacheable, bufferable,&lt;br/&gt;  idempotent&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EBF8FF;strokeColor=#2B6CB0;strokeWidth=1.5;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=10;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="1695" y="480" width="190" height="280" as="geometry" />
+        </mxCell>
+        <mxCell id="mem_rsp_box" value="&lt;b&gt;vlsu_mem_rsp_t&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:9.5px'&gt;mem_rsp_valid_i / ready_o=1&lt;br/&gt;• rdata[63:0] (DATA_W=64)&lt;br/&gt;• tid[3:0] (TID_W=4)&lt;br/&gt;• error (1b → FF/exc)&lt;br/&gt;• aborted (1b)&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E6FFFA;strokeColor=#2C7A7B;strokeWidth=1.5;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=10;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="1695" y="840" width="190" height="200" as="geometry" />
+        </mxCell>
+        <mxCell id="lane4_vrf_commit" value="VRF Writeback &amp;amp; Architectural Commit" style="rounded=1;whiteSpace=wrap;html=1;container=0;collapsible=0;fillColor=#FADAD8;strokeColor=#B84A47;strokeWidth=2;dashed=0;verticalAlign=top;align=center;spacingTop=8;spacingLeft=12;spacingRight=12;fontFamily=Helvetica;fontSize=12;fontStyle=1;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="1980" y="400" width="420" height="860" as="geometry" />
+        </mxCell>
+        <mxCell id="vpu_vrf_unit" value="&lt;b&gt;vpu_vrf — Shared Vector Register File&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:10px'&gt;&lt;b&gt;Geometry: 32 × 512-bit (v0..v31, VLENB=64 B)&lt;/b&gt;&lt;br/&gt;&lt;br/&gt;&lt;b&gt;Write Ports (byte-granular):&lt;/b&gt;&lt;br/&gt;• &lt;b&gt;8× VLSU EARTH Scatter&lt;/b&gt;: vlsu_wr_{en,vreg,boff,be,data}[7:0]&lt;br/&gt;• &lt;b&gt;1× VALU Wide WB&lt;/b&gt;: valu_wr_{en,vreg[4:0],be[63:0],data[511:0]}&lt;br/&gt;• &lt;b&gt;1× Sequencer Local&lt;/b&gt;: seq_wr_* (vmv.s.x / legacy zeroing)&lt;br/&gt;&lt;br/&gt;&lt;b&gt;Combinational Read Ports (512-bit):&lt;/b&gt;&lt;br/&gt;• 3× VLSU (rd0=vs3 store data, rd1/rd2=vs2 load/store idx)&lt;br/&gt;• 3× VALU (rd0=vs2, rd1=vs1, rd2=vd vmacc acc) + 1× Seq (vmv.x.s)&lt;br/&gt;• Dedicated mask output: &lt;b&gt;v0_mask_o[511:0] = vrf_q[0]&lt;/b&gt;&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#B84A47;strokeWidth=1.5;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=11;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="2000" y="445" width="380" height="385" as="geometry" />
+        </mxCell>
+        <mxCell id="completion_unit" value="&lt;b&gt;Completion, FF Truncation &amp;amp; Exception Logic&lt;/b&gt;&lt;br/&gt;&lt;font style='font-size:10px'&gt;• &lt;b&gt;vlsu_ld_done_valid / cmd_id[3:0]&lt;/b&gt; (IQ pending_cnt==0)&lt;br/&gt;• &lt;b&gt;vlsu_st_done_valid / cmd_id[3:0]&lt;/b&gt; (SQ inflight==0)&lt;br/&gt;• &lt;b&gt;valu_done_valid / cmd_id[3:0]&lt;/b&gt; (last LMUL slice)&lt;br/&gt;• &lt;b&gt;vlsu_ff_vl_valid / vlsu_ff_vl[9:0]&lt;/b&gt; → updates &lt;b&gt;vl_q&lt;/b&gt;&lt;br/&gt;• &lt;b&gt;vlsu_ff_exc&lt;/b&gt; → sets &lt;b&gt;sb_q.exc=1, exccode=6'd5&lt;/b&gt;&lt;br/&gt;  (Load Access Fault) → &lt;b&gt;vlsu_host_result_t&lt;/b&gt;&lt;br/&gt;• Releases sb_q wr_mask/rd_mask locks on retirement&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#B84A47;strokeWidth=1.5;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=11;fontColor=#1A202C;" vertex="1" parent="1">
+          <mxGeometry x="2000" y="885" width="380" height="335" as="geometry" />
+        </mxCell>
+        <mxCell id="vr_host_issue" value="&lt;b&gt;[V/R]&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF5B8;strokeColor=#9C7A00;strokeWidth=1;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacing=1;fontColor=#664D00;" vertex="1" parent="1">
+          <mxGeometry x="260" y="290" width="38" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="vr_host_res" value="&lt;b&gt;[V/R]&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF5B8;strokeColor=#9C7A00;strokeWidth=1;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacing=1;fontColor=#664D00;" vertex="1" parent="1">
+          <mxGeometry x="730" y="290" width="38" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="vr_vlsu_disp" value="&lt;b&gt;[V/R]&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF5B8;strokeColor=#9C7A00;strokeWidth=1;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacing=1;fontColor=#664D00;" vertex="1" parent="1">
+          <mxGeometry x="720" y="505" width="38" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="vr_sq_disp" value="&lt;b&gt;[V/R]&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF5B8;strokeColor=#9C7A00;strokeWidth=1;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacing=1;fontColor=#664D00;" vertex="1" parent="1">
+          <mxGeometry x="704" y="795" width="38" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="vr_valu_disp" value="&lt;b&gt;[V/R]&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF5B8;strokeColor=#9C7A00;strokeWidth=1;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacing=1;fontColor=#664D00;" vertex="1" parent="1">
+          <mxGeometry x="720" y="1065" width="38" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="vr_mem_req_in" value="&lt;b&gt;[V/R]&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF5B8;strokeColor=#9C7A00;strokeWidth=1;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacing=1;fontColor=#664D00;" vertex="1" parent="1">
+          <mxGeometry x="1624" y="570" width="38" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="vr_mem_req_up" value="&lt;b&gt;[V/R]&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF5B8;strokeColor=#9C7A00;strokeWidth=1;dashed=0;verticalAlign=middle;align=center;spacing=6;fontFamily=Helvetica;fontSize=9;fontColor=#1A202C;spacing=1;fontColor=#664D00;" vertex="1" parent="1">
+          <mxGeometry x="1730" y="290" width="38" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="e_cva6_cvxif" value="cvxif_req_i / resp_o" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1F3A5F;strokeWidth=2.0;endArrow=block;endFill=1;startArrow=block;startFill=1;fontFamily=Helvetica;fontSize=9;fontColor=#1F3A5F;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="cva6_host" target="cvxif_adapter">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <mxPoint x="0" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_cvxif_copro" value="claimed==0 bypass" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#718096;strokeWidth=1.4;endArrow=block;endFill=1;startArrow=block;startFill=1;fontFamily=Helvetica;fontSize=9;fontColor=#718096;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;dashed=1;dashPattern=6 3;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="cvxif_adapter" target="cvxif_copro">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <mxPoint x="0" y="-14" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_hpd_l1d" value="hpdcache_req / rsp" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1B6E3A;strokeWidth=2.0;endArrow=block;endFill=1;startArrow=block;startFill=1;fontFamily=Helvetica;fontSize=9;fontColor=#1B6E3A;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="hpdcache_adapter" target="hpdcache_mem">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <mxPoint x="0" y="16" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_host_issue" value="host_issue_req_i / resp_o --&gt;" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1F3A5F;strokeWidth=1.8;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1F3A5F;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=0.2;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;" edge="1" parent="1" source="cvxif_adapter" target="rvv_decoder">
+          <mxGeometry relative="1" as="geometry" x="-0.1">
+            <Array as="points">
+              <mxPoint x="520" y="320" />
+              <mxPoint x="240" y="320" />
+            </Array>
+            <mxPoint x="0" y="-10" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_host_commit" value="host_commit_i {id[7:0], kill}" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1F3A5F;strokeWidth=1.6;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1F3A5F;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=0.42;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;" edge="1" parent="1" source="cvxif_adapter" target="sb_slots">
+          <mxGeometry relative="1" as="geometry" x="-0.4">
+            <Array as="points">
+              <mxPoint x="590" y="295" />
+              <mxPoint x="590" y="445" />
+            </Array>
+            <mxPoint x="-58" y="0" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_host_result" value="&lt;-- host_result_o {data[63:0], exc, exccode[5:0]}" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#C62828;strokeWidth=1.8;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#C62828;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=0.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.8;entryY=1.0;entryDx=0;entryDy=0;" edge="1" parent="1" source="sb_commit" target="cvxif_adapter">
+          <mxGeometry relative="1" as="geometry" x="-0.35">
+            <Array as="points">
+              <mxPoint x="455" y="1110" />
+              <mxPoint x="455" y="295" />
+              <mxPoint x="710" y="295" />
+            </Array>
+            <mxPoint x="95" y="-12" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_order_sync" value="host_stbuf_empty_i / vlsu_st_pending / st_addr[55:0]" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#C45B00;strokeWidth=1.8;endArrow=block;endFill=1;startArrow=block;startFill=1;fontFamily=Helvetica;fontSize=9;fontColor=#C45B00;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=0.77;exitY=1.0;exitDx=0;exitDy=0;entryX=1.0;entryY=0.67;entryDx=0;entryDy=0;" edge="1" parent="1" source="order_sync_bundle" target="mem_arbiter">
+          <mxGeometry relative="1" as="geometry" x="-0.55">
+            <Array as="points">
+              <mxPoint x="1480" y="305" />
+              <mxPoint x="1668" y="305" />
+              <mxPoint x="1668" y="1150" />
+            </Array>
+            <mxPoint x="0" y="-12" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_mem_req_up" value="mem_req_o (56b addr, 64b data, 4b tid)" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1B6E3A;strokeWidth=2.0;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1B6E3A;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=0.5;exitY=0.0;exitDx=0;exitDy=0;entryX=0.39;entryY=1.0;entryDx=0;entryDy=0;" edge="1" parent="1" source="mem_req_box" target="hpdcache_adapter">
+          <mxGeometry relative="1" as="geometry" x="0.1">
+            <Array as="points">
+              <mxPoint x="1790" y="320" />
+              <mxPoint x="1790" y="235" />
+            </Array>
+            <mxPoint x="95" y="0" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_mem_rsp_dn" value="mem_rsp_i {rdata[63:0], tid[3:0], error}" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1B6E3A;strokeWidth=2.0;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1B6E3A;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=0.83;exitY=1.0;exitDx=0;exitDy=0;entryX=1.0;entryY=0.3;entryDx=0;entryDy=0;" edge="1" parent="1" source="hpdcache_adapter" target="mem_rsp_box">
+          <mxGeometry relative="1" as="geometry" x="-0.55">
+            <Array as="points">
+              <mxPoint x="1935" y="235" />
+              <mxPoint x="1935" y="900" />
+            </Array>
+            <mxPoint x="75" y="0" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_csr_dec" value="vtype_q, vl_q[9:0], vstart_q[9:0]" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1F3A5F;strokeWidth=1.6;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1F3A5F;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=0.5;exitY=0.0;exitDx=0;exitDy=0;entryX=0.5;entryY=1.0;entryDx=0;entryDy=0;" edge="1" parent="1" source="csr_state" target="rvv_decoder">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <mxPoint x="75" y="0" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_dec_local" value="local op (vset*/vstart/vmv)" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1F3A5F;strokeWidth=1.6;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1F3A5F;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=0.0;exitY=0.65;exitDx=0;exitDy=0;entryX=0.0;entryY=0.47;entryDx=0;entryDy=0;" edge="1" parent="1" source="rvv_decoder" target="local_staging">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <Array as="points">
+              <mxPoint x="70" y="560" />
+              <mxPoint x="70" y="920" />
+            </Array>
+            <mxPoint x="62" y="0" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_local_csr" value="committed CSR update" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1F3A5F;strokeWidth=1.6;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1F3A5F;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=0.5;exitY=0.0;exitDx=0;exitDy=0;entryX=0.5;entryY=1.0;entryDx=0;entryDy=0;" edge="1" parent="1" source="local_staging" target="csr_state">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <mxPoint x="60" y="0" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_dec_sb" value="rd/wr_mask[31:0] --&gt;" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1F3A5F;strokeWidth=1.8;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1F3A5F;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.49;exitDx=0;exitDy=0;entryX=0.0;entryY=0.33;entryDx=0;entryDy=0;" edge="1" parent="1" source="rvv_decoder" target="sb_slots">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <Array as="points">
+              <mxPoint x="440" y="530" />
+              <mxPoint x="495" y="530" />
+            </Array>
+            <mxPoint x="0" y="-12" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_sb_haz_dec" value="&lt;-- vrf_hazard" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#C62828;strokeWidth=1.6;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#C62828;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;dashed=1;dashPattern=6 3;exitX=0.0;exitY=0.32;exitDx=0;exitDy=0;entryX=1.0;entryY=0.86;entryDx=0;entryDy=0;" edge="1" parent="1" source="sb_hazards" target="rvv_decoder">
+          <mxGeometry relative="1" as="geometry" x="-0.25">
+            <Array as="points">
+              <mxPoint x="435" y="810" />
+              <mxPoint x="435" y="595" />
+            </Array>
+            <mxPoint x="-5" y="0" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_sb_iq" value="vlsu_disp_uop (LD) --&gt;" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1F3A5F;strokeWidth=1.8;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1F3A5F;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.43;exitDx=0;exitDy=0;entryX=0.0;entryY=0.43;entryDx=0;entryDy=0;" edge="1" parent="1" source="sb_slots" target="iq_group">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <Array as="points">
+              <mxPoint x="740" y="555" />
+              <mxPoint x="800" y="555" />
+            </Array>
+            <mxPoint x="0" y="-14" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_sb_sq" value="vlsu_disp_uop (ST) --&gt;" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1F3A5F;strokeWidth=1.8;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1F3A5F;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.8;exitDx=0;exitDy=0;entryX=0.0;entryY=0.36;entryDx=0;entryDy=0;" edge="1" parent="1" source="sb_slots" target="sq_group">
+          <mxGeometry relative="1" as="geometry" x="0.45">
+            <Array as="points">
+              <mxPoint x="756" y="650" />
+              <mxPoint x="756" y="825" />
+            </Array>
+            <mxPoint x="0" y="-14" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_sb_valu" value="valu_disp_uop + commit/kill --&gt;" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1F3A5F;strokeWidth=1.8;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1F3A5F;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.46;entryDx=0;entryDy=0;" edge="1" parent="1" source="sb_commit" target="valu_unit">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <Array as="points">
+              <mxPoint x="745" y="1110" />
+              <mxPoint x="800" y="1110" />
+            </Array>
+            <mxPoint x="0" y="-14" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_iq_cq" value="word_addr[52:0] + waiter --&gt;" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1B6E3A;strokeWidth=1.8;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1B6E3A;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.47;exitDx=0;exitDy=0;entryX=0.0;entryY=0.45;entryDx=0;entryDy=0;" edge="1" parent="1" source="iq_group" target="cq_group">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <Array as="points">
+              <mxPoint x="1180" y="565" />
+              <mxPoint x="1240" y="565" />
+            </Array>
+            <mxPoint x="0" y="-14" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_sq_align" value="st_paddr / wdata --&gt;" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1B6E3A;strokeWidth=1.8;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1B6E3A;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.49;exitDx=0;exitDy=0;entryX=0.0;entryY=0.49;entryDx=0;entryDy=0;" edge="1" parent="1" source="sq_group" target="unaligned_ff_unit">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <Array as="points">
+              <mxPoint x="1180" y="855" />
+              <mxPoint x="1240" y="855" />
+            </Array>
+            <mxPoint x="0" y="-14" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_sq_arb" value="req_store_valid (CQ bypass)" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1F3A5F;strokeWidth=1.6;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1F3A5F;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.85;exitDx=0;exitDy=0;entryX=0.0;entryY=0.36;entryDx=0;entryDy=0;" edge="1" parent="1" source="sq_group" target="mem_arbiter">
+          <mxGeometry relative="1" as="geometry" x="0.25">
+            <Array as="points">
+              <mxPoint x="1180" y="940" />
+              <mxPoint x="1180" y="1085" />
+            </Array>
+            <mxPoint x="0" y="14" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_cq_arb" value="cq_issue_eligible[13:0]" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1F3A5F;strokeWidth=1.6;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1F3A5F;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.66;exitDx=0;exitDy=0;entryX=1.0;entryY=0.21;entryDx=0;entryDy=0;" edge="1" parent="1" source="cq_group" target="mem_arbiter">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <Array as="points">
+              <mxPoint x="1612" y="620" />
+              <mxPoint x="1612" y="1055" />
+            </Array>
+            <mxPoint x="-55" y="0" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_align_arb" value="st_be[7:0], st_wdata[63:0]" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1B6E3A;strokeWidth=1.6;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1B6E3A;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;" edge="1" parent="1" source="unaligned_ff_unit" target="mem_arbiter">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <mxPoint x="68" y="0" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_arb_memreq" value="mem_req_o (TID 0..15) --&gt;" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1B6E3A;strokeWidth=2.0;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1B6E3A;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.4;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="mem_arbiter" target="mem_req_box">
+          <mxGeometry relative="1" as="geometry" x="-0.05">
+            <Array as="points">
+              <mxPoint x="1645" y="1095" />
+              <mxPoint x="1645" y="620" />
+            </Array>
+            <mxPoint x="-12" y="0" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_memrsp_ff" value="&lt;-- rsp.error (FF rollback)" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#C62828;strokeWidth=1.6;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#C62828;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=0.0;exitY=0.4;exitDx=0;exitDy=0;entryX=1.0;entryY=0.51;entryDx=0;entryDy=0;" edge="1" parent="1" source="mem_rsp_box" target="unaligned_ff_unit">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <Array as="points">
+              <mxPoint x="1635" y="920" />
+              <mxPoint x="1635" y="860" />
+            </Array>
+            <mxPoint x="0" y="-14" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_memrsp_vrf" value="8× EARTH scatter WB (vlsu_wr_*[7:0])" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1B6E3A;strokeWidth=2.0;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1B6E3A;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.2;exitDx=0;exitDy=0;entryX=0.0;entryY=0.43;entryDx=0;entryDy=0;" edge="1" parent="1" source="mem_rsp_box" target="vpu_vrf_unit">
+          <mxGeometry relative="1" as="geometry" x="-0.1">
+            <Array as="points">
+              <mxPoint x="1955" y="880" />
+              <mxPoint x="1955" y="610" />
+            </Array>
+            <mxPoint x="-15" y="0" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_memrsp_comp" value="ld/st rsp retire --&gt;" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1F3A5F;strokeWidth=1.6;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#1F3A5F;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.78;exitDx=0;exitDy=0;entryX=0.0;entryY=0.33;entryDx=0;entryDy=0;" edge="1" parent="1" source="mem_rsp_box" target="completion_unit">
+          <mxGeometry relative="1" as="geometry" x="0.0">
+            <Array as="points">
+              <mxPoint x="1940" y="995" />
+              <mxPoint x="2000" y="995" />
+            </Array>
+            <mxPoint x="0" y="-14" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_valu_vrf" value="valu_wr_* / rd0..2 (512-bit VRF port) --&gt;" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#1B6E3A;strokeWidth=1.8;endArrow=block;endFill=1;startArrow=block;startFill=1;fontFamily=Helvetica;fontSize=9;fontColor=#1B6E3A;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.0;entryY=0.82;entryDx=0;entryDy=0;" edge="1" parent="1" source="valu_unit" target="vpu_vrf_unit">
+          <mxGeometry relative="1" as="geometry" x="-0.25">
+            <Array as="points">
+              <mxPoint x="960" y="1295" />
+              <mxPoint x="1960" y="1295" />
+              <mxPoint x="1960" y="760" />
+            </Array>
+            <mxPoint x="0" y="-10" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_comp_sb" value="&lt;-- vlsu_ld/st_done, valu_done, vlsu_ff_exc (exccode=5)" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#C62828;strokeWidth=1.8;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#C62828;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=1.0;entryDx=0;entryDy=0;" edge="1" parent="1" source="completion_unit" target="sb_commit">
+          <mxGeometry relative="1" as="geometry" x="0.05">
+            <Array as="points">
+              <mxPoint x="2190" y="1335" />
+              <mxPoint x="590" y="1335" />
+            </Array>
+            <mxPoint x="0" y="-11" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_comp_vl" value="&lt;-- vlsu_ff_vl_valid / vlsu_ff_vl[9:0] (vl_q trunc)" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#C62828;strokeWidth=1.5;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#C62828;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;dashed=1;dashPattern=6 3;exitX=0.32;exitY=1.0;exitDx=0;exitDy=0;entryX=1.0;entryY=0.48;entryDx=0;entryDy=0;" edge="1" parent="1" source="completion_unit" target="csr_state">
+          <mxGeometry relative="1" as="geometry" x="-0.72">
+            <Array as="points">
+              <mxPoint x="2120" y="1335" />
+              <mxPoint x="445" y="1335" />
+              <mxPoint x="445" y="725" />
+            </Array>
+            <mxPoint x="120" y="-11" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_v0_mask_iq" value="&lt;-- v0_mask_o[511:0] (dedicated vrf_q[0] mask feedback to iq_q / sq_q / valu)" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#8E24AA;strokeWidth=1.8;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#8E24AA;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.66;exitDx=0;exitDy=0;entryX=0.0;entryY=0.78;entryDx=0;entryDy=0;" edge="1" parent="1" source="vpu_vrf_unit" target="iq_group">
+          <mxGeometry relative="1" as="geometry" x="-0.1">
+            <Array as="points">
+              <mxPoint x="2418" y="700" />
+              <mxPoint x="2418" y="1375" />
+              <mxPoint x="762" y="1375" />
+              <mxPoint x="762" y="645" />
+            </Array>
+            <mxPoint x="0" y="-11" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_v0_mask_sq" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#8E24AA;strokeWidth=1.5;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#8E24AA;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.66;exitDx=0;exitDy=0;entryX=0.0;entryY=0.7;entryDx=0;entryDy=0;" edge="1" parent="1" source="vpu_vrf_unit" target="sq_group">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="2418" y="700" />
+              <mxPoint x="2418" y="1375" />
+              <mxPoint x="762" y="1375" />
+              <mxPoint x="762" y="905" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_v0_mask_valu" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#8E24AA;strokeWidth=1.5;endArrow=block;endFill=1;startArrow=none;startFill=0;fontFamily=Helvetica;fontSize=9;fontColor=#8E24AA;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;exitX=1.0;exitY=0.66;exitDx=0;exitDy=0;entryX=0.0;entryY=0.78;entryDx=0;entryDy=0;" edge="1" parent="1" source="vpu_vrf_unit" target="valu_unit">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="2418" y="700" />
+              <mxPoint x="2418" y="1375" />
+              <mxPoint x="762" y="1375" />
+              <mxPoint x="762" y="1175" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_local_vrf" value="seq_wr_* / seq_rd_* (vmv.s.x / vmv.x.s)" style="edgeStyle=orthogonalEdgeStyle;rounded=0;jettySize=auto;html=1;strokeColor=#2B6CB0;strokeWidth=1.3;endArrow=block;endFill=1;startArrow=block;startFill=1;fontFamily=Helvetica;fontSize=9;fontColor=#2B6CB0;labelBackgroundColor=#FFFFFF;labelBorderColor=#E2E8F0;dashed=1;dashPattern=6 3;exitX=1.0;exitY=0.7;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;" edge="1" parent="1" source="local_staging" target="vpu_vrf_unit">
+          <mxGeometry relative="1" as="geometry" x="0.05">
+            <Array as="points">
+              <mxPoint x="428" y="960" />
+              <mxPoint x="428" y="378" />
+              <mxPoint x="2190" y="378" />
+            </Array>
+            <mxPoint x="0" y="-9" as="offset" />
+          </mxGeometry>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
