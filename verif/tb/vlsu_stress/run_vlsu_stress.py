@@ -170,6 +170,55 @@ def build_verilator(build_dir: Path, rebuild: bool = False) -> Path:
     return exe
 
 
+def build_verilator_vl1d(build_dir: Path, rebuild: bool = False) -> Path:
+    obj_dir = build_dir / "obj_vl1d"
+    exe = obj_dir / "Vtb_vlsu_vl1d_stress_wrap"
+    if exe.exists() and not rebuild:
+        return exe
+
+    sv_files = [
+        REPO_DIR / "core" / "vlsu" / "vpu_pkg.sv",
+        REPO_DIR / "core" / "vlsu" / "vlsu_if_pkg.sv",
+        REPO_DIR / "core" / "vlsu" / "vpu_vrf.sv",
+        REPO_DIR / "core" / "vlsu" / "vpu_valu_behav.sv",
+        REPO_DIR / "core" / "vlsu" / "vlsu_core.sv",
+        REPO_DIR / "core" / "vlsu" / "vpu_sequencer.sv",
+        REPO_DIR / "core" / "vlsu" / "vpu_portable_top.sv",
+        REPO_DIR / "core" / "vlsu" / "vlsu_vl1d_axi_adapter.sv",
+        SCRIPT_DIR / "tb_vlsu_vl1d_stress_wrap.sv",
+    ]
+    cpp_file = SCRIPT_DIR / "tb_vlsu_vl1d_stress.cpp"
+
+    cmd = [
+        "verilator",
+        "--cc",
+        "--exe",
+        "--build",
+        "-j",
+        str(os.cpu_count() or 4),
+        "--Mdir",
+        str(obj_dir),
+        "--top-module",
+        "tb_vlsu_vl1d_stress_wrap",
+        "-Wno-WIDTH",
+        "-Wno-WIDTHEXPAND",
+        "-Wno-WIDTHTRUNC",
+        "-Wno-UNUSEDSIGNAL",
+        "-Wno-UNUSEDPARAM",
+        "-Wno-PINCONNECTEMPTY",
+        "-Wno-CASEINCOMPLETE",
+        "-Wno-UNSIGNED",
+        "-Wno-SELRANGE",
+        "-Wno-UNOPTFLAT",
+        "-CFLAGS",
+        "-O2 -std=c++17",
+    ] + [str(f) for f in sv_files] + [str(cpp_file)]
+
+    print("[BUILD] Compiling Verilator testbench Vtb_vlsu_vl1d_stress_wrap ...")
+    run_cmd(cmd)
+    return exe
+
+
 def generate_golden_artifacts(
     test_label: str, asm_file: str, init_mem: bytes, out_dir: Path
 ) -> Tuple[Path, Path, Path, Path, Dict[str, int]]:
@@ -244,10 +293,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run RVV 1.0 VLSU Stress Verification Suite")
     parser.add_argument("--rebuild", action="store_true", help="Force Verilator rebuild")
     parser.add_argument("--only", type=str, default="", help="Filter test label substring")
+    parser.add_argument(
+        "--backend",
+        choices=["direct", "vl1d_axi"],
+        default="direct",
+        help="Memory backend under test (direct = vlsu_top direct mem; vl1d_axi = vpu_portable_top + vlsu_vl1d_axi_adapter)",
+    )
     args = parser.parse_args()
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
-    exe = build_verilator(BUILD_DIR, rebuild=args.rebuild)
+    if args.backend == "vl1d_axi":
+        exe = build_verilator_vl1d(BUILD_DIR, rebuild=args.rebuild)
+    else:
+        exe = build_verilator(BUILD_DIR, rebuild=args.rebuild)
     init_mem = make_initial_memory()
 
     results: List[Tuple[str, str, str, str]] = []
