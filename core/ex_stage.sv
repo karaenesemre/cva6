@@ -252,6 +252,10 @@ module ex_stage
     input logic dcache_wbuffer_empty_i,
     // TO_BE_COMPLETED - CACHE
     input logic dcache_wbuffer_not_ni_i,
+    // Private vL1D store ordering stall & immediate WCB drain hint
+    input  logic vlsu_st_committed_busy_i,
+    input  logic vlsu_st_spec_busy_i,
+    output logic host_ld_waiting_vlsu_o,
     // To count the instruction TLB misses - PERF_COUNTERS
     output logic itlb_miss_o,
     // To count the data TLB misses - PERF_COUNTERS
@@ -624,6 +628,9 @@ module ex_stage
       .ypb_mmu_ptw_rsp_i      (ypb_mmu_ptw_rsp_i),
       .dcache_wbuffer_empty_i,
       .dcache_wbuffer_not_ni_i,
+      .vlsu_st_committed_busy_i(vlsu_st_committed_busy_i),
+      .vlsu_st_spec_busy_i     (vlsu_st_spec_busy_i),
+      .host_ld_waiting_vlsu_o  (host_ld_waiting_vlsu_o),
       .amo_valid_commit_i,
       .tinst_i                (lsu_tinst),
       .pmpcfg_i,

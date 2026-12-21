@@ -82,6 +82,7 @@ module cva6
     input  logic                             vlsu_dcache_req_valid_i,
     output logic                             vlsu_dcache_req_ready_o,
     input  logic                             vlsu_dcache_req_we_i,
+    input  logic                             vlsu_dcache_req_inval_i,
     input  logic [CVA6Cfg.PLEN-1:0]          vlsu_dcache_req_paddr_i,
     input  logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_req_tid_i,
     input  logic [2:0]                       vlsu_dcache_req_size_i,
@@ -94,6 +95,13 @@ module cva6
     output logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_rsp_tid_o,
     output logic                             vlsu_dcache_rsp_error_o,
     output logic                             vlsu_dcache_rsp_aborted_o,
+    // Option-A private vL1D coherence & ordering handshake - SUBSYSTEM
+    output logic                             dcache_snoop_st_valid_o,
+    output logic [CVA6Cfg.PLEN-1:0]          dcache_snoop_st_paddr_o,
+    output logic                             host_stbuf_empty_o,
+    input  logic                             vlsu_st_committed_busy_i,
+    input  logic                             vlsu_st_spec_busy_i,
+    output logic                             host_ld_waiting_vlsu_o,
     // DCLS
     input dcls_common_modules_data_t dcls_from_common_i,
     output dcls_common_modules_ctrl_t dcls_to_common_o
@@ -130,6 +138,7 @@ module cva6
 
   logic wbuffer_empty;
   logic wbuffer_not_ni;
+  logic dcache_store_pipe_busy;
 
 
   ypb_fetch_req_t ypb_fetch_req;
@@ -345,8 +354,13 @@ module cva6
       .ypb_zcmt_req_o   (ypb_zcmt_req),
       .ypb_zcmt_rsp_i   (ypb_zcmt_rsp),
 
-      .dcache_wbuffer_empty_i (wbuffer_empty),
-      .dcache_wbuffer_not_ni_i(wbuffer_not_ni),
+      .dcache_wbuffer_empty_i   (wbuffer_empty),
+      .dcache_wbuffer_not_ni_i  (wbuffer_not_ni),
+      .dcache_store_pipe_busy_i (dcache_store_pipe_busy),
+      .vlsu_st_committed_busy_i (vlsu_st_committed_busy_i),
+      .vlsu_st_spec_busy_i      (vlsu_st_spec_busy_i),
+      .host_ld_waiting_vlsu_o   (host_ld_waiting_vlsu_o),
+      .host_stbuf_empty_o       (host_stbuf_empty_o),
       .dcls_from_common_i,
       .dcls_to_common_o
   );
@@ -424,6 +438,9 @@ module cva6
     assign vlsu_dcache_rsp_tid_o     = '0;
     assign vlsu_dcache_rsp_error_o   = 1'b0;
     assign vlsu_dcache_rsp_aborted_o = 1'b0;
+    assign dcache_snoop_st_valid_o   = 1'b0;
+    assign dcache_snoop_st_paddr_o   = '0;
+    assign dcache_store_pipe_busy    = 1'b0;
 
   end else begin : gen_cache_subsystem
 
@@ -493,6 +510,7 @@ module cva6
         .vlsu_dcache_req_valid_i     (vlsu_dcache_req_valid_i),
         .vlsu_dcache_req_ready_o     (vlsu_dcache_req_ready_o),
         .vlsu_dcache_req_we_i        (vlsu_dcache_req_we_i),
+        .vlsu_dcache_req_inval_i     (vlsu_dcache_req_inval_i),
         .vlsu_dcache_req_paddr_i     (vlsu_dcache_req_paddr_i),
         .vlsu_dcache_req_tid_i       (vlsu_dcache_req_tid_i),
         .vlsu_dcache_req_size_i      (vlsu_dcache_req_size_i),
@@ -505,6 +523,9 @@ module cva6
         .vlsu_dcache_rsp_tid_o       (vlsu_dcache_rsp_tid_o),
         .vlsu_dcache_rsp_error_o     (vlsu_dcache_rsp_error_o),
         .vlsu_dcache_rsp_aborted_o   (vlsu_dcache_rsp_aborted_o),
+        .dcache_snoop_st_valid_o     (dcache_snoop_st_valid_o),
+        .dcache_snoop_st_paddr_o     (dcache_snoop_st_paddr_o),
+        .dcache_store_pipe_busy_o    (dcache_store_pipe_busy),
 
         .wbuffer_empty_o (wbuffer_empty),
         .wbuffer_not_ni_o(wbuffer_not_ni),

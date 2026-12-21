@@ -134,6 +134,7 @@ def build_verilator(build_dir: Path, rebuild: bool = False) -> Path:
         REPO_DIR / "core" / "vlsu" / "vpu_portable_top.sv",
         REPO_DIR / "core" / "vlsu" / "vlsu_cvxif_adapter.sv",
         REPO_DIR / "core" / "vlsu" / "vlsu_hpdcache_adapter.sv",
+        REPO_DIR / "core" / "vlsu" / "vlsu_vl1d_axi_adapter.sv",
         REPO_DIR / "core" / "vlsu" / "vlsu_top.sv",
         SCRIPT_DIR / "tb_vlsu_stress_wrap.sv",
     ]

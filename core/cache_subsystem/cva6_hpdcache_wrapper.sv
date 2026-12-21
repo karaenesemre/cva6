@@ -116,6 +116,7 @@ module cva6_hpdcache_wrapper
     input  logic                             vlsu_dcache_req_valid_i,
     output logic                             vlsu_dcache_req_ready_o,
     input  logic                             vlsu_dcache_req_we_i,
+    input  logic                             vlsu_dcache_req_inval_i,
     input  logic [CVA6Cfg.PLEN-1:0]          vlsu_dcache_req_paddr_i,
     input  logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_req_tid_i,
     input  logic [2:0]                       vlsu_dcache_req_size_i,
@@ -128,6 +129,10 @@ module cva6_hpdcache_wrapper
     output logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_rsp_tid_o,
     output logic                             vlsu_dcache_rsp_error_o,
     output logic                             vlsu_dcache_rsp_aborted_o,
+    // Option-A private vL1D coherence sideband (scalar store snoop & store-pipe busy)
+    output logic                             dcache_snoop_st_valid_o,
+    output logic [CVA6Cfg.PLEN-1:0]          dcache_snoop_st_paddr_o,
+    output logic                             dcache_store_pipe_busy_o,
 
     // Write buffer status to know if empty - EX_STAGE
     output logic wbuffer_empty_o,
@@ -425,6 +430,34 @@ module cva6_hpdcache_wrapper
       snoop_addr_tag[1] = dcache_req_tag[STORE_AMO_INDEX],
       snoop_phys_indexed[1] = dcache_req[STORE_AMO_INDEX].phys_indexed;
 
+  //  Option-A Coherence Tap: Committed scalar store/AMO snoop & store-pipeline busy
+  //  (Eliminates any handoff bubble between LSU store_buffer and HPDCache wbuf_empty_o)
+  logic st_amo_is_write;
+  assign st_amo_is_write = hpdcache_pkg::is_store(dcache_req[STORE_AMO_INDEX].op)
+                        || hpdcache_pkg::is_amo(dcache_req[STORE_AMO_INDEX].op);
+  assign dcache_snoop_st_valid_o = dcache_req_valid[STORE_AMO_INDEX]
+                                && dcache_req_ready[STORE_AMO_INDEX]
+                                && st_amo_is_write;
+  assign dcache_snoop_st_paddr_o = {dcache_req[STORE_AMO_INDEX].addr_tag,
+                                    dcache_req[STORE_AMO_INDEX].addr_offset};
+
+  logic [3:0] store_pipe_inflight_q;
+  logic       store_pipe_inc, store_pipe_dec;
+  assign store_pipe_inc = dcache_req_valid[STORE_AMO_INDEX] && dcache_req_ready[STORE_AMO_INDEX];
+  assign store_pipe_dec = dcache_rsp_valid[STORE_AMO_INDEX];
+  always_ff @(posedge clk_i or negedge rst_ni) begin : p_store_pipe_inflight
+    if (!rst_ni) begin
+      store_pipe_inflight_q <= 4'd0;
+    end else begin
+      unique case ({store_pipe_inc, store_pipe_dec})
+        2'b10:   store_pipe_inflight_q <= store_pipe_inflight_q + 4'd1;
+        2'b01:   store_pipe_inflight_q <= store_pipe_inflight_q - 4'd1;
+        default: ;
+      endcase
+    end
+  end
+  assign dcache_store_pipe_busy_o = (store_pipe_inflight_q != 4'd0) || dcache_req_valid[STORE_AMO_INDEX];
+
   generate
     for (genvar h = 0; h < NrHwPrefetchers; h++) begin : gen_hwpf_throttle
       assign hwpf_throttle_in[h] = hwpf_stride_pkg::hwpf_stride_throttle_t'(hwpf_throttle_i[h]);
@@ -478,23 +511,26 @@ module cva6_hpdcache_wrapper
   );
 
   //  Direct physically-indexed VLSU requester port (1-phase, no VIPT tag stage)
+  //  Supports normal load/store (MEM_BACKEND=0) and single-line CMO invalidate (MEM_BACKEND=1)
   always_comb begin : vlsu_hpdcache_req_comb
     dcache_req_valid[VLSU_INDEX]                  = vlsu_dcache_req_valid_i;
     dcache_req[VLSU_INDEX]                        = '0;
     dcache_req[VLSU_INDEX].addr_offset            = vlsu_dcache_req_paddr_i[HPDcacheCfg.reqOffsetWidth-1:0];
     dcache_req[VLSU_INDEX].addr_tag               = vlsu_dcache_req_paddr_i[HPDcacheCfg.u.paWidth-1:HPDcacheCfg.reqOffsetWidth];
-    dcache_req[VLSU_INDEX].wdata                  = vlsu_dcache_req_wdata_i;
-    dcache_req[VLSU_INDEX].op                     = vlsu_dcache_req_we_i
-                                                    ? hpdcache_pkg::HPDCACHE_REQ_STORE
-                                                    : hpdcache_pkg::HPDCACHE_REQ_LOAD;
-    dcache_req[VLSU_INDEX].be                     = vlsu_dcache_req_be_i;
-    dcache_req[VLSU_INDEX].size                   = vlsu_dcache_req_size_i;
+    dcache_req[VLSU_INDEX].wdata                  = vlsu_dcache_req_inval_i ? '0 : vlsu_dcache_req_wdata_i;
+    dcache_req[VLSU_INDEX].op                     = vlsu_dcache_req_inval_i
+                                                    ? hpdcache_pkg::HPDCACHE_REQ_CMO_INVAL_NLINE
+                                                    : (vlsu_dcache_req_we_i
+                                                       ? hpdcache_pkg::HPDCACHE_REQ_STORE
+                                                       : hpdcache_pkg::HPDCACHE_REQ_LOAD);
+    dcache_req[VLSU_INDEX].be                     = vlsu_dcache_req_inval_i ? '0 : vlsu_dcache_req_be_i;
+    dcache_req[VLSU_INDEX].size                   = vlsu_dcache_req_inval_i ? 3'd0 : vlsu_dcache_req_size_i;
     dcache_req[VLSU_INDEX].sid                    = hpdcache_req_sid_t'(VLSU_INDEX);
     dcache_req[VLSU_INDEX].tid                    = vlsu_dcache_req_tid_i;
     dcache_req[VLSU_INDEX].need_rsp               = 1'b1;
     dcache_req[VLSU_INDEX].phys_indexed           = 1'b1;
-    dcache_req[VLSU_INDEX].pma.uncacheable        = ~vlsu_dcache_req_cacheable_i;
-    dcache_req[VLSU_INDEX].pma.bufferable         = vlsu_dcache_req_bufferable_i;
+    dcache_req[VLSU_INDEX].pma.uncacheable        = vlsu_dcache_req_inval_i ? 1'b0 : ~vlsu_dcache_req_cacheable_i;
+    dcache_req[VLSU_INDEX].pma.bufferable         = vlsu_dcache_req_inval_i ? 1'b0 : vlsu_dcache_req_bufferable_i;
     dcache_req[VLSU_INDEX].pma.io                 = 1'b0;
     dcache_req[VLSU_INDEX].pma.wr_policy_hint     = hpdcache_pkg::HPDCACHE_WR_POLICY_AUTO;
     dcache_req_abort[VLSU_INDEX]                  = 1'b0;

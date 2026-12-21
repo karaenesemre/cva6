@@ -110,7 +110,13 @@ package cva6_config_pkg;
       IcacheByteSize: unsigned'(16384),
       IcacheSetAssoc: unsigned'(4),
       IcacheLineWidth: unsigned'(128),
+`ifdef VLSU_MEM_BACKEND_VL1D
+      CacheWritePolicy: config_pkg::CACHE_WT,
+`elsif VLSU_HPDCACHE_WT
+      CacheWritePolicy: config_pkg::CACHE_WT,
+`else
       CacheWritePolicy: config_pkg::CACHE_WB,
+`endif
       DcacheByteSize: unsigned'(32768),
       DcacheSetAssoc: unsigned'(8),
       DcacheLineWidth: unsigned'(128),

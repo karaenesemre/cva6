@@ -90,6 +90,10 @@ module load_unit
 
     // Presence of non-idempotent operations in the D$ write buffer - CACHES
     input logic dcache_wbuffer_not_ni_i,
+    // Private vL1D store ordering stall & immediate WCB drain hint (Option-A coherence)
+    input  logic vlsu_st_committed_busy_i,
+    input  logic vlsu_st_spec_busy_i,
+    output logic host_ld_waiting_vlsu_o,
     //Trigger module
     input logic sdtrig_load_cancel_i,
     input logic [CVA6Cfg.XLEN-1:0] sdtrig_load_action_i
@@ -345,6 +349,15 @@ module load_unit
   assign data_rvalid = ypb_load_rsp_i.rvalid && !ldbuf_flushed_q[ldbuf_rindex];
   assign data_req = (CVA6Cfg.TwoPhaseReq ? ldbuf_w_q && !ex_s1 && !sdtrig_kill_s1 : ldbuf_w);
 
+  // Deadlock-free VLSU store ordering stall (MEM_BACKEND=1):
+  //   - Committed VLSU stores / WCB / AXI AW/W/B / CMO_INVAL block ALL scalar loads.
+  //   - Speculative (uncommitted) VLSU stores block scalar loads EXCEPT the head-of-ROB
+  //     load (which is strictly older than any uncommitted VLSU store -> 0 deadlock).
+  logic vlsu_ld_stall;
+  assign vlsu_ld_stall = vlsu_st_committed_busy_i
+                      || (vlsu_st_spec_busy_i && (commit_tran_id_i != lsu_ctrl_i.trans_id));
+  assign host_ld_waiting_vlsu_o = valid_i && vlsu_ld_stall;
+
   always_comb begin : p_fsm_common
     // default assignment
     ypb_load_req_o.vreq = '0;
@@ -363,7 +376,7 @@ module load_unit
     // REQUEST
     if (valid_i) begin
       translation_req_o = 1'b1;
-      if (!page_offset_matches_i) begin
+      if (!page_offset_matches_i && !vlsu_ld_stall) begin
         ypb_load_req_o.vreq = !stall_translation && !stall_ni_mem;
         if (!CVA6Cfg.TwoPhaseReq || ypb_load_rsp_i.vgnt) begin
           if (stall_translation || stall_ni_mem || stall_ypb || ldbuf_full || flush_i || sdtrig_load_cancel_i ||

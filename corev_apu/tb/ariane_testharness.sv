@@ -38,7 +38,12 @@ module ariane_testharness #(
   parameter int unsigned WATCHDOG_CYCLES      = 3,
   parameter int unsigned AW_WATCHDOG_CYCLES   = 18,
   parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
-  parameter int unsigned VLSU_COALESCE_WAIT   = 4
+  parameter int unsigned VLSU_COALESCE_WAIT   = 4,
+`ifdef VLSU_MEM_BACKEND_VL1D
+  parameter bit          VLSU_MEM_BACKEND     = 1'b1
+`else
+  parameter bit          VLSU_MEM_BACKEND     = 1'b0
+`endif
 ) (
   input  logic                           clk_i,
   input  logic                           rtc_i,
@@ -654,7 +659,8 @@ module ariane_testharness #(
     .noc_req_t            ( ariane_axi::req_t    ),
     .noc_resp_t           ( ariane_axi::resp_t   ),
     .ENABLE_VLSU_COALESCE ( ENABLE_VLSU_COALESCE ),
-    .VLSU_COALESCE_WAIT   ( VLSU_COALESCE_WAIT   )
+    .VLSU_COALESCE_WAIT   ( VLSU_COALESCE_WAIT   ),
+    .VLSU_MEM_BACKEND     ( VLSU_MEM_BACKEND     )
   ) i_ariane (
     .clk_i                ( clk_i               ),
     .rst_ni               ( ndmreset_n          ),
@@ -682,7 +688,7 @@ module ariane_testharness #(
   logic [63:0] axi_merger_merged_aw_cnt;
 
   axi_burst_merger #(
-    .ENABLE_COALESCE        ( ENABLE_COALESCE    ),
+    .ENABLE_COALESCE        ( VLSU_MEM_BACKEND ? 1'b0 : ENABLE_COALESCE ),
     .WATCHDOG_CYCLES        ( WATCHDOG_CYCLES    ),
     .AW_WATCHDOG_CYCLES     ( AW_WATCHDOG_CYCLES ),
     .ARID_COALESCE_MASK     ( 6'b10_0000         ),
@@ -965,6 +971,14 @@ module ariane_testharness #(
                  l1d_rd_hits, l1d_rd_misses, l1d_wr_hits, l1d_wr_misses,
                  l1d_rd_hits + l1d_wr_hits, l1d_rd_misses + l1d_wr_misses,
                  vlsu_l1d_rd_hits, vlsu_l1d_rd_misses, vlsu_l1d_wr_hits, vlsu_l1d_wr_misses);
+        if (VLSU_MEM_BACKEND) begin
+          $display("[vl1d_perf] rd_hit=%0d rd_miss=%0d rd_merge=%0d snoop_inval=%0d mshr_poison=%0d wcb_flush=%0d host_inval=%0d mst_ar=%0d mst_aw=%0d scalar_rd_hit=%0d scalar_rd_miss=%0d",
+                   i_ariane.vl1d_rd_hit, i_ariane.vl1d_rd_miss, i_ariane.vl1d_rd_merge,
+                   i_ariane.vl1d_snoop_inval, i_ariane.vl1d_mshr_poison,
+                   i_ariane.vl1d_wcb_flush, i_ariane.vl1d_host_inval,
+                   axi_merger_mst_ar_cnt, axi_merger_mst_aw_cnt,
+                   l1d_rd_hits - vlsu_l1d_rd_hits, l1d_rd_misses - vlsu_l1d_rd_misses);
+        end
       end
     end
   endgenerate

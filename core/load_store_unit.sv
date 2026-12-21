@@ -161,6 +161,10 @@ module load_store_unit
     input logic dcache_wbuffer_empty_i,
     // TO_BE_COMPLETED - TO_BE_COMPLETED
     input logic dcache_wbuffer_not_ni_i,
+    // Private vL1D store ordering stall & immediate WCB drain hint
+    input  logic vlsu_st_committed_busy_i,
+    input  logic vlsu_st_spec_busy_i,
+    output logic host_ld_waiting_vlsu_o,
     // PMP configuration - CSR_REGFILE
     input riscv::pmpcfg_t [avoid_neg(CVA6Cfg.NrPMPEntries-1):0] pmpcfg_i,
     // PMP address - CSR_REGFILE
@@ -521,9 +525,12 @@ module load_store_unit
       .commit_tran_id_i,
       .commit_drop_i,
       // to memory arbiter
-      .ypb_load_req_o       (ypb_load_req_o),
-      .ypb_load_rsp_i       (ypb_load_rsp_i),
+      .ypb_load_req_o          (ypb_load_req_o),
+      .ypb_load_rsp_i          (ypb_load_rsp_i),
       .dcache_wbuffer_not_ni_i,
+      .vlsu_st_committed_busy_i(vlsu_st_committed_busy_i),
+      .vlsu_st_spec_busy_i     (vlsu_st_spec_busy_i),
+      .host_ld_waiting_vlsu_o  (host_ld_waiting_vlsu_o),
       //sdtrig
       .sdtrig_load_cancel_i (sdtrig_load_cancel_i),
       .sdtrig_load_action_i (sdtrig_load_action_i)

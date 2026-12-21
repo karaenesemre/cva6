@@ -855,7 +855,8 @@ module vlsu_vl1d_axi_adapter
           wcb_q[widx].subline_dirty <= (SUBLINES_PER_L'(1) << req_woff[WORD_OFF_W-1:1]);
           wcb_q[widx].idle_cnt      <= 8'd0;
           wcb_q[widx].force_drain   <= 1'b0;
-          wcb_q[widx].word_touched  <= (WORDS_PER_LINE'(1) << req_woff);
+          wcb_q[widx].word_touched  <= (&mem_req_i.be[BE_W-1:0])
+                                       ? (WORDS_PER_LINE'(1) << req_woff) : '0;
           for (int unsigned k = 0; k < WORDS_PER_LINE; k++) begin
             wcb_data_q[widx][k] <= '0;
             wcb_strb_q[widx][k] <= '0;
@@ -865,7 +866,8 @@ module vlsu_vl1d_axi_adapter
         end else begin
           wcb_q[widx].subline_dirty[req_woff[WORD_OFF_W-1:1]] <= 1'b1;
           wcb_q[widx].idle_cnt                                <= 8'd0;
-          wcb_q[widx].word_touched[req_woff]                  <= 1'b1;
+          wcb_q[widx].word_touched[req_woff]                  <=
+              &(wcb_strb_q[widx][req_woff] | mem_req_i.be[BE_W-1:0]);
           for (int unsigned b = 0; b < BE_W; b++) begin
             if (mem_req_i.be[b]) begin
               wcb_data_q[widx][req_woff][b*8 +: 8] <= mem_req_i.wdata[b*8 +: 8];

@@ -151,6 +151,12 @@ module cva6_pipeline
     input logic dcache_wbuffer_empty_i,
     // Write buffer status to know if not non idempotent - EX_STAGE
     input logic dcache_wbuffer_not_ni_i,
+    // Option-A private vL1D coherence & ordering handshake
+    input  logic dcache_store_pipe_busy_i,
+    input  logic vlsu_st_committed_busy_i,
+    input  logic vlsu_st_spec_busy_i,
+    output logic host_ld_waiting_vlsu_o,
+    output logic host_stbuf_empty_o,
     // DCLS
     input dcls_common_modules_data_t dcls_from_common_i,
     output dcls_common_modules_ctrl_t dcls_to_common_o
@@ -1014,6 +1020,9 @@ CVA6Cfg.NrCommitPorts
 
       .dcache_wbuffer_empty_i       (dcache_wbuffer_empty_i),
       .dcache_wbuffer_not_ni_i      (dcache_wbuffer_not_ni_i),
+      .vlsu_st_committed_busy_i     (vlsu_st_committed_busy_i),
+      .vlsu_st_spec_busy_i          (vlsu_st_spec_busy_i),
+      .host_ld_waiting_vlsu_o       (host_ld_waiting_vlsu_o),
       // PMP
       .pmpcfg_i                     (pmpcfg),
       .pmpaddr_i                    (pmpaddr),
@@ -1041,6 +1050,11 @@ CVA6Cfg.NrCommitPorts
   // we have to make sure that the whole write buffer path is empty before
   // used e.g. for fence instructions.
   assign no_st_pending_commit = no_st_pending_ex & dcache_wbuffer_empty_i;
+  // Glitch-free host store-buffer empty for private vL1D (closes the 1-2 cycle
+  // handoff window between LSU store_buffer grant and HPDCache wbuf allocation,
+  // while never stalling on younger uncommitted speculative scalar stores).
+  assign host_stbuf_empty_o = no_st_pending_ex && !lsu_commit_commit_ex &&
+                              dcache_wbuffer_empty_i && !dcache_store_pipe_busy_i;
 
   commit_stage #(
       .CVA6Cfg(CVA6Cfg),

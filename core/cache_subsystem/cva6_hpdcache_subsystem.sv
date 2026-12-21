@@ -124,6 +124,7 @@ module cva6_hpdcache_subsystem
     input  logic                             vlsu_dcache_req_valid_i,
     output logic                             vlsu_dcache_req_ready_o,
     input  logic                             vlsu_dcache_req_we_i,
+    input  logic                             vlsu_dcache_req_inval_i,
     input  logic [CVA6Cfg.PLEN-1:0]          vlsu_dcache_req_paddr_i,
     input  logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_req_tid_i,
     input  logic [2:0]                       vlsu_dcache_req_size_i,
@@ -136,6 +137,10 @@ module cva6_hpdcache_subsystem
     output logic [CVA6Cfg.DcacheIdWidth-1:0] vlsu_dcache_rsp_tid_o,
     output logic                             vlsu_dcache_rsp_error_o,
     output logic                             vlsu_dcache_rsp_aborted_o,
+    // Option-A private vL1D coherence sideband
+    output logic                             dcache_snoop_st_valid_o,
+    output logic [CVA6Cfg.PLEN-1:0]          dcache_snoop_st_paddr_o,
+    output logic                             dcache_store_pipe_busy_o,
 
     // Write buffer status to know if empty - EX_STAGE
     output logic wbuffer_empty_o,
@@ -497,6 +502,7 @@ module cva6_hpdcache_subsystem
       .vlsu_dcache_req_valid_i(vlsu_dcache_req_valid_i),
       .vlsu_dcache_req_ready_o(vlsu_dcache_req_ready_o),
       .vlsu_dcache_req_we_i(vlsu_dcache_req_we_i),
+      .vlsu_dcache_req_inval_i(vlsu_dcache_req_inval_i),
       .vlsu_dcache_req_paddr_i(vlsu_dcache_req_paddr_i),
       .vlsu_dcache_req_tid_i(vlsu_dcache_req_tid_i),
       .vlsu_dcache_req_size_i(vlsu_dcache_req_size_i),
@@ -509,6 +515,9 @@ module cva6_hpdcache_subsystem
       .vlsu_dcache_rsp_tid_o(vlsu_dcache_rsp_tid_o),
       .vlsu_dcache_rsp_error_o(vlsu_dcache_rsp_error_o),
       .vlsu_dcache_rsp_aborted_o(vlsu_dcache_rsp_aborted_o),
+      .dcache_snoop_st_valid_o(dcache_snoop_st_valid_o),
+      .dcache_snoop_st_paddr_o(dcache_snoop_st_paddr_o),
+      .dcache_store_pipe_busy_o(dcache_store_pipe_busy_o),
       .wbuffer_empty_o(wbuffer_empty_o),
       .wbuffer_not_ni_o(wbuffer_not_ni_o),
       .hwpf_base_set_i(hwpf_base_set_i),

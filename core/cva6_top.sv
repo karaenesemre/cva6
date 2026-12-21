@@ -184,6 +184,7 @@ module cva6_top
         .vlsu_dcache_req_valid_i(1'b0),
         .vlsu_dcache_req_ready_o(),
         .vlsu_dcache_req_we_i(1'b0),
+        .vlsu_dcache_req_inval_i(1'b0),
         .vlsu_dcache_req_paddr_i('0),
         .vlsu_dcache_req_tid_i('0),
         .vlsu_dcache_req_size_i('0),
@@ -196,6 +197,12 @@ module cva6_top
         .vlsu_dcache_rsp_tid_o(),
         .vlsu_dcache_rsp_error_o(),
         .vlsu_dcache_rsp_aborted_o(),
+        .dcache_snoop_st_valid_o(),
+        .dcache_snoop_st_paddr_o(),
+        .host_stbuf_empty_o(),
+        .vlsu_st_committed_busy_i(1'b0),
+        .vlsu_st_spec_busy_i(1'b0),
+        .host_ld_waiting_vlsu_o(),
         .dcls_from_common_i(common_to_main),
         .dcls_to_common_o(common_from_main)
     );
@@ -224,6 +231,7 @@ module cva6_top
         .vlsu_dcache_req_valid_i(1'b0),
         .vlsu_dcache_req_ready_o(),
         .vlsu_dcache_req_we_i(1'b0),
+        .vlsu_dcache_req_inval_i(1'b0),
         .vlsu_dcache_req_paddr_i('0),
         .vlsu_dcache_req_tid_i('0),
         .vlsu_dcache_req_size_i('0),
@@ -236,6 +244,12 @@ module cva6_top
         .vlsu_dcache_rsp_tid_o(),
         .vlsu_dcache_rsp_error_o(),
         .vlsu_dcache_rsp_aborted_o(),
+        .dcache_snoop_st_valid_o(),
+        .dcache_snoop_st_paddr_o(),
+        .host_stbuf_empty_o(),
+        .vlsu_st_committed_busy_i(1'b0),
+        .vlsu_st_spec_busy_i(1'b0),
+        .host_ld_waiting_vlsu_o(),
         .dcls_from_common_i(common_to_shadow),
         .dcls_to_common_o(common_from_shadow)
     );
@@ -262,6 +276,7 @@ module cva6_top
         .vlsu_dcache_req_valid_i(1'b0),
         .vlsu_dcache_req_ready_o(),
         .vlsu_dcache_req_we_i(1'b0),
+        .vlsu_dcache_req_inval_i(1'b0),
         .vlsu_dcache_req_paddr_i('0),
         .vlsu_dcache_req_tid_i('0),
         .vlsu_dcache_req_size_i('0),
@@ -274,6 +289,12 @@ module cva6_top
         .vlsu_dcache_rsp_tid_o(),
         .vlsu_dcache_rsp_error_o(),
         .vlsu_dcache_rsp_aborted_o(),
+        .dcache_snoop_st_valid_o(),
+        .dcache_snoop_st_paddr_o(),
+        .host_stbuf_empty_o(),
+        .vlsu_st_committed_busy_i(1'b0),
+        .vlsu_st_spec_busy_i(1'b0),
+        .host_ld_waiting_vlsu_o(),
         .dcls_from_common_i('0),
         .dcls_to_common_o()
     );
