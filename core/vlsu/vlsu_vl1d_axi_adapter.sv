@@ -149,12 +149,31 @@ module vlsu_vl1d_axi_adapter
 
   // ---------------------------------------------------------------------------
   // 1. Read-Only Private vL1D Tag, Data & PLRU Arrays
+  //    Vivado OOC synthesis note:
+  //      - data_ram (16 KiB = 256 x 512b) uses a dedicated reset-free SDP BRAM
+  //        template (* ram_style = "block" *) -> infers 8 x RAMB36E1 instead of
+  //        131,072 FFs.
+  //      - tag_ram (64 x 44b per way) uses dedicated reset-free 1D distributed
+  //        RAM (* ram_style = "distributed" *) -> infers RAM64M instead of 11k FFs.
   // ---------------------------------------------------------------------------
+  localparam int unsigned DATA_RAM_DEPTH = NUM_SETS * VL1D_WAYS;      // 256
+  localparam int unsigned DATA_RAM_W     = WORDS_PER_LINE * DATA_W;   // 512
+
   logic [NUM_SETS-1:0][VL1D_WAYS-1:0] valid_q;
-  logic [TAG_W-1:0]                   tag_q  [NUM_SETS][VL1D_WAYS];
-  logic [DATA_W-1:0]                  data_q [NUM_SETS][VL1D_WAYS][WORDS_PER_LINE];
   logic [NUM_SETS-1:0][2:0]           plru_q;   // 3-bit tree-PLRU (4-way)
   logic [NUM_SETS-1:0][WAY_W-1:0]     rr_way_q; // fallback for non-4-way configs
+
+  // Combinational install controls (computed in section 6D, consumed by BRAM/LUTRAM)
+  logic                  vl1d_install_en;
+  logic [SET_W-1:0]      vl1d_install_set;
+  logic [WAY_W-1:0]      vl1d_install_way;
+  logic [TAG_W-1:0]      vl1d_install_tag;
+  logic [DATA_RAM_W-1:0] vl1d_install_line;
+
+  (* ram_style = "block" *)
+  logic [DATA_RAM_W-1:0] data_ram [0:DATA_RAM_DEPTH-1];
+  logic [DATA_RAM_W-1:0] hit_line_q;
+  logic [WORD_OFF_W-1:0] hit_woff_q;
 
   function automatic logic [WAY_W-1:0] plru_victim(
       input logic [2:0]       bits,
@@ -268,9 +287,9 @@ module vlsu_vl1d_axi_adapter
   // ---------------------------------------------------------------------------
   // 4. Response FIFOs & Deduplicated 16 B Host Invalidation Queue
   // ---------------------------------------------------------------------------
-  // 1-cycle cacheable load hit response register
-  logic     hit_rsp_valid_q;
-  mem_rsp_t hit_rsp_q;
+  // 1-cycle cacheable load hit response metadata (rdata comes from BRAM hit_line_q)
+  logic             hit_rsp_valid_q;
+  logic [TID_W-1:0] hit_rsp_tid_q;
 
   // Posted cacheable store response FIFO (returns TID immediately on WCB accept)
   logic [ST_RSP_DEPTH-1:0][TID_W-1:0] st_rsp_fifo_q;
@@ -338,6 +357,21 @@ module vlsu_vl1d_axi_adapter
   assign unused_subline_bits = &{1'b0, snoop_inval_addr_i[BYTE_OFF_W-1:0], mem_req_i.bufferable};
   /* verilator lint_on UNUSEDSIGNAL */
 
+  // Per-way 1D distributed tag RAM (2 async read ports, 1 reset-free sync write port)
+  logic [TAG_W-1:0] req_way_tag   [VL1D_WAYS];
+  logic [TAG_W-1:0] snoop_way_tag [VL1D_WAYS];
+  for (genvar w = 0; w < VL1D_WAYS; w++) begin : gen_tag_way
+    (* ram_style = "distributed" *)
+    logic [TAG_W-1:0] tag_ram [0:NUM_SETS-1];
+    always_ff @(posedge clk_i) begin
+      if (vl1d_install_en && (vl1d_install_way == WAY_W'(w))) begin
+        tag_ram[vl1d_install_set] <= vl1d_install_tag;
+      end
+    end
+    assign req_way_tag[w]   = tag_ram[req_set];
+    assign snoop_way_tag[w] = tag_ram[snoop_set];
+  end
+
   // vL1D tag lookup for incoming request
   logic               vl1d_hit;
   logic [WAY_W-1:0]   vl1d_hit_way;
@@ -345,7 +379,7 @@ module vlsu_vl1d_axi_adapter
     vl1d_hit     = 1'b0;
     vl1d_hit_way = '0;
     for (int unsigned w = 0; w < VL1D_WAYS; w++) begin
-      if (valid_q[req_set][w] && (tag_q[req_set][w] == req_tag)) begin
+      if (valid_q[req_set][w] && (req_way_tag[w] == req_tag)) begin
         vl1d_hit     = 1'b1;
         vl1d_hit_way = WAY_W'(w);
       end
@@ -359,7 +393,7 @@ module vlsu_vl1d_axi_adapter
     snoop_vl1d_hit = 1'b0;
     snoop_vl1d_way = '0;
     for (int unsigned w = 0; w < VL1D_WAYS; w++) begin
-      if (valid_q[snoop_set][w] && (tag_q[snoop_set][w] == snoop_tag)) begin
+      if (valid_q[snoop_set][w] && (snoop_way_tag[w] == snoop_tag)) begin
         snoop_vl1d_hit = 1'b1;
         snoop_vl1d_way = WAY_W'(w);
       end
@@ -385,7 +419,7 @@ module vlsu_vl1d_axi_adapter
           mshr_free_idx = MSHR_IDX_W'(m);
         end
       end else if (!mshr_q[m].is_uncached && (mshr_q[m].line_addr == req_line)) begin
-        if ((mshr_q[m].state inside {MSHR_SEND_AR, MSHR_REFILL}) &&
+        if (((mshr_q[m].state == MSHR_SEND_AR) || (mshr_q[m].state == MSHR_REFILL)) &&
             !mshr_q[m].poisoned &&
             !(snoop_inval_valid_i && (snoop_line == req_line))) begin
           mshr_merge_hit = 1'b1;
@@ -449,7 +483,7 @@ module vlsu_vl1d_axi_adapter
   logic uc_st_line_hit;
   logic uc_st_busy;
   assign uc_st_busy     = (uc_st_state_q != UC_ST_IDLE);
-  assign uc_st_line_hit = (uc_st_state_q inside {UC_ST_SEND_AWW, UC_ST_WAIT_B}) &&
+  assign uc_st_line_hit = ((uc_st_state_q == UC_ST_SEND_AWW) || (uc_st_state_q == UC_ST_WAIT_B)) &&
                           (uc_st_addr_q[ADDR_W-1:BYTE_OFF_W] == req_line);
 
   // Same-cycle snoop collision with incoming request
@@ -583,7 +617,10 @@ module vlsu_vl1d_axi_adapter
       mem_rsp_o.error   = 1'b0;
       mem_rsp_o.aborted = 1'b0;
     end else if (rsp_sel_hit) begin
-      mem_rsp_o = hit_rsp_q;
+      mem_rsp_o.tid     = VLSU_TID_W'(hit_rsp_tid_q);
+      mem_rsp_o.rdata   = VLSU_DATA_W'(hit_line_q[hit_woff_q * DATA_W +: DATA_W]);
+      mem_rsp_o.error   = 1'b0;
+      mem_rsp_o.aborted = 1'b0;
     end
   end
 
@@ -702,13 +739,90 @@ module vlsu_vl1d_axi_adapter
   end
 
   // ---------------------------------------------------------------------------
-  // 8. Main Sequential State Updates
+  // 7B. Combinational vL1D Refill Install Decode + Dedicated SDP BRAM Process
   // ---------------------------------------------------------------------------
-  always_ff @(posedge clk_i or negedge rst_ni) begin
+  always_comb begin
+    automatic logic [MSHR_IDX_W-1:0]     rid            = axi_rid_i[MSHR_IDX_W-1:0];
+    automatic logic [WORD_OFF_W-1:0]     beat           = mshr_q[rid].beat_cnt;
+    automatic logic                      berr           = (axi_rresp_i != 2'b00);
+    automatic logic [WORDS_PER_LINE-1:0] nxt_err        = mshr_q[rid].err_mask | (berr ? (WORDS_PER_LINE'(1) << beat) : '0);
+    automatic logic                      same_cyc_snoop = snoop_inval_valid_i && (snoop_line == mshr_q[rid].line_addr);
+    automatic logic                      same_cyc_store = (store_wcb_fire || store_uc_fire) && (req_line == mshr_q[rid].line_addr);
+    automatic logic                      eff_poisoned   = mshr_q[rid].poisoned || same_cyc_snoop || same_cyc_store;
+    automatic logic                      any_beat_err   = (nxt_err != '0);
+    automatic logic                      has_inv        = 1'b0;
+    automatic logic [WAY_W-1:0]          tgt_way        = '0;
+    automatic logic [SET_W-1:0]          iset           = mshr_q[rid].line_addr[SET_W-1:0];
+
+    vl1d_install_en   = 1'b0;
+    vl1d_install_set  = iset;
+    vl1d_install_way  = '0;
+    vl1d_install_tag  = mshr_q[rid].line_addr[SET_W +: TAG_W];
+    vl1d_install_line = '0;
+
+    for (int unsigned k = 0; k < WORDS_PER_LINE; k++) begin
+      vl1d_install_line[k * DATA_W +: DATA_W] =
+          (WORD_OFF_W'(k) == beat) ? axi_rdata_i : mshr_data_q[rid][k];
+    end
+
+    for (int unsigned w = 0; w < VL1D_WAYS; w++) begin
+      if (!has_inv && !valid_q[iset][w]) begin
+        has_inv = 1'b1;
+        tgt_way = WAY_W'(w);
+      end
+    end
+    if (!has_inv) begin
+      tgt_way = plru_victim(plru_q[iset], rr_way_q[iset]);
+    end
+    vl1d_install_way = tgt_way;
+
+    if (axi_rvalid_i && axi_rready_o && axi_rlast_i &&
+        (axi_rid_i < AXI_ID_W'(MSHR_DEPTH)) &&
+        !mshr_q[rid].is_uncached && !eff_poisoned && !any_beat_err) begin
+      vl1d_install_en = 1'b1;
+    end
+  end
+
+  // Reset-free Simple Dual-Port BRAM (READ_FIRST preserves exact Verilog NBA semantics)
+  always_ff @(posedge clk_i) begin
+    if (load_hit_fire) begin
+      hit_line_q <= data_ram[{req_set, vl1d_hit_way}];
+    end
+    if (vl1d_install_en) begin
+      data_ram[{vl1d_install_set, vl1d_install_way}] <= vl1d_install_line;
+    end
+  end
+
+  // Synchronous-reset vL1D valid/replacement arrays (eliminates Vivado REQP-1839/1840
+  // async-control DRC warnings on RAMB36E1 address/enable pins)
+  always_ff @(posedge clk_i) begin
     if (!rst_ni) begin
-      valid_q              <= '0;
-      plru_q               <= '0;
-      rr_way_q             <= '0;
+      valid_q  <= '0;
+      plru_q   <= '0;
+      rr_way_q <= '0;
+    end else begin
+      if (load_hit_fire) begin
+        plru_q[req_set] <= plru_update(plru_q[req_set], vl1d_hit_way);
+      end
+      if ((store_wcb_fire || store_uc_fire) && vl1d_hit) begin
+        valid_q[req_set][vl1d_hit_way] <= 1'b0;
+      end
+      if (snoop_inval_valid_i && snoop_vl1d_hit) begin
+        valid_q[snoop_set][snoop_vl1d_way] <= 1'b0;
+      end
+      if (vl1d_install_en) begin
+        valid_q[vl1d_install_set][vl1d_install_way] <= 1'b1;
+        plru_q[vl1d_install_set]   <= plru_update(plru_q[vl1d_install_set], vl1d_install_way);
+        rr_way_q[vl1d_install_set] <= rr_way_q[vl1d_install_set] + WAY_W'(1);
+      end
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // 8. Main Sequential State Updates (synchronous reset for Vivado BRAM DRC cleanliness)
+  // ---------------------------------------------------------------------------
+  always_ff @(posedge clk_i) begin
+    if (!rst_ni) begin
       for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin
         mshr_q[m] <= '0;
       end
@@ -733,7 +847,8 @@ module vlsu_vl1d_axi_adapter
       wr_w_done_q          <= 1'b0;
       wr_beat_cnt_q        <= '0;
       hit_rsp_valid_q      <= 1'b0;
-      hit_rsp_q            <= '0;
+      hit_rsp_tid_q        <= '0;
+      hit_woff_q           <= '0;
       st_rsp_wptr_q        <= '0;
       st_rsp_rptr_q        <= '0;
       st_rsp_cnt_q         <= '0;
@@ -797,12 +912,8 @@ module vlsu_vl1d_axi_adapter
       // -----------------------------------------------------------------------
       if (load_hit_fire) begin
         hit_rsp_valid_q   <= 1'b1;
-        hit_rsp_q         <= '0;
-        hit_rsp_q.tid     <= VLSU_TID_W'(req_tid);
-        hit_rsp_q.rdata   <= VLSU_DATA_W'(data_q[req_set][vl1d_hit_way][req_woff]);
-        hit_rsp_q.error   <= 1'b0;
-        hit_rsp_q.aborted <= 1'b0;
-        plru_q[req_set]   <= plru_update(plru_q[req_set], vl1d_hit_way);
+        hit_rsp_tid_q     <= req_tid;
+        hit_woff_q        <= req_woff;
         cnt_rd_hit_q      <= cnt_rd_hit_q + 64'd1;
       end else if (load_merge_fire) begin
         mshr_q[mshr_merge_idx].waiter_mask[req_tid] <= 1'b1;
@@ -832,13 +943,10 @@ module vlsu_vl1d_axi_adapter
         end
       end
 
-      // Store acceptance: self-invalidate vL1D + poison matching in-flight MSHR
+      // Store acceptance: poison matching in-flight MSHR (vL1D self-inval in sync-reset block)
       if (store_wcb_fire || store_uc_fire) begin
-        if (vl1d_hit) begin
-          valid_q[req_set][vl1d_hit_way] <= 1'b0;
-        end
         for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin
-          if ((mshr_q[m].state inside {MSHR_SEND_AR, MSHR_REFILL}) &&
+          if (((mshr_q[m].state == MSHR_SEND_AR) || (mshr_q[m].state == MSHR_REFILL)) &&
               !mshr_q[m].is_uncached && (mshr_q[m].line_addr == req_line) && !mshr_q[m].poisoned) begin
             mshr_q[m].poisoned <= 1'b1;
             cnt_mshr_poison_q  <= cnt_mshr_poison_q + 64'd1;
@@ -907,15 +1015,14 @@ module vlsu_vl1d_axi_adapter
       end
 
       // -----------------------------------------------------------------------
-      // C. Scalar Snoop Invalidation (Non-Stalling: Clears vL1D + Poisons MSHR)
+      // C. Scalar Snoop Invalidation (Non-Stalling: Poisons MSHR; vL1D clear in sync-reset block)
       // -----------------------------------------------------------------------
       if (snoop_inval_valid_i) begin
         if (snoop_vl1d_hit) begin
-          valid_q[snoop_set][snoop_vl1d_way] <= 1'b0;
-          cnt_snoop_inval_q                  <= cnt_snoop_inval_q + 64'd1;
+          cnt_snoop_inval_q <= cnt_snoop_inval_q + 64'd1;
         end
         for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin
-          if ((mshr_q[m].state inside {MSHR_SEND_AR, MSHR_REFILL}) &&
+          if (((mshr_q[m].state == MSHR_SEND_AR) || (mshr_q[m].state == MSHR_REFILL)) &&
               !mshr_q[m].is_uncached && (mshr_q[m].line_addr == snoop_line) && !mshr_q[m].poisoned) begin
             mshr_q[m].poisoned <= 1'b1;
             cnt_mshr_poison_q  <= cnt_mshr_poison_q + 64'd1;
@@ -948,38 +1055,7 @@ module vlsu_vl1d_axi_adapter
         mshr_q[rid].beat_cnt   <= beat + WORD_OFF_W'(1);
 
         if (axi_rlast_i) begin
-          automatic logic same_cyc_snoop = snoop_inval_valid_i && (snoop_line == mshr_q[rid].line_addr);
-          automatic logic same_cyc_store = (store_wcb_fire || store_uc_fire) && (req_line == mshr_q[rid].line_addr);
-          automatic logic eff_poisoned   = mshr_q[rid].poisoned || same_cyc_snoop || same_cyc_store;
-          automatic logic any_beat_err   = (nxt_err != '0);
-
           mshr_q[rid].state <= MSHR_DRAIN_RSP;
-
-          // Install into vL1D ONLY if cacheable, unpoisoned, and zero beat errors
-          if (!mshr_q[rid].is_uncached && !eff_poisoned && !any_beat_err) begin
-            automatic logic [SET_W-1:0] iset = mshr_q[rid].line_addr[SET_W-1:0];
-            automatic logic [TAG_W-1:0] itag = mshr_q[rid].line_addr[SET_W +: TAG_W];
-            automatic logic             has_inv = 1'b0;
-            automatic logic [WAY_W-1:0] tgt_way = '0;
-
-            for (int unsigned w = 0; w < VL1D_WAYS; w++) begin
-              if (!has_inv && !valid_q[iset][w]) begin
-                has_inv = 1'b1;
-                tgt_way = WAY_W'(w);
-              end
-            end
-            if (!has_inv) begin
-              tgt_way = plru_victim(plru_q[iset], rr_way_q[iset]);
-            end
-
-            valid_q[iset][tgt_way] <= 1'b1;
-            tag_q[iset][tgt_way]   <= itag;
-            for (int unsigned k = 0; k < WORDS_PER_LINE; k++) begin
-              data_q[iset][tgt_way][k] <= (WORD_OFF_W'(k) == beat) ? axi_rdata_i : mshr_data_q[rid][k];
-            end
-            plru_q[iset]   <= plru_update(plru_q[iset], tgt_way);
-            rr_way_q[iset] <= rr_way_q[iset] + WAY_W'(1);
-          end
         end
       end
 

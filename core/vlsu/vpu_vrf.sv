@@ -5,13 +5,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
 // You may obtain a copy of the License at https://solderpad.org/licenses/
 //
-// Description: Shared 32 x 512-bit (v0..v31) Vector Register File (Phase 2D)
-//              - Byte-granular scatter write ports for VLSU EARTH fan-out
-//                (up to VLSU_WR_PORTS concurrent 1..8 B aligned/unaligned writes).
-//              - Sequencer byte-enable write port (vmv.s.x / legacy zeroing) &
-//                read port (vmv.x.s / legacy VEXT).
-//              - VLSU read ports (store data + indexed offsets) & dedicated v0 mask port.
-//              - Future VALU read/write port hooks cleanly exposed.
+// Description: Shared 32 x 512-bit (v0..v31) Vector Register File (Vivado OOC Sandbox)
+//              Refactored into 32 independent 512-bit register instances (generate per
+//              vreg) with shared pre-aligned 64-byte scatter masks/data so Vivado never
+//              triggers 3D-RAM inference ([Synth 8-11357] hang) while preserving exact
+//              cycle-for-cycle behavior and port priority (VLSU 0..N-1 < seq < valu).
 
 module vpu_vrf
   import vpu_pkg::*;
@@ -34,7 +32,7 @@ module vpu_vrf
     input  logic [VLENB-1:0]                seq_wr_be_i,
     input  logic [VLEN-1:0]                 seq_wr_data_i,
 
-    // Future VALU write port (byte-granular)
+    // VALU write port (byte-granular)
     input  logic                            valu_wr_en_i,
     input  logic [4:0]                      valu_wr_vreg_i,
     input  logic [VLENB-1:0]                valu_wr_be_i,
@@ -64,44 +62,71 @@ module vpu_vrf
     output logic [VLEN-1:0]                 v0_mask_o
 );
 
-  // 32 x 64 bytes = 32 x 512-bit VRF storage
-  logic [NUM_VREGS-1:0][VLENB-1:0][7:0] vrf_q;
+  // ---------------------------------------------------------------------------
+  // Pre-align each VLSU scatter port ONCE onto a 64-byte / 512-bit canvas
+  // (avoids 32x replication of dynamic boff byte-shifters and eliminates 3D-RAM)
+  // ---------------------------------------------------------------------------
+  logic [N_VLSU_WR-1:0][VLENB-1:0] vlsu_be64;
+  logic [N_VLSU_WR-1:0][VLEN-1:0]  vlsu_data64;
 
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      for (int r = 0; r < NUM_VREGS; r++) begin
-        vrf_q[r] <= '0;
-      end
-    end else begin
-      // 1) VLSU scatter write ports (byte-granular EARTH fan-out)
+  always_comb begin
+    for (int w = 0; w < N_VLSU_WR; w++) begin
+      vlsu_be64[w]   = {{(VLENB-8){1'b0}}, vlsu_wr_be_i[w]} << vlsu_wr_boff_i[w];
+      vlsu_data64[w] = {{(VLEN-64){1'b0}}, vlsu_wr_data_i[w]} << ({3'd0, vlsu_wr_boff_i[w]} * 9'd8);
+    end
+  end
+
+  // Combinational wire view of all 32 independent 512-bit vector registers
+  // (NOT a 3D flopped RAM array -> zero Vivado [Synth 8-11357] RAM inference hang)
+  logic [NUM_VREGS-1:0][VLEN-1:0] vrf_q;
+
+  for (genvar r = 0; r < NUM_VREGS; r++) begin : gen_vreg
+    (* ram_style = "registers" *)
+    logic [VLEN-1:0] vrf_r_q;
+    logic [VLEN-1:0] vrf_r_d;
+
+    always_comb begin
+      vrf_r_d = vrf_r_q;
+
+      // 1) VLSU scatter write ports (higher port index wins on same-byte collision)
       for (int w = 0; w < N_VLSU_WR; w++) begin
-        if (vlsu_wr_en_i[w]) begin
-          for (int b = 0; b < 8; b++) begin
-            if (vlsu_wr_be_i[w][b] && ({1'b0, vlsu_wr_boff_i[w]} + 7'(b) < 7'(VLENB))) begin
-              vrf_q[vlsu_wr_vreg_i[w]][vlsu_wr_boff_i[w] + 6'(b)] <= vlsu_wr_data_i[w][b*8 +: 8];
+        if (vlsu_wr_en_i[w] && (vlsu_wr_vreg_i[w] == 5'(r))) begin
+          for (int k = 0; k < VLENB; k++) begin
+            if (vlsu_be64[w][k]) begin
+              vrf_r_d[k*8 +: 8] = vlsu_data64[w][k*8 +: 8];
             end
           end
         end
       end
 
-      // 2) Sequencer byte-enable write port (vmv.s.x / legacy zeroing)
-      if (seq_wr_en_i) begin
-        for (int b = 0; b < VLENB; b++) begin
-          if (seq_wr_be_i[b]) begin
-            vrf_q[seq_wr_vreg_i][b] <= seq_wr_data_i[b*8 +: 8];
+      // 2) Sequencer byte-enable write port (overrides VLSU, matching original priority)
+      if (seq_wr_en_i && (seq_wr_vreg_i == 5'(r))) begin
+        for (int k = 0; k < VLENB; k++) begin
+          if (seq_wr_be_i[k]) begin
+            vrf_r_d[k*8 +: 8] = seq_wr_data_i[k*8 +: 8];
           end
         end
       end
 
-      // 3) Future VALU byte-enable write port
-      if (valu_wr_en_i) begin
-        for (int b = 0; b < VLENB; b++) begin
-          if (valu_wr_be_i[b]) begin
-            vrf_q[valu_wr_vreg_i][b] <= valu_wr_data_i[b*8 +: 8];
+      // 3) VALU byte-enable write port (highest priority, matching original priority)
+      if (valu_wr_en_i && (valu_wr_vreg_i == 5'(r))) begin
+        for (int k = 0; k < VLENB; k++) begin
+          if (valu_wr_be_i[k]) begin
+            vrf_r_d[k*8 +: 8] = valu_wr_data_i[k*8 +: 8];
           end
         end
       end
     end
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        vrf_r_q <= '0;
+      end else begin
+        vrf_r_q <= vrf_r_d;
+      end
+    end
+
+    assign vrf_q[r] = vrf_r_q;
   end
 
   // Combinational read ports (flattened 512-bit view, byte 0 in [7:0])
