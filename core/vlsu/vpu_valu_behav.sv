@@ -5,14 +5,14 @@
 // SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
 // You may obtain a copy of the License at https://solderpad.org/licenses/
 //
-// Description: Minimal Configurable-Latency Behavioral Integer VALU (Phase 3A)
+// Description: Minimal Configurable-Latency Behavioral Integer VALU (Phase 3A + Phase 4)
 //              - Consumes pre-decoded valu_uop_t micro-ops from vpu_sequencer.
 //              - Supports SEW = 8/16/32/64, LMUL = mf8..m8 (nregs = 1/2/4/8),
 //                v0.t masking (tail & inactive lanes undisturbed), and
 //                configurable latency (VALU_LATENCY cycles + 1 reg/cycle for LMUL>1).
 //              - Operations: vadd.{vv,vx,vi}, vsub.{vv,vx}, vmul.{vv,vx},
 //                vmacc.{vv,vx}, vsrl.{vi,vx}, vsll.{vi,vx}, vand.{vv,vx},
-//                vor.{vv,vx}, vmv.v.{v,x,i}.
+//                vor.{vv,vx}, vmv.v.{v,x,i}, vredsum.vs.
 
 module vpu_valu_behav
   import vpu_pkg::*;
@@ -66,13 +66,15 @@ module vpu_valu_behav
   logic        committed_q;
   logic [2:0]  reg_idx_q;
   logic [7:0]  lat_cnt_q;
+  logic [63:0] red_acc_q;
 
   assign valu_disp_ready_o = (state_q == VALU_IDLE);
   assign valu_busy_o       = (state_q == VALU_EXEC);
 
   // VRF combinational read addresses for current register slice in the LMUL group
+  // For vredsum.vs, vs1 is always a single scalar vector register (no reg_idx_q offset).
   assign vrf_rd0_vreg_o = uop_q.vs2 + {2'b00, reg_idx_q};
-  assign vrf_rd1_vreg_o = uop_q.vs1 + {2'b00, reg_idx_q};
+  assign vrf_rd1_vreg_o = (uop_q.op == VALU_REDSUM) ? uop_q.vs1 : (uop_q.vs1 + {2'b00, reg_idx_q});
   assign vrf_rd2_vreg_o = uop_q.vd  + {2'b00, reg_idx_q};
 
   logic cur_commit_hit;
@@ -87,10 +89,11 @@ module vpu_valu_behav
   assign is_last_reg = ({1'b0, reg_idx_q} + 4'd1 >= uop_q.nregs);
 
   // ---------------------------------------------------------------------------
-  // Combinational 512-bit Lane ALU across SEW = 8 / 16 / 32 / 64
+  // Combinational 512-bit Lane ALU & Balanced Tree Reduction across SEW=8/16/32/64
   // ---------------------------------------------------------------------------
   logic [VLENB-1:0] res_be;
   logic [VLEN-1:0]  res_data;
+  logic [63:0]      red_next;
 
   function automatic logic [63:0] alu_op64(
       input valu_op_e    op,
@@ -122,6 +125,50 @@ module vpu_valu_behav
     endcase
   endfunction
 
+  function automatic logic [7:0] redsum_tree8(input logic [63:0][7:0] v);
+    logic [31:0][7:0] s32;
+    logic [15:0][7:0] s16;
+    logic [7:0][7:0]  s8;
+    logic [3:0][7:0]  s4;
+    logic [1:0][7:0]  s2;
+    for (int k = 0; k < 32; k++) s32[k] = v[2*k]   + v[2*k + 1];
+    for (int k = 0; k < 16; k++) s16[k] = s32[2*k] + s32[2*k + 1];
+    for (int k = 0; k < 8;  k++) s8[k]  = s16[2*k] + s16[2*k + 1];
+    for (int k = 0; k < 4;  k++) s4[k]  = s8[2*k]  + s8[2*k + 1];
+    for (int k = 0; k < 2;  k++) s2[k]  = s4[2*k]  + s4[2*k + 1];
+    return s2[0] + s2[1];
+  endfunction
+
+  function automatic logic [15:0] redsum_tree16(input logic [31:0][15:0] v);
+    logic [15:0][15:0] s16;
+    logic [7:0][15:0]  s8;
+    logic [3:0][15:0]  s4;
+    logic [1:0][15:0]  s2;
+    for (int k = 0; k < 16; k++) s16[k] = v[2*k]   + v[2*k + 1];
+    for (int k = 0; k < 8;  k++) s8[k]  = s16[2*k] + s16[2*k + 1];
+    for (int k = 0; k < 4;  k++) s4[k]  = s8[2*k]  + s8[2*k + 1];
+    for (int k = 0; k < 2;  k++) s2[k]  = s4[2*k]  + s4[2*k + 1];
+    return s2[0] + s2[1];
+  endfunction
+
+  function automatic logic [31:0] redsum_tree32(input logic [15:0][31:0] v);
+    logic [7:0][31:0] s8;
+    logic [3:0][31:0] s4;
+    logic [1:0][31:0] s2;
+    for (int k = 0; k < 8; k++) s8[k] = v[2*k]  + v[2*k + 1];
+    for (int k = 0; k < 4; k++) s4[k] = s8[2*k] + s8[2*k + 1];
+    for (int k = 0; k < 2; k++) s2[k] = s4[2*k] + s4[2*k + 1];
+    return s2[0] + s2[1];
+  endfunction
+
+  function automatic logic [63:0] redsum_tree64(input logic [7:0][63:0] v);
+    logic [3:0][63:0] s4;
+    logic [1:0][63:0] s2;
+    for (int k = 0; k < 4; k++) s4[k] = v[2*k]  + v[2*k + 1];
+    for (int k = 0; k < 2; k++) s2[k] = s4[2*k] + s4[2*k + 1];
+    return s2[0] + s2[1];
+  endfunction
+
   always_comb begin
     automatic logic [63:0]     imm_ext = ((uop_q.op == VALU_SLL) || (uop_q.op == VALU_SRL))
                                        ? {59'd0, uop_q.imm5}
@@ -132,11 +179,80 @@ module vpu_valu_behav
     automatic logic [63:0]     op_b    = 64'd0;
     automatic logic [63:0]     op_c    = 64'd0;
     automatic logic [63:0]     r       = 64'd0;
+    automatic logic [63:0][7:0]  lane8  = '0;
+    automatic logic [31:0][15:0] lane16 = '0;
+    automatic logic [15:0][31:0] lane32 = '0;
+    automatic logic [7:0][63:0]  lane64 = '0;
+    automatic logic [63:0]       red_seed = (reg_idx_q == 3'd0) ? vrf_rd1_data_i[63:0] : red_acc_q;
 
     res_be   = '0;
     res_data = '0;
+    red_next = red_acc_q;
 
-    unique case (uop_q.sew)
+    if (uop_q.op == VALU_REDSUM) begin
+      // RVV 1.0 Section 14.1: vd[0] = vs1[0] + sum_{active i in 0..vl-1} vs2[i]
+      // Balanced binary adder tree per 512-bit slice; accumulated across LMUL slices in red_acc_q.
+      unique case (uop_q.sew)
+        EEW_8: begin
+          for (int k = 0; k < 64; k++) begin
+            elem_i   = {1'b0, reg_idx_q, 6'(k)};
+            active   = (elem_i >= uop_q.vstart) && (elem_i < uop_q.vl) &&
+                       (uop_q.vm || v0_mask_i[elem_i[8:0]]);
+            lane8[k] = active ? vrf_rd0_data_i[k*8 +: 8] : 8'd0;
+          end
+          r              = {56'd0, red_seed[7:0] + redsum_tree8(lane8)};
+          red_next       = r;
+          res_be[0]      = 1'b1;
+          res_data[7:0]  = r[7:0];
+        end
+
+        EEW_16: begin
+          for (int k = 0; k < 32; k++) begin
+            elem_i    = {2'b00, reg_idx_q, 5'(k)};
+            active    = (elem_i >= uop_q.vstart) && (elem_i < uop_q.vl) &&
+                        (uop_q.vm || v0_mask_i[elem_i[8:0]]);
+            lane16[k] = active ? vrf_rd0_data_i[k*16 +: 16] : 16'd0;
+          end
+          r               = {48'd0, red_seed[15:0] + redsum_tree16(lane16)};
+          red_next        = r;
+          res_be[1:0]     = 2'b11;
+          res_data[15:0]  = r[15:0];
+        end
+
+        EEW_32: begin
+          for (int k = 0; k < 16; k++) begin
+            elem_i    = {3'b000, reg_idx_q, 4'(k)};
+            active    = (elem_i >= uop_q.vstart) && (elem_i < uop_q.vl) &&
+                        (uop_q.vm || v0_mask_i[elem_i[8:0]]);
+            lane32[k] = active ? vrf_rd0_data_i[k*32 +: 32] : 32'd0;
+          end
+          r               = {32'd0, red_seed[31:0] + redsum_tree32(lane32)};
+          red_next        = r;
+          res_be[3:0]     = 4'b1111;
+          res_data[31:0]  = r[31:0];
+        end
+
+        EEW_64: begin
+          for (int k = 0; k < 8; k++) begin
+            elem_i    = {4'b0000, reg_idx_q, 3'(k)};
+            active    = (elem_i >= uop_q.vstart) && (elem_i < uop_q.vl) &&
+                        (uop_q.vm || v0_mask_i[elem_i[8:0]]);
+            lane64[k] = active ? vrf_rd0_data_i[k*64 +: 64] : 64'd0;
+          end
+          r               = red_seed + redsum_tree64(lane64);
+          red_next        = r;
+          res_be[7:0]     = 8'hFF;
+          res_data[63:0]  = r;
+        end
+
+        default: begin
+          red_next = 64'd0;
+          res_be   = '0;
+          res_data = '0;
+        end
+      endcase
+    end else begin
+      unique case (uop_q.sew)
       EEW_8: begin
         for (int k = 0; k < 64; k++) begin
           elem_i = {1'b0, reg_idx_q, 6'(k)};
@@ -214,13 +330,15 @@ module vpu_valu_behav
         res_data = '0;
       end
     endcase
+    end
   end
 
   logic fire_write;
   assign fire_write = (state_q == VALU_EXEC) && cur_committed && !cur_killed && (lat_cnt_q == 8'd0);
 
-  assign vrf_wr_en_o        = fire_write;
-  assign vrf_wr_vreg_o      = uop_q.vd + {2'b00, reg_idx_q};
+  // For vredsum.vs, write vd[0] ONCE on the final LMUL slice so overlapping vd/v0/vs2/vs1 remain intact
+  assign vrf_wr_en_o        = fire_write && ((uop_q.op != VALU_REDSUM) || is_last_reg);
+  assign vrf_wr_vreg_o      = (uop_q.op == VALU_REDSUM) ? uop_q.vd : (uop_q.vd + {2'b00, reg_idx_q});
   assign vrf_wr_be_o        = res_be;
   assign vrf_wr_data_o      = res_data;
 
@@ -237,6 +355,7 @@ module vpu_valu_behav
       committed_q <= 1'b0;
       reg_idx_q   <= 3'd0;
       lat_cnt_q   <= 8'd0;
+      red_acc_q   <= 64'd0;
     end else begin
       unique case (state_q)
         VALU_IDLE: begin
@@ -246,6 +365,7 @@ module vpu_valu_behav
             committed_q <= valu_disp_commit_i;
             reg_idx_q   <= 3'd0;
             lat_cnt_q   <= 8'(INIT_LAT);
+            red_acc_q   <= 64'd0;
           end
         end
 
@@ -255,6 +375,7 @@ module vpu_valu_behav
             committed_q <= 1'b0;
             reg_idx_q   <= 3'd0;
             lat_cnt_q   <= 8'd0;
+            red_acc_q   <= 64'd0;
           end else begin
             if (cur_commit_hit && !valu_commit_kill_i) begin
               committed_q <= 1'b1;
@@ -266,8 +387,10 @@ module vpu_valu_behav
                 state_q     <= VALU_IDLE;
                 committed_q <= 1'b0;
                 reg_idx_q   <= 3'd0;
+                red_acc_q   <= 64'd0;
               end else begin
                 reg_idx_q <= reg_idx_q + 3'd1;
+                red_acc_q <= red_next;
               end
             end
           end

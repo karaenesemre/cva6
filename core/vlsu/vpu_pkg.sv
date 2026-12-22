@@ -67,17 +67,18 @@ package vpu_pkg;
     logic [7:0]               host_id;        // host transaction ID
   } vlsu_uop_t;
 
-  // Behavioral Vector ALU operation & source mode enums (Phase 3A)
+  // Behavioral Vector ALU operation & source mode enums (Phase 3A + Phase 4)
   typedef enum logic [3:0] {
-    VALU_ADD  = 4'd0,
-    VALU_SUB  = 4'd1,
-    VALU_MUL  = 4'd2,
-    VALU_MACC = 4'd3,
-    VALU_SRL  = 4'd4,
-    VALU_SLL  = 4'd5,
-    VALU_AND  = 4'd6,
-    VALU_OR   = 4'd7,
-    VALU_MV   = 4'd8
+    VALU_ADD    = 4'd0,
+    VALU_SUB    = 4'd1,
+    VALU_MUL    = 4'd2,
+    VALU_MACC   = 4'd3,
+    VALU_SRL    = 4'd4,
+    VALU_SLL    = 4'd5,
+    VALU_AND    = 4'd6,
+    VALU_OR     = 4'd7,
+    VALU_MV     = 4'd8,
+    VALU_REDSUM = 4'd9
   } valu_op_e;
 
   typedef enum logic [1:0] {

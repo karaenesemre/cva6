@@ -3,8 +3,9 @@
 //   - Matrix: 128 rows x 256 cols, NNZ = 2048 (variable row lengths 12/16/20)
 //   - Structure: 50% power-law hot hub columns (x[0..31], high L1D temporal reuse)
 //     + 50% banded local paired columns (intra-row 2:1 VLSU coalescing).
-//   - Uses ONLY Phase 3A VALU + RVV 1.0 loads/stores:
-//     vsetvli, vle32.v, vsll.vi, vluxei32.v, vmv.v.i, vmacc.vv, vse32.v.
+//   - Uses Phase 3A + Phase 4 VALU + RVV 1.0 loads:
+//     vsetvli, vle32.v, vsll.vi, vluxei32.v, vmv.v.i, vmacc.vv,
+//     vredsum.vs, vmv.x.s (zero scratchpad store/load round-trip).
 //   - Self-checking against exact precomputed scalar CSR golden y_gold[128];
 //     returns a0 = 0 (tohost = 0) iff all 128 rows match bit-exact.
 
@@ -16,9 +17,12 @@ main:
   la       s2, csr_vals         // s2 = &csr_vals[0]
   la       s3, vec_x            // s3 = &vec_x[0]
   la       s4, vec_y            // s4 = &vec_y[0]
-  la       s5, scratch64        // s5 = 64B hot reduction scratchpad
   li       s6, 0                // s6 = row index r = 0..127
   li       s7, 128              // s7 = N_ROWS
+
+  // Pre-zero scalar seed v7[0] = 0 once before the row loop
+  vsetivli zero, 1, e32, m1, ta, ma
+  vmv.s.x  v7, zero
 
 row_loop:
   slli     t0, s6, 2
@@ -51,19 +55,10 @@ strip_loop:
   sub      t4, t4, t5
   bnez     t4, strip_loop
 
-  // Store active lanes of v6 to hot 64B scratchpad and sum into y[r]
+  // Native RVV 1.0 horizontal reduction + scalar extraction (no scratchpad round-trip)
   vsetvli  zero, s8, e32, m1, ta, ma
-  vse32.v  v6, (s5)
-  fence
-  li       a2, 0                // row sum
-  mv       a3, s5
-  mv       a4, s8
-sum_lanes:
-  lwu      a5, 0(a3)
-  addw     a2, a2, a5
-  addi     a3, a3, 4
-  addi     a4, a4, -1
-  bnez     a4, sum_lanes
+  vredsum.vs v8, v6, v7         // v8[0] = 0 + sum(v6[0..s8-1])
+  vmv.x.s  a2, v8               // a2 = int32 row sum
 
   slli     t0, s6, 2
   add      t1, s4, t0
@@ -94,10 +89,6 @@ fail_spmv:
   ret
 
   .section .data
-  .align 6
-scratch64:
-  .space 64
-
   .align 12
 vec_x:
   .word 13, 20, 27, 34, 41, 48, 55, 62

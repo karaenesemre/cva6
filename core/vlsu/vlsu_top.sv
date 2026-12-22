@@ -29,7 +29,7 @@ module vlsu_top
     parameter int unsigned VL1D_LINE_BYTES        = 64,
     parameter int unsigned VL1D_MSHR_DEPTH        = 8,
     parameter int unsigned VL1D_WCB_DEPTH         = 4,
-    parameter int unsigned VL1D_WCB_IDLE_FLUSH    = 8,
+    parameter int unsigned VL1D_WCB_IDLE_FLUSH    = 32,
     // CVXIF Types
     parameter int unsigned NrRgprPorts            = 2,
     parameter int unsigned XLEN                   = 64,

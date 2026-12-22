@@ -503,9 +503,12 @@ module vpu_sequencer
     automatic logic                 valu_reads_vs2 = 1'b0;
     automatic logic                 valu_reads_vs1 = 1'b0;
     automatic logic                 valu_reads_vd  = 1'b0;
+    automatic logic                 valu_is_red    = 1'b0;
+    automatic logic                 valu_vd_al     = 1'b1;
     automatic logic                 valu_vs2_al    = 1'b1;
     automatic logic                 valu_vs1_al    = 1'b1;
     automatic logic                 valu_mask_ok   = 1'b1;
+    automatic logic                 valu_vstart_ok = 1'b1;
 
     dec_accept         = 1'b0;
     dec_is_local       = 1'b0;
@@ -642,10 +645,10 @@ module vpu_sequencer
       end
 
     // -------------------------------------------------------------------------
-    // B2. RVV 1.0 Integer VALU (OP-V 0x57, Phase 3A behavioral VALU)
+    // B2. RVV 1.0 Integer VALU (OP-V 0x57, Phase 3A + Phase 4 behavioral VALU)
     //     vadd.{vv,vx,vi}, vsub.{vv,vx}, vmul.{vv,vx}, vmacc.{vv,vx},
     //     vsrl.{vi,vx}, vsll.{vi,vx}, vand.{vv,vx}, vor.{vv,vx},
-    //     vmv.v.{v,x,i}
+    //     vmv.v.{v,x,i}, vredsum.vs
     // -------------------------------------------------------------------------
     end else if (opcode == OPCODE_OP_V) begin
       unique case (funct3)
@@ -694,8 +697,9 @@ module vpu_sequencer
         end
         3'b010: begin // OPMVV
           unique case (funct6)
-            6'b100101: begin valu_match = 1'b1; valu_op = VALU_MUL;  valu_src = VALU_SRC_VV; valu_reads_vs2 = 1'b1; valu_reads_vs1 = 1'b1; end
-            6'b101101: begin valu_match = 1'b1; valu_op = VALU_MACC; valu_src = VALU_SRC_VV; valu_reads_vs2 = 1'b1; valu_reads_vs1 = 1'b1; valu_reads_vd = 1'b1; end
+            6'b000000: begin valu_match = 1'b1; valu_op = VALU_REDSUM; valu_src = VALU_SRC_VV; valu_reads_vs2 = 1'b1; valu_reads_vs1 = 1'b1; end
+            6'b100101: begin valu_match = 1'b1; valu_op = VALU_MUL;    valu_src = VALU_SRC_VV; valu_reads_vs2 = 1'b1; valu_reads_vs1 = 1'b1; end
+            6'b101101: begin valu_match = 1'b1; valu_op = VALU_MACC;   valu_src = VALU_SRC_VV; valu_reads_vs2 = 1'b1; valu_reads_vs1 = 1'b1; valu_reads_vd = 1'b1; end
             default: ;
           endcase
         end
@@ -709,11 +713,16 @@ module vpu_sequencer
         default: ;
       endcase
 
-      valu_vs2_al  = !valu_reads_vs2 || ((rs2_idx & {1'b0, (data_nregs - 4'd1)}) == 5'd0);
-      valu_vs1_al  = !valu_reads_vs1 || ((rs1_idx & {1'b0, (data_nregs - 4'd1)}) == 5'd0);
-      valu_mask_ok = vm_bit || (rd_idx != 5'd0);
+      // RVV 1.0 Section 14.1: for reduction ops, vd & vs1 are single registers
+      // (no LMUL alignment required), vd may overlap v0/vs2/vs1, and vstart must be 0.
+      valu_is_red    = (valu_op == VALU_REDSUM);
+      valu_vd_al     = valu_is_red || data_reg_aligned;
+      valu_vs2_al    = !valu_reads_vs2 || ((rs2_idx & {1'b0, (data_nregs - 4'd1)}) == 5'd0);
+      valu_vs1_al    = valu_is_red || !valu_reads_vs1 || ((rs1_idx & {1'b0, (data_nregs - 4'd1)}) == 5'd0);
+      valu_mask_ok   = valu_is_red || vm_bit || (rd_idx != 5'd0);
+      valu_vstart_ok = !valu_is_red || (vstart_q == 10'd0);
 
-      if (valu_match && !vtype_q.vill && data_reg_aligned && valu_vs2_al && valu_vs1_al && valu_mask_ok) begin
+      if (valu_match && !vtype_q.vill && valu_vd_al && valu_vs2_al && valu_vs1_al && valu_mask_ok && valu_vstart_ok) begin
         dec_accept   = 1'b1;
         dec_reg_read = (valu_src == VALU_SRC_VX) ? 2'b01 : 2'b00;
         if ((vl_q == 10'd0) || (vstart_q >= vl_q)) begin
@@ -724,9 +733,9 @@ module vpu_sequencer
           dec_valu_uop.src_mode = valu_src;
           dec_valu_uop.sew      = data_eew;
           dec_valu_uop.nregs    = data_nregs;
-          dec_vrf_wr_mask       = make_vreg_mask(rd_idx, data_nregs);
+          dec_vrf_wr_mask       = make_vreg_mask(rd_idx, valu_is_red ? 4'd1 : data_nregs);
           dec_vrf_rd_mask       = (valu_reads_vs2 ? make_vreg_mask(rs2_idx, data_nregs) : 32'd0)
-                                | (valu_reads_vs1 ? make_vreg_mask(rs1_idx, data_nregs) : 32'd0)
+                                | (valu_reads_vs1 ? make_vreg_mask(rs1_idx, valu_is_red ? 4'd1 : data_nregs) : 32'd0)
                                 | (valu_reads_vd  ? make_vreg_mask(rd_idx,  data_nregs) : 32'd0)
                                 | (vm_bit         ? 32'd0                               : 32'h0000_0001);
         end

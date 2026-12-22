@@ -34,7 +34,7 @@ module vlsu_vl1d_axi_adapter
     parameter int unsigned VL1D_LINE_BYTES    = 64,
     parameter int unsigned MSHR_DEPTH         = 8,
     parameter int unsigned WCB_DEPTH          = 4,
-    parameter int unsigned WCB_IDLE_FLUSH_CYC = 8,
+    parameter int unsigned WCB_IDLE_FLUSH_CYC = 32,
     parameter int unsigned ADDR_W             = VLSU_ADDR_W,
     parameter int unsigned DATA_W             = VLSU_DATA_W,
     parameter int unsigned TID_W              = VLSU_TID_W,

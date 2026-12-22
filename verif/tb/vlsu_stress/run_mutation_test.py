@@ -223,13 +223,13 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M9_tail_or_mask_write_leak",
         target_file="vlsu_core.sv",
-        target_line_hint="vlsu_core.sv:513",
+        target_line_hint="vlsu_core.sv:532",
         suite="stress",
         description="Drop mask-skip on element 0 so an inactive masked-off element 0 issues and writes through to VRF",
         edits=(
             EditSpec(
-                old="                         !e.vm && !v0_mask_i[elem_idx[8:0]] &&",
-                new="                         !e.vm && !v0_mask_i[elem_idx[8:0]] && (elem_idx != 10'd0) &&",
+                old="                          !ce.vm && !v0_mask_i[cand_elem_idx[8:0]];",
+                new="                          !ce.vm && !v0_mask_i[cand_elem_idx[8:0]] && (cand_elem_idx != 10'd0);",
                 count=1,
             ),
         ),
@@ -251,13 +251,13 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M11_ordered_load_relax",
         target_file="vlsu_core.sv",
-        target_line_hint="vlsu_core.sv:1397",
+        target_line_hint="vlsu_core.sv:1308",
         suite="stress",
         description="Disable is_ordered serialization and CQ coalescing bypass on indexed-ordered loads (vloxei*) only",
         edits=(
             EditSpec(
-                old="          iq_q[iq_free_idx].is_ordered    <= vlsu_disp_uop_i.is_ordered;",
-                new="          iq_q[iq_free_idx].is_ordered    <= 1'b0;",
+                old="          iq_q[iq_free_idx].is_ordered     <= vlsu_disp_uop_i.is_ordered;",
+                new="          iq_q[iq_free_idx].is_ordered     <= 1'b0;",
                 count=1,
             ),
         ),
@@ -293,13 +293,13 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M14_spec_load_commit_gate_drop",
         target_file="vlsu_core.sv",
-        target_line_hint="vlsu_core.sv:509",
+        target_line_hint="vlsu_core.sv:452",
         suite="stress",
-        description="Bypass e.committed gate on iq_q loads so speculative loads issue/write VRF before deferred commit",
+        description="Bypass committed gate on iq_q loads so speculative loads issue/write VRF before deferred commit",
         edits=(
             EditSpec(
-                old="      iq_exp_active[i] = e.valid && e.committed && !e.killed && (e.expand_cnt < e.vl) &&",
-                new="      iq_exp_active[i] = e.valid && !e.killed && (e.expand_cnt < e.vl) &&",
+                old="      iq_exp_active[i] = iq_q[i].valid && iq_q[i].committed && !iq_q[i].killed &&",
+                new="      iq_exp_active[i] = iq_q[i].valid && !iq_q[i].killed &&",
                 count=1,
             ),
         ),

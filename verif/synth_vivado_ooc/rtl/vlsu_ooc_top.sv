@@ -27,7 +27,7 @@ module vlsu_ooc_top
     parameter int unsigned VL1D_LINE_BYTES        = 64,
     parameter int unsigned MSHR_DEPTH             = 8,
     parameter int unsigned WCB_DEPTH              = 4,
-    parameter int unsigned WCB_IDLE_FLUSH_CYC     = 8,
+    parameter int unsigned WCB_IDLE_FLUSH_CYC     = 32,
     parameter bit          ENABLE_HOST_INVAL      = 1'b1,
     parameter int unsigned XLEN                   = VLSU_HOST_XLEN,
     parameter int unsigned ADDR_W                 = VLSU_ADDR_W,

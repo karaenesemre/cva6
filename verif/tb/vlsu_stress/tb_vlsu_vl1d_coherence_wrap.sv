@@ -17,7 +17,7 @@ module tb_vlsu_vl1d_coherence_wrap
     parameter int unsigned VL1D_LINE_BYTES        = 64,
     parameter int unsigned MSHR_DEPTH             = 8,
     parameter int unsigned WCB_DEPTH              = 4,
-    parameter int unsigned WCB_IDLE_FLUSH_CYC     = 8
+    parameter int unsigned WCB_IDLE_FLUSH_CYC     = 32
 ) (
     input  logic        clk_i,
     input  logic        rst_ni,
