@@ -4,7 +4,7 @@ Non-destructive RTL Mutation Testing Suite for the Portable RVV 1.0 VLSU.
 
 - NEVER modifies any real RTL file under core/vlsu/ or core/cache_subsystem/hpdcache.
 - Copies core/vlsu/ into build/vlsu_mutation/<m_id>/rtl/ for every baseline/mutant.
-- Runs M0_baseline first (48/48 S1-S12 stress + tb_vlsu_order_sync) to verify 100% PASS.
+- Runs M0_baseline first (all stress programs x 4 seeds + tb_vlsu_order_sync) to verify 100% PASS.
 - Compiles each mutant cleanly with Verilator (compile error => INVALID, never KILLED).
 - Runs tests in fail-fast mode across all 4 deterministic seeds (or tb_vlsu_order_sync
   for M10) with a hard per-simulation timeout (default 30s).
@@ -13,8 +13,10 @@ Non-destructive RTL Mutation Testing Suite for the Portable RVV 1.0 VLSU.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import difflib
+import io
 import json
 import os
 import re
@@ -22,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -213,7 +216,7 @@ MUTANT_CATALOG: List[MutantSpec] = [
             EditSpec(
                 old=(
                     "    req_store_valid = st_head_active && st_has_free_tid && !st_war_blocked && !st_waw_inflight\n"
-                    "                   && (!sc.is_ordered || (sc.inflight_cnt == 2'd0));"
+                    "                   && (!sc.is_ordered || (sc.inflight_cnt == '0));"
                 ),
                 new="    req_store_valid = st_head_active && st_has_free_tid && !st_war_blocked && !st_waw_inflight;",
                 count=1,
@@ -338,8 +341,164 @@ MUTANT_CATALOG: List[MutantSpec] = [
         description="Same-cycle store release frees the other TID, so a live TID is reused",
         edits=(
             EditSpec(
-                old="!(st_rsp_fire && (st_rsp_slot == 1'(t)));",
-                new="!(st_rsp_fire && (st_rsp_slot != 1'(t)));",
+                old="!(st_rsp_fire && (st_rsp_slot == ST_SLOT_W'(t)));",
+                new="!(st_rsp_fire && (st_rsp_slot != ST_SLOT_W'(t)));",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M18_hit_overwrite_while_stalled",
+        target_file="vlsu_vl1d_axi_adapter.sv",
+        target_line_hint="vlsu_vl1d_axi_adapter.sv:hit_slot_ready",
+        suite="coherence",
+        description="Accept a new hit although the pending hit response lost arbitration",
+        edits=(
+            EditSpec(
+                old='  assign hit_slot_ready = !hit_rsp_valid_q || (rsp_sel_hit && mem_rsp_ready_i);',
+                new="  assign hit_slot_ready = 1'b1;",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M19_hit_snoop_check_drop",
+        target_file="vlsu_vl1d_axi_adapter.sv",
+        target_line_hint="vlsu_vl1d_axi_adapter.sv:load acceptance",
+        suite="coherence",
+        description="Allow a hit on a line that is being snooped in the same cycle",
+        edits=(
+            EditSpec(
+                old='if (!wcb_any_hit && !uc_st_line_hit && !snoop_req_same_line && !mshr_line_hazard) begin',
+                new='if (!wcb_any_hit && !uc_st_line_hit && !mshr_line_hazard) begin',
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M20_beat_residue_skip_drop",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:st_advance",
+        suite="stress",
+        description="Do not reload the store residue when a beat is skipped by the mask",
+        edits=(
+            EditSpec(
+                old='  assign st_advance     = st_prime || st_head_mask_skip || store_req_fire;',
+                new='  assign st_advance     = st_prime || store_req_fire;',
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M21_beat_register_split_drop",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:b_reg",
+        suite="stress",
+        description="Load beats ignore the VRF register boundary, so bytes past byte 63 are lost",
+        edits=(
+            EditSpec(
+                old='    exp_beat_bytes = (b_mem < b_reg) ? b_mem : b_reg;',
+                new='    exp_beat_bytes = b_mem;',
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M22_beat_mask_index_off",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:beat_mask_lanes",
+        suite="stress",
+        description="Beat mask window ignores the lowest element index bit",
+        edits=(
+            EditSpec(
+                old="{v0[{q1, 3'b000} +: 8], v0[{q0, 3'b000} +: 8]} >> e0[2:0]);",
+                new="{v0[{q1, 3'b000} +: 8], v0[{q0, 3'b000} +: 8]} >> {e0[2:1], 1'b0});",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M23_beat_vstart_unscaled_load",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:iq expand_cnt",
+        suite="stress",
+        description="Beat loads treat vstart as a byte index instead of an element index",
+        edits=(
+            EditSpec(
+                old='expand_cnt     <= disp_beat ? (vlsu_disp_uop_i.vstart << vlsu_disp_uop_i.eew)',
+                new='expand_cnt     <= disp_beat ? vlsu_disp_uop_i.vstart',
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M24_beat_tail_byte_leak",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:beat_bytes_left",
+        suite="stress",
+        description="A tail beat of 7 bytes is treated as a full word",
+        edits=(
+            EditSpec(
+                old="    return (|rem[VL_W-1:3]) ? 4'd8 : {1'b0, rem[2:0]};",
+                new="    return ((|rem[VL_W-1:3]) || (&rem[2:0])) ? 4'd8 : {1'b0, rem[2:0]};",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M25_beat_store_no_prime",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:st_prime",
+        suite="stress",
+        description="A resumed store whose first beat spans two source words skips the priming cycle",
+        edits=(
+            EditSpec(
+                old='    st_prime      = st_head_valid && st_beat_span && !st_res_valid_q;',
+                new="    st_prime      = 1'b0;",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M26_beat_store_be_unmasked",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:b_be (store)",
+        suite="stress",
+        description="Store beats drop v0.t from the byte enables of a partly active word",
+        edits=(
+            EditSpec(
+                old='      st_be             = b_be << sc.cur_addr[2:0];',
+                new='      st_be             = nbytes_to_mask(st_beat_bytes) << sc.cur_addr[2:0];',
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M27_beat_residue_stale_op",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:st_res_valid_q clear",
+        suite="stress",
+        description="The residue of a finished store stays valid for the next one",
+        edits=(
+            EditSpec(
+                old="        st_res_valid_q            <= 1'b0;\n",
+                new='',
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M28_whole_store_vstart_sew",
+        target_file="vpu_sequencer.sv",
+        target_line_hint="vpu_sequencer.sv:vs<n>r decode",
+        suite="stress",
+        description="Resumed whole-register stores scale vstart with vtype.vsew instead of EEW=8",
+        edits=(
+            EditSpec(
+                old='                dec_vlsu_uop.eew    = ls_eew;\n                dec_vlsu_uop.vl     = w_evl;',
+                new="                dec_vlsu_uop.eew    = is_rvv_store_op ? eew_e'(vtype_q.vsew[1:0]) : ls_eew;\n                dec_vlsu_uop.vl     = w_evl >> (is_rvv_store_op ? vtype_q.vsew[1:0] : 2'd0);",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M29_wcb_full_flush_drop",
+        target_file="vlsu_vl1d_axi_adapter.sv",
+        target_line_hint="vlsu_vl1d_axi_adapter.sv:idle_hit",
+        suite="coherence",
+        description="Ignore the short idle threshold when no WCB entry is free",
+        edits=(
+            EditSpec(
+                old="(!wcb_has_free && (wcb_q[idx].idle_cnt >= 8'(WCB_FULL_FLUSH_CYC)));",
+                new="1'b0;",
             ),
         ),
     ),
@@ -497,7 +656,7 @@ def build_order_sync_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, 
 
 
 def build_coherence_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, Optional[Path], str]:
-    """C1-C8 bench on vpu_portable_top + vlsu_vl1d_axi_adapter, with the skid assertions enabled."""
+    """C1-C11 bench on vpu_portable_top + vlsu_vl1d_axi_adapter, with the skid assertions enabled."""
     if obj_dir.exists():
         shutil.rmtree(obj_dir)
     top = "tb_vlsu_vl1d_coherence_wrap"
@@ -531,7 +690,7 @@ def run_coherence_check(exe: Path, timeout_s: int) -> Tuple[bool, Optional[dict]
         if "%Error" in line or "] FAIL" in line:
             sig = line.strip()
             break
-    return False, {"status": kind, "test": "coherence C1-C8", "seed": "-", "cycle": cyc, "signature": sig}, out
+    return False, {"status": kind, "test": "coherence C1-C11", "seed": "-", "cycle": cyc, "signature": sig}, out
 
 
 def classify_failure(stdout: str, timed_out: bool) -> Tuple[str, str, str]:
@@ -593,7 +752,7 @@ def run_stress_suite(
     timeout_s: int,
     fail_fast: bool,
 ) -> Tuple[bool, int, int, Optional[dict]]:
-    """Run S1-S12 x 4 seeds. Returns (all_passed, passed_cnt, total_cnt, first_fail_info)."""
+    """Run every stress program x 4 seeds. Returns (all_passed, passed_cnt, total_cnt, first_fail_info)."""
     passed = 0
     total = len(stress.TEST_LIST) * len(stress.SEED_CONFIGS)
     first_fail: Optional[dict] = None
@@ -710,7 +869,7 @@ def run_order_sync_check(exe: Path, timeout_s: int) -> Tuple[bool, Optional[dict
 
 def run_baseline(golden: Dict[str, Tuple[Path, Path, Path, Path, Dict[str, int]]], jobs: int, timeout_s: int) -> dict:
     print("\n" + "=" * 78)
-    print("[M0_baseline] Verifying unmutated copy of core/vlsu/ (48/48 stress + order_sync)")
+    print("[M0_baseline] Verifying unmutated copy of core/vlsu/ (stress + coherence + order_sync)")
     print("=" * 78)
     mdir = MUT_BUILD_DIR / "M0_baseline"
     rtl_dir = mdir / "rtl"
@@ -853,12 +1012,20 @@ def run_single_mutant(
     }
 
 
+def run_mutant_captured(job) -> Tuple[dict, str]:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        res = run_single_mutant(*job)
+    return res, buf.getvalue()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Non-destructive RTL Mutation Testing Suite for Portable VLSU")
     parser.add_argument("--mutant", type=str, default="", help="Run a specific mutant ID (or substring), or M0_baseline")
     parser.add_argument("--skip-baseline", action="store_true", help="Skip M0_baseline when re-running a single --mutant")
     parser.add_argument("--timeout", type=int, default=30, help="Hard per-simulation timeout in seconds (default: 30)")
     parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 4), help="Parallel compile jobs for Verilator --build")
+    parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 4), help="Mutants built and run in parallel")
     args = parser.parse_args()
 
     MUT_BUILD_DIR.mkdir(parents=True, exist_ok=True)
@@ -885,9 +1052,12 @@ def main() -> int:
             print(f"  - {m.mutant_id}")
         return 2
 
+    # Mutants are independent (own RTL copy and build folder), so they run side by side
     results: List[dict] = []
-    for spec in selected:
-        results.append(run_single_mutant(spec, golden, args.jobs, args.timeout))
+    with ProcessPoolExecutor(args.workers) as pool:
+        for res, text in pool.map(run_mutant_captured, [(spec, golden, 1, args.timeout) for spec in selected]):
+            print(text, end="", flush=True)
+            results.append(res)
 
     killed = sum(1 for r in results if r["status"].startswith("KILLED"))
     survived = sum(1 for r in results if r["status"] == "SURVIVED")

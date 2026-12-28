@@ -18,6 +18,7 @@ module vpu_portable_top
 #(
     parameter bit          ENABLE_VLSU_COALESCE   = 1'b1,
     parameter int unsigned VLSU_COALESCE_WAIT     = 4,
+    parameter int unsigned VLSU_ST_TIDS           = 2, // in-flight store TIDs (2..4)
     parameter int unsigned VALU_LATENCY           = 1,
     parameter bit          ENABLE_HOST_ORDER_SYNC = 1'b0,
     parameter int unsigned XLEN                   = VLSU_HOST_XLEN,
@@ -225,6 +226,7 @@ module vpu_portable_top
   vlsu_core #(
       .ENABLE_VLSU_COALESCE   (ENABLE_VLSU_COALESCE),
       .VLSU_COALESCE_WAIT     (VLSU_COALESCE_WAIT),
+      .ST_TIDS                (VLSU_ST_TIDS),
       .ENABLE_HOST_ORDER_SYNC (ENABLE_HOST_ORDER_SYNC),
       .ADDR_W                 (ADDR_W),
       .DATA_W                 (DATA_W),

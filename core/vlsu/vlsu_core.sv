@@ -31,6 +31,7 @@ module vlsu_core
     parameter bit          ENABLE_VLSU_COALESCE   = 1'b1,
     parameter int unsigned VLSU_COALESCE_WAIT     = 4,
     parameter bit          ENABLE_HOST_ORDER_SYNC = 1'b0,
+    parameter int unsigned ST_TIDS                = 2, // in-flight stores (2..4); each one takes a load TID
     parameter int unsigned ADDR_W                 = VLSU_ADDR_W,
     parameter int unsigned DATA_W                 = VLSU_DATA_W,
     parameter int unsigned TID_W                  = VLSU_TID_W,
@@ -95,9 +96,11 @@ module vlsu_core
 
   localparam int unsigned IQ_DEPTH        = 4;
   localparam int unsigned SQ_DEPTH        = 4;
-  localparam int unsigned CQ_DEPTH        = 14; // TIDs 0..13 for Loads
-  localparam int unsigned ST_TID_BASE     = 14; // TIDs 14..15 for Stores
-  localparam int unsigned ST_MAX_INFLIGHT = 2;
+  localparam int unsigned ST_MAX_INFLIGHT = ST_TIDS;                      // top TIDs for stores
+  localparam int unsigned CQ_DEPTH        = (1 << TID_W) - ST_MAX_INFLIGHT; // TIDs 0..CQ_DEPTH-1 for loads
+  localparam int unsigned ST_TID_BASE     = CQ_DEPTH;
+  localparam int unsigned ST_SLOT_W       = (ST_MAX_INFLIGHT > 1) ? $clog2(ST_MAX_INFLIGHT) : 1;
+  localparam int unsigned ST_CNT_W        = $clog2(ST_MAX_INFLIGHT + 1);
   localparam int unsigned MAX_WAITERS     = VLSU_WR_PORTS; // 8
   localparam int unsigned WORD_W          = ADDR_W - 3;
 
@@ -198,7 +201,7 @@ module vlsu_core
     logic [VL_W-1:0]          issue_cnt;
     logic [2:0]               field_cnt;
     logic                     sub_phase;
-    logic [1:0]               inflight_cnt;
+    logic [ST_CNT_W-1:0]      inflight_cnt;
     logic [IQ_DEPTH-1:0]      older_iq_mask;
     logic [VLSU_CMD_ID_W-1:0] cmd_id;
   } sq_entry_t;
@@ -648,14 +651,14 @@ module vlsu_core
   assign exp_addr_step = iq_q[cand_iq_idx].beat ? {{(ADDR_W-4){1'b0}}, exp_beat_bytes} : iq_q[cand_iq_idx].stride_eff;
 
   // ---------------------------------------------------------------------------
-  // 5. Response Demux (Load TIDs 0..13 vs Store TIDs 14..15) & Direct 1-Hot CQ CAM (T2)
+  // 5. Response Demux (Load TIDs from 0, Store TIDs at the top) & Direct 1-Hot CQ CAM (T2)
   // ---------------------------------------------------------------------------
   logic             rsp_fire;
   logic [TID_W-1:0] rsp_tid;
   logic             load_rsp_fire;
   logic [TID_W-1:0] load_rsp_idx;
   logic             st_rsp_fire;
-  logic             st_rsp_slot;
+  logic [ST_SLOT_W-1:0] st_rsp_slot;
 
   assign mem_rsp_ready_o = 1'b1;
   assign rsp_fire        = mem_rsp_valid_i && !mem_rsp_i.aborted;
@@ -663,7 +666,7 @@ module vlsu_core
   assign load_rsp_fire   = rsp_fire && (rsp_tid < TID_W'(ST_TID_BASE));
   assign load_rsp_idx    = load_rsp_fire ? rsp_tid : '0;
   assign st_rsp_fire     = rsp_fire && (rsp_tid >= TID_W'(ST_TID_BASE));
-  assign st_rsp_slot     = rsp_tid[0];
+  assign st_rsp_slot     = ST_SLOT_W'(rsp_tid - TID_W'(ST_TID_BASE));
 
   // T2: Direct 1-hot priority masks (eliminates 14->4 encode + 14:1 waiter_cnt mux + 4->14 decode)
   logic [CQ_DEPTH-1:0] cq_free_vec;
@@ -743,18 +746,18 @@ module vlsu_core
   logic [DATA_W/8-1:0] st_be;
   logic [DATA_W-1:0]   st_wdata;
   logic                st_has_free_tid;
-  logic                st_free_tid_slot;
+  logic [ST_SLOT_W-1:0] st_free_tid_slot;
   logic                st_waw_inflight;
   logic                st_war_blocked;
   logic [CQ_DEPTH-1:0] cq_war_flush;
   logic                req_store_valid;
 
   // Same-cycle release: a store response frees its TID and same-word block immediately, which
-  // keeps 1 store/cycle with 2 TIDs across the registered mem_req skid in the backend.
+  // keeps 1 store/cycle with the default 2 TIDs across the registered mem_req skid in the backend.
   logic [ST_MAX_INFLIGHT-1:0] st_inflight_live;
   always_comb begin
     for (int t = 0; t < ST_MAX_INFLIGHT; t++) begin
-      st_inflight_live[t] = st_inflight_q[t].valid && !(st_rsp_fire && (st_rsp_slot == 1'(t)));
+      st_inflight_live[t] = st_inflight_q[t].valid && !(st_rsp_fire && (st_rsp_slot == ST_SLOT_W'(t)));
     end
   end
 
@@ -854,14 +857,14 @@ module vlsu_core
     if (sc.beat) st_head_mask_skip = st_head_valid && !st_prime && (b_be == 8'd0);
     st_head_active    = st_head_valid && !st_head_mask_skip && !st_prime;
 
-    // Free store TID slot (TIDs 14..15) & same-word inflight store WAW ordering
+    // Free store TID slot & same-word inflight store WAW ordering
     st_has_free_tid  = 1'b0;
-    st_free_tid_slot = 1'b0;
+    st_free_tid_slot = '0;
     st_waw_inflight  = 1'b0;
     for (int t = 0; t < ST_MAX_INFLIGHT; t++) begin
       if (!st_inflight_live[t] && !st_has_free_tid) begin
         st_has_free_tid  = 1'b1;
-        st_free_tid_slot = 1'(t);
+        st_free_tid_slot = ST_SLOT_W'(t);
       end
       if (st_inflight_live[t] && (st_inflight_q[t].word_addr == st_sub_word_addr)) begin
         st_waw_inflight = 1'b1;
@@ -894,7 +897,7 @@ module vlsu_core
 
     // Ordered indexed stores (vsoxei*) issue strictly one element/piece at a time to preserve program order
     req_store_valid = st_head_active && st_has_free_tid && !st_war_blocked && !st_waw_inflight
-                   && (!sc.is_ordered || (sc.inflight_cnt == 2'd0));
+                   && (!sc.is_ordered || (sc.inflight_cnt == '0));
   end
 
   // ---------------------------------------------------------------------------
@@ -1108,7 +1111,7 @@ module vlsu_core
   assign st_head_done = sq_q[sq_exec_ptr_q].valid && sq_q[sq_exec_ptr_q].committed &&
                         !sq_q[sq_exec_ptr_q].killed &&
                         (sq_q[sq_exec_ptr_q].issue_cnt >= sq_q[sq_exec_ptr_q].vl) &&
-                        (sq_q[sq_exec_ptr_q].inflight_cnt == 2'd0);
+                        (sq_q[sq_exec_ptr_q].inflight_cnt == '0);
 
   assign vlsu_st_done_valid_o  = st_head_done;
   assign vlsu_st_done_cmd_id_o = sq_q[sq_exec_ptr_q].cmd_id;
@@ -1375,7 +1378,7 @@ module vlsu_core
         automatic logic [1:0] rsq = st_inflight_q[st_rsp_slot].sq_idx;
         st_inflight_q[st_rsp_slot].valid <= 1'b0;
         if (sq_q[rsq].valid) begin
-          sq_q[rsq].inflight_cnt <= sq_q[rsq].inflight_cnt - 2'd1;
+          sq_q[rsq].inflight_cnt <= sq_q[rsq].inflight_cnt - ST_CNT_W'(1);
         end
       end
 
@@ -1392,7 +1395,7 @@ module vlsu_core
             (st_inflight_q[st_rsp_slot].sq_idx == sq_exec_ptr_q)) begin
           sq_q[sq_exec_ptr_q].inflight_cnt <= sq_q[sq_exec_ptr_q].inflight_cnt;
         end else begin
-          sq_q[sq_exec_ptr_q].inflight_cnt <= sq_q[sq_exec_ptr_q].inflight_cnt + 2'd1;
+          sq_q[sq_exec_ptr_q].inflight_cnt <= sq_q[sq_exec_ptr_q].inflight_cnt + ST_CNT_W'(1);
         end
 
         if (st_sub_last_piece) begin
@@ -1489,7 +1492,7 @@ module vlsu_core
                                                            : vlsu_disp_uop_i.vstart;
           sq_q[sq_alloc_ptr_q].field_cnt      <= 3'd0;
           sq_q[sq_alloc_ptr_q].sub_phase      <= 1'b0;
-          sq_q[sq_alloc_ptr_q].inflight_cnt   <= 2'd0;
+          sq_q[sq_alloc_ptr_q].inflight_cnt   <= '0;
           sq_q[sq_alloc_ptr_q].cmd_id         <= vlsu_disp_uop_i.cmd_id;
           for (int i = 0; i < IQ_DEPTH; i++) begin
             sq_q[sq_alloc_ptr_q].older_iq_mask[i] <= iq_q[i].valid && !iq_q[i].killed &&
@@ -1507,6 +1510,10 @@ module vlsu_core
   end
 
 `ifndef SYNTHESIS
+  initial begin
+    if (ST_TIDS < 2 || ST_TIDS > 4) $fatal(1, "[vlsu_core] ST_TIDS must be 2, 3 or 4");
+  end
+
   // F2: a spanning beat must combine with exactly the source word before the one on the read port
   logic [6:0] st_res_word_q;
   always_ff @(posedge clk_i) if (st_advance) st_res_word_q <= st_src_word;

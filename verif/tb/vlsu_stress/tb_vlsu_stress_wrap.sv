@@ -7,6 +7,7 @@ module tb_vlsu_stress_wrap
 #(
     parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
     parameter int unsigned VLSU_COALESCE_WAIT   = 4,
+    parameter int unsigned VLSU_ST_TIDS         = 2,
     parameter int unsigned VALU_LATENCY         = 1
 ) (
     input  logic        clk_i,
@@ -206,6 +207,7 @@ module tb_vlsu_stress_wrap
   vlsu_top #(
       .ENABLE_VLSU_COALESCE   (ENABLE_VLSU_COALESCE),
       .VLSU_COALESCE_WAIT     (VLSU_COALESCE_WAIT),
+      .VLSU_ST_TIDS           (VLSU_ST_TIDS),
       .VALU_LATENCY           (VALU_LATENCY),
       .ENABLE_HOST_ORDER_SYNC (1'b0),
       .NrRgprPorts            (NrRgprPorts),
@@ -329,7 +331,8 @@ module tb_vlsu_stress_wrap
   for (genvar iqi = 0; iqi < 4; iqi++) begin : gen_dbg_iq
     assign dbg_iq_valid_o[iqi] = i_vlsu_top.i_vpu_portable_top.i_vlsu_core.iq_q[iqi].valid;
   end
-  for (genvar cqi = 0; cqi < 14; cqi++) begin : gen_dbg_cq
+  if (VLSU_ST_TIDS > 2) assign dbg_cq_busy_o[13:16-VLSU_ST_TIDS] = '0;
+  for (genvar cqi = 0; cqi < 16 - VLSU_ST_TIDS; cqi++) begin : gen_dbg_cq
     assign dbg_cq_busy_o[cqi] = (i_vlsu_top.i_vpu_portable_top.i_vlsu_core.cq_q[cqi].state != 2'd0);
   end
   for (genvar sqi = 0; sqi < 4; sqi++) begin : gen_dbg_sq

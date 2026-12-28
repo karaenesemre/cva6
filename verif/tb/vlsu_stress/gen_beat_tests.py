@@ -12,6 +12,7 @@
 Each loaded register group is dumped with vs<n>r into a log area, so a wrong byte is visible even
 if a later instruction overwrites the register.
 """
+import os
 import random
 from pathlib import Path
 
@@ -222,6 +223,8 @@ def write_programs(out: Path):
     for label, fn, seed in PROGRAMS:
         path, text = out / f"{label}.S", fn(seed).text()
         if not path.exists() or path.read_text() != text:
-            path.write_text(text)
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(text)
+            tmp.replace(path)
         res.append((label, str(path)))
     return res

@@ -9,6 +9,7 @@ module tb_vlsu_vl1d_stress_wrap
 #(
     parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
     parameter int unsigned VLSU_COALESCE_WAIT   = 4,
+    parameter int unsigned VLSU_ST_TIDS         = 2,
     parameter int unsigned VALU_LATENCY         = 1,
     parameter int unsigned VL1D_SIZE_BYTES      = 16384,
     parameter int unsigned VL1D_WAYS            = 4,
@@ -182,6 +183,7 @@ module tb_vlsu_vl1d_stress_wrap
   vpu_portable_top #(
       .ENABLE_VLSU_COALESCE   (ENABLE_VLSU_COALESCE),
       .VLSU_COALESCE_WAIT     (VLSU_COALESCE_WAIT),
+      .VLSU_ST_TIDS           (VLSU_ST_TIDS),
       .VALU_LATENCY           (VALU_LATENCY),
       .ENABLE_HOST_ORDER_SYNC (1'b0)
   ) i_vpu_portable_top (
@@ -295,7 +297,8 @@ module tb_vlsu_vl1d_stress_wrap
   always_comb begin
     for (int i = 0; i < 8; i++)  dbg_sb_valid_o[i] = i_vpu_portable_top.i_vpu_sequencer.sb_q[i].valid;
     for (int i = 0; i < 4; i++)  dbg_iq_valid_o[i] = i_vpu_portable_top.i_vlsu_core.iq_q[i].valid;
-    for (int i = 0; i < 14; i++) dbg_cq_busy_o[i]  = (i_vpu_portable_top.i_vlsu_core.cq_q[i].state != 2'd0);
+    dbg_cq_busy_o = '0;
+    for (int i = 0; i < 16 - VLSU_ST_TIDS; i++) dbg_cq_busy_o[i]  = (i_vpu_portable_top.i_vlsu_core.cq_q[i].state != 2'd0);
     for (int i = 0; i < 4; i++)  dbg_sq_valid_o[i] = i_vpu_portable_top.i_vlsu_core.sq_q[i].valid;
   end
 

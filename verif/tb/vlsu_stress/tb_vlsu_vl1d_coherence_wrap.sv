@@ -10,6 +10,7 @@ module tb_vlsu_vl1d_coherence_wrap
 #(
     parameter bit          ENABLE_VLSU_COALESCE   = 1'b1,
     parameter int unsigned VLSU_COALESCE_WAIT     = 4,
+    parameter int unsigned VLSU_ST_TIDS         = 2,
     parameter int unsigned VALU_LATENCY           = 1,
     parameter bit          ENABLE_HOST_ORDER_SYNC = 1'b1,
     parameter int unsigned VL1D_SIZE_BYTES        = 16384,
@@ -219,6 +220,7 @@ module tb_vlsu_vl1d_coherence_wrap
   vpu_portable_top #(
       .ENABLE_VLSU_COALESCE   (ENABLE_VLSU_COALESCE),
       .VLSU_COALESCE_WAIT     (VLSU_COALESCE_WAIT),
+      .VLSU_ST_TIDS           (VLSU_ST_TIDS),
       .VALU_LATENCY           (VALU_LATENCY),
       .ENABLE_HOST_ORDER_SYNC (ENABLE_HOST_ORDER_SYNC)
   ) i_vpu_portable_top (

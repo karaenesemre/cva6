@@ -115,8 +115,8 @@ def assemble_and_disasm(asm_path: Path, out_dir: Path) -> Tuple[Path, Dict[int, 
     return elf_path, disasm_map
 
 
-def build_verilator(build_dir: Path, rebuild: bool = False) -> Path:
-    obj_dir = build_dir / "obj_dir"
+def build_verilator(build_dir: Path, rebuild: bool = False, st_tids: int = 2) -> Path:
+    obj_dir = build_dir / ("obj_dir" + (f"_st{st_tids}" if st_tids != 2 else ""))
     exe = obj_dir / "Vtb_vlsu_stress_wrap"
     if exe.exists() and not rebuild:
         return exe
@@ -148,6 +148,7 @@ def build_verilator(build_dir: Path, rebuild: bool = False) -> Path:
         "--exe",
         "--build",
         "--assert",
+        f"-GVLSU_ST_TIDS={st_tids}",
         "-j",
         str(min(4, os.cpu_count() or 4)),
         "--Mdir",
@@ -174,8 +175,8 @@ def build_verilator(build_dir: Path, rebuild: bool = False) -> Path:
     return exe
 
 
-def build_verilator_vl1d(build_dir: Path, rebuild: bool = False) -> Path:
-    obj_dir = build_dir / "obj_vl1d"
+def build_verilator_vl1d(build_dir: Path, rebuild: bool = False, st_tids: int = 2) -> Path:
+    obj_dir = build_dir / ("obj_vl1d" + (f"_st{st_tids}" if st_tids != 2 else ""))
     exe = obj_dir / "Vtb_vlsu_vl1d_stress_wrap"
     if exe.exists() and not rebuild:
         return exe
@@ -199,6 +200,7 @@ def build_verilator_vl1d(build_dir: Path, rebuild: bool = False) -> Path:
         "--exe",
         "--build",
         "--assert",
+        f"-GVLSU_ST_TIDS={st_tids}",
         "-j",
         str(min(4, os.cpu_count() or 4)),
         "--Mdir",
@@ -304,14 +306,18 @@ def main() -> int:
         default="direct",
         help="Memory backend under test (direct = vlsu_top direct mem; vl1d_axi = vpu_portable_top + vlsu_vl1d_axi_adapter)",
     )
+    parser.add_argument("--st-tids", type=int, default=2, choices=[2, 3, 4], help="In-flight store TIDs (VLSU_ST_TIDS)")
     args = parser.parse_args()
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     if args.backend == "vl1d_axi":
-        exe = build_verilator_vl1d(BUILD_DIR, rebuild=args.rebuild)
+        exe = build_verilator_vl1d(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids)
     else:
-        exe = build_verilator(BUILD_DIR, rebuild=args.rebuild)
+        exe = build_verilator(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids)
     init_mem = make_initial_memory()
+    # Private to this configuration, so runners started side by side never read a half-written file
+    art_dir = BUILD_DIR / f"artifacts_{args.backend}_st{args.st_tids}"
+    art_dir.mkdir(exist_ok=True)
 
     results: List[Tuple[str, str, str, str]] = []
     any_fail = False
@@ -321,7 +327,7 @@ def main() -> int:
         if args.only and args.only not in test_label:
             continue
         ops_p, init_p, gmem_p, gvrf_p, meta = generate_golden_artifacts(
-            test_label, asm_file, init_mem, BUILD_DIR
+            test_label, asm_file, init_mem, art_dir
         )
         for seed, profile, commit_delay, seed_lbl in SEED_CONFIGS:
             cmd = [
