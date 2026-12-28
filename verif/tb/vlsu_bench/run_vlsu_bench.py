@@ -140,7 +140,7 @@ def main() -> int:
         if rows:
             rows.sort(key=lambda r: (r.get("suite", r.get("program")), r["lat"], r["rtl"]))
             with open(out / fn, "w", newline="") as f:
-                w = csv.DictWriter(f, fieldnames=list(rows[0]), restval="", lineterminator="\n")
+                w = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for r in rows for k in r)), restval="", lineterminator="\n")
                 w.writeheader()
                 w.writerows(rows)
     print(f"{len(jobs) - bad}/{len(jobs)} runs passed; results in {out}")
