@@ -32,6 +32,7 @@ struct ExpectedBeat {
   uint32_t elem_idx;
   uint64_t paddr;
   uint64_t word_addr;
+  uint32_t be;  // exact byte enables of a contiguous store word, 0 = not checked
 };
 
 struct VecOp {
@@ -150,7 +151,9 @@ static bool load_ops_file(const std::string &path, std::vector<VecOp> &ops) {
       if (!(bss >> bseq >> belem >> bpaddr_s)) return false;
       if (ops.empty() || ops.back().seq_idx != bseq) return false;
       uint64_t bpaddr = std::stoull(bpaddr_s, nullptr, 16);
-      ops.back().exp_beats.push_back({belem, bpaddr, bpaddr & ~7ULL});
+      uint32_t bbe = 0;
+      bss >> bbe;
+      ops.back().exp_beats.push_back({belem, bpaddr, bpaddr & ~7ULL, bbe});
       continue;
     }
     std::istringstream iss(line);
@@ -732,6 +735,13 @@ int main(int argc, char **argv) {
               ord_tag_valid = true;
               ord_seq_tag = st.seq_idx;
               ord_elem_tag = eb.elem_idx;
+            }
+            if (eb.be != 0 && (dreq_paddr != eb.paddr || dreq_be != eb.be)) {
+              std::ostringstream oss;
+              oss << "FAIL [STORE_BEAT_MISMATCH] cycle=" << cycle << " (" << st.desc << ") expected_addr=0x"
+                  << std::hex << eb.paddr << " be=0x" << eb.be << " observed_addr=0x" << dreq_paddr
+                  << " be=0x" << int(dreq_be);
+              record_fail(oss.str());
             }
             st.beat_idx++;
             if (st.beat_idx == st.exp_beats.size()) {

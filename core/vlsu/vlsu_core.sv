@@ -18,9 +18,11 @@
 //                - T1: Registered has_more / init_done / pend_zero flags per IQ entry.
 //                - T2: Direct 1-hot cq_merge_oh / cq_alloc_oh + local cq_q[c].waiter_cnt.
 //                - T3: Single-stage 56b AGU (folding +8 & parallel base+cfboff) + flat RR mux.
-//                - F1: Beat path for single-field unit-stride, mask and whole-register loads: one
+//                - F1: Beat path for single-field unit-stride, mask and whole-register ops: one
 //                      8 B memory word per cycle for every EEW, offset, vstart and mask. The
 //                      element path keeps strided, indexed, segmented and fault-only-first ops.
+//                - F2: Store beats combine the current and previous 8 B source words (residue
+//                      register) through one byte rotator, so no beat needs two VRF reads.
 
 module vlsu_core
   import vpu_pkg::*;
@@ -183,6 +185,8 @@ module vlsu_core
     logic [3:0]               regs_per_field;
     logic [VL_W-1:0]          vl;
     logic                     vm;
+    logic                     beat;          // F1: vl and issue_cnt count bytes, not elements
+    logic [2:0]               rot;           // F2: constant source-to-memory byte rotation
     logic [4:0]               vs3;
     logic [4:0]               vs2;
     logic [ADDR_W-1:0]        base_addr;
@@ -636,6 +640,8 @@ module vlsu_core
     exp_valid        = cand_valid && !cand_mask_skip && !exp_raw_blocked;
   end
 
+  logic [VL_W-1:0]   st_cnt_step;
+  logic [ADDR_W-1:0] st_addr_step;
   logic [VL_W-1:0]   exp_cnt_step;
   logic [ADDR_W-1:0] exp_addr_step;
   assign exp_cnt_step  = iq_q[cand_iq_idx].beat ? {{(VL_W-4){1'b0}}, exp_beat_bytes} : VL_W'(1);
@@ -752,10 +758,33 @@ module vlsu_core
     end
   end
 
+  // F2: byte cursor of the head store beat. When its bytes span two 8 B source words, the lower word
+  // comes from the residue register and the VRF supplies the upper one, so LMUL register crossings
+  // cost nothing. Every consumed beat reloads the residue, including beats skipped by the mask. Only
+  // a first beat that already spans two words (vstart != 0) needs one priming cycle.
+  logic [63:0] st_res_q;
+  logic        st_res_valid_q;
+  logic [3:0]  st_beat_bytes;
+  logic        st_beat_span;
+  logic        st_prime;
+  logic        st_advance;
+  logic [6:0]  st_src_word;
+  logic [63:0] st_src_data;
+  always_comb begin
+    automatic sq_entry_t  sc    = sq_q[sq_exec_ptr_q];
+    automatic logic [3:0] b_mem = 4'd8 - {1'b0, sc.cur_addr[2:0]};
+    automatic logic [3:0] b_len = beat_bytes_left(sc.vl, sc.issue_cnt);
+    st_beat_bytes = (b_len < b_mem) ? b_len : b_mem;
+    st_beat_span  = sc.beat && (({1'b0, sc.issue_cnt[2:0]} + st_beat_bytes) > 4'd8);
+    st_prime      = st_head_valid && st_beat_span && !st_res_valid_q;
+    st_src_word   = sc.issue_cnt[9:3] + 7'(st_beat_span && st_res_valid_q);
+  end
+
   // Direct read addresses of store data (vs3 -> rd0) & store index (vs2 -> rd2) from shared VRF
   logic [8:0] st_total_boff_comb;
   logic [8:0] st_idx_total_boff_comb;
-  assign st_total_boff_comb     = elem_to_total_boff(sq_q[sq_exec_ptr_q].issue_cnt, sq_q[sq_exec_ptr_q].eew);
+  assign st_total_boff_comb     = sq_q[sq_exec_ptr_q].beat ? {st_src_word[5:0], 3'b000}
+                                : elem_to_total_boff(sq_q[sq_exec_ptr_q].issue_cnt, sq_q[sq_exec_ptr_q].eew);
   assign st_idx_total_boff_comb = elem_to_total_boff(sq_q[sq_exec_ptr_q].issue_cnt, sq_q[sq_exec_ptr_q].idx_eew);
   assign vrf_rd0_vreg_o         = sq_q[sq_exec_ptr_q].vs3
                                 + calc_field_vreg_off(sq_q[sq_exec_ptr_q].field_cnt, sq_q[sq_exec_ptr_q].regs_per_field)
@@ -775,9 +804,11 @@ module vlsu_core
     automatic logic [3:0]        st_avail0        = 4'd8 - {1'b0, st_boff0};
     automatic logic              st_crosses       = (st_elem_size > st_avail0);
     // D5: EEW-aligned hierarchical extractor replaces 8x 64:1 byte-mux loop
-    automatic logic [63:0]       st_elem_bytes64  = extract_aligned_elem(vrf_rd0_data_i, st_vrf_boff, sc.eew);
+    automatic logic [63:0]       st_elem_bytes64  = extract_aligned_elem(vrf_rd0_data_i, st_vrf_boff, sc.beat ? EEW_64 : sc.eew);
     automatic logic [63:0]       st_sub_data_lo   = 64'd0;
     automatic logic              has_older_waiter = 1'b0;
+    automatic logic [7:0]        b_be             = 8'd0;
+    automatic logic [63:0]       b_src            = 64'd0;
 
     if (!sc.sub_phase) begin
       st_sub_word_addr  = st_elem_addr[ADDR_W-1:3];
@@ -798,9 +829,30 @@ module vlsu_core
     st_be    = nbytes_to_mask(st_sub_nbytes) << st_sub_mem_boff;
     st_wdata = st_sub_data_lo << ({3'd0, st_sub_mem_boff} * 6'd8);
 
+    st_src_data = st_elem_bytes64;
+    b_be = nbytes_to_mask(st_beat_bytes)
+         & (sc.vm ? 8'hFF : beat_mask_lanes(v0_mask_i, sc.issue_cnt[8:0], sc.eew));
+    if (sc.beat) begin
+      // F2: source byte k comes from the residue if it precedes the current word, then one rotation
+      // by (source offset - memory offset), which is constant for the whole op, aligns all lanes.
+      for (int k = 0; k < 8; k++) begin
+        b_src[k*8 +: 8] = (st_beat_span && (3'(k) >= sc.issue_cnt[2:0])) ? st_res_q[k*8 +: 8]
+                                                                         : st_src_data[k*8 +: 8];
+      end
+      for (int m = 0; m < 8; m++) begin
+        st_wdata[m*8 +: 8] = b_src[{3'(m) + sc.rot, 3'b000} +: 8];
+      end
+      st_sub_word_addr  = sc.cur_addr[ADDR_W-1:3];
+      st_sub_last_piece = 1'b1;
+      st_paddr          = {st_sub_word_addr, 3'b000};
+      st_size           = 3'd3;
+      st_be             = b_be << sc.cur_addr[2:0];
+    end
+
     st_head_valid     = sc.valid && sc.committed && !sc.killed && (sc.init_rem == 10'd0) && (sc.issue_cnt < sc.vl);
     st_head_mask_skip = st_head_valid && !sc.sub_phase && (sc.field_cnt == 3'd0) && !sc.vm && !v0_mask_i[sc.issue_cnt[8:0]];
-    st_head_active    = st_head_valid && !st_head_mask_skip;
+    if (sc.beat) st_head_mask_skip = st_head_valid && !st_prime && (b_be == 8'd0);
+    st_head_active    = st_head_valid && !st_head_mask_skip && !st_prime;
 
     // Free store TID slot (TIDs 14..15) & same-word inflight store WAW ordering
     st_has_free_tid  = 1'b0;
@@ -937,6 +989,9 @@ module vlsu_core
   end
 
   assign store_req_fire = sel_store_req && mem_req_ready_i;
+  assign st_advance     = st_prime || st_head_mask_skip || store_req_fire;
+  assign st_cnt_step    = sq_q[sq_exec_ptr_q].beat ? {{(VL_W-4){1'b0}}, st_beat_bytes} : VL_W'(1);
+  assign st_addr_step   = sq_q[sq_exec_ptr_q].beat ? {{(ADDR_W-4){1'b0}}, st_beat_bytes} : sq_q[sq_exec_ptr_q].stride_eff;
   assign load_req_fire  = sel_load_req  && mem_req_ready_i;
 
   // ---------------------------------------------------------------------------
@@ -1066,6 +1121,7 @@ module vlsu_core
       rr_iq_ptr_q        <= 2'd0;
       sq_alloc_ptr_q     <= 2'd0;
       sq_exec_ptr_q      <= 2'd0;
+      st_res_valid_q     <= 1'b0;
       ff_hold_valid_q    <= 1'b0;
       ff_hold_vreg_q     <= 5'd0;
       ff_hold_boff_q     <= 6'd0;
@@ -1324,8 +1380,8 @@ module vlsu_core
       end
 
       if (st_head_mask_skip) begin
-        sq_q[sq_exec_ptr_q].issue_cnt <= sq_q[sq_exec_ptr_q].issue_cnt + 10'd1;
-        sq_q[sq_exec_ptr_q].cur_addr  <= sq_q[sq_exec_ptr_q].cur_addr + sq_q[sq_exec_ptr_q].stride_eff;
+        sq_q[sq_exec_ptr_q].issue_cnt <= sq_q[sq_exec_ptr_q].issue_cnt + st_cnt_step;
+        sq_q[sq_exec_ptr_q].cur_addr  <= sq_q[sq_exec_ptr_q].cur_addr + st_addr_step;
       end else if (store_req_fire) begin
         st_inflight_q[st_free_tid_slot].valid     <= 1'b1;
         st_inflight_q[st_free_tid_slot].sq_idx    <= sq_exec_ptr_q;
@@ -1343,8 +1399,8 @@ module vlsu_core
           sq_q[sq_exec_ptr_q].sub_phase <= 1'b0;
           if (sq_q[sq_exec_ptr_q].field_cnt == sq_q[sq_exec_ptr_q].nf) begin
             sq_q[sq_exec_ptr_q].field_cnt <= 3'd0;
-            sq_q[sq_exec_ptr_q].issue_cnt <= sq_q[sq_exec_ptr_q].issue_cnt + 10'd1;
-            sq_q[sq_exec_ptr_q].cur_addr  <= sq_q[sq_exec_ptr_q].cur_addr + sq_q[sq_exec_ptr_q].stride_eff;
+            sq_q[sq_exec_ptr_q].issue_cnt <= sq_q[sq_exec_ptr_q].issue_cnt + st_cnt_step;
+            sq_q[sq_exec_ptr_q].cur_addr  <= sq_q[sq_exec_ptr_q].cur_addr + st_addr_step;
           end else begin
             sq_q[sq_exec_ptr_q].field_cnt <= sq_q[sq_exec_ptr_q].field_cnt + 3'd1;
           end
@@ -1356,7 +1412,11 @@ module vlsu_core
       end
 
       // Advance sq_exec_ptr_q when head store completes or was killed
+      if (st_advance) begin
+        st_res_valid_q <= 1'b1;
+      end
       if (st_head_done || (sq_q[sq_exec_ptr_q].valid && sq_q[sq_exec_ptr_q].killed)) begin
+        st_res_valid_q            <= 1'b0;
         sq_q[sq_exec_ptr_q].valid <= 1'b0;
         sq_exec_ptr_q             <= sq_exec_ptr_q + 2'd1;
         for (int i = 0; i < IQ_DEPTH; i++) begin
@@ -1413,7 +1473,9 @@ module vlsu_core
           sq_q[sq_alloc_ptr_q].is_ordered     <= vlsu_disp_uop_i.is_ordered;
           sq_q[sq_alloc_ptr_q].nf             <= vlsu_disp_uop_i.nf;
           sq_q[sq_alloc_ptr_q].regs_per_field <= vlsu_disp_uop_i.regs_per_field;
-          sq_q[sq_alloc_ptr_q].vl             <= vlsu_disp_uop_i.vl;
+          sq_q[sq_alloc_ptr_q].vl             <= disp_beat ? disp_vl_bytes : vlsu_disp_uop_i.vl;
+          sq_q[sq_alloc_ptr_q].beat           <= disp_beat;
+          sq_q[sq_alloc_ptr_q].rot            <= 3'd0 - vlsu_disp_uop_i.base_addr[2:0];
           sq_q[sq_alloc_ptr_q].vm             <= vlsu_disp_uop_i.vm;
           sq_q[sq_alloc_ptr_q].vs3            <= vlsu_disp_uop_i.vd_vs3;
           sq_q[sq_alloc_ptr_q].vs2            <= vlsu_disp_uop_i.vs2;
@@ -1423,7 +1485,8 @@ module vlsu_core
           sq_q[sq_alloc_ptr_q].init_rem       <= disp_init_rem;
           sq_q[sq_alloc_ptr_q].min_word       <= disp_min_word;
           sq_q[sq_alloc_ptr_q].max_word       <= disp_max_word;
-          sq_q[sq_alloc_ptr_q].issue_cnt      <= vlsu_disp_uop_i.vstart;
+          sq_q[sq_alloc_ptr_q].issue_cnt      <= disp_beat ? (vlsu_disp_uop_i.vstart << vlsu_disp_uop_i.eew)
+                                                           : vlsu_disp_uop_i.vstart;
           sq_q[sq_alloc_ptr_q].field_cnt      <= 3'd0;
           sq_q[sq_alloc_ptr_q].sub_phase      <= 1'b0;
           sq_q[sq_alloc_ptr_q].inflight_cnt   <= 2'd0;
@@ -1438,7 +1501,22 @@ module vlsu_core
     end
   end
 
+  // F2: reset-free residue payload
+  always_ff @(posedge clk_i) begin
+    if (st_advance) st_res_q <= st_src_data;
+  end
+
 `ifndef SYNTHESIS
+  // F2: a spanning beat must combine with exactly the source word before the one on the read port
+  logic [6:0] st_res_word_q;
+  always_ff @(posedge clk_i) if (st_advance) st_res_word_q <= st_src_word;
+  a_st_residue_sync : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      (st_head_valid && st_beat_span && st_res_valid_q) |-> (st_src_word == st_res_word_q + 7'd1))
+  else $error("[vlsu_core] store residue out of step with the byte cursor");
+  a_st_beat_be : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      (sel_store_req && sq_q[sq_exec_ptr_q].beat) |-> (st_be != 8'd0))
+  else $error("[vlsu_core] store beat without active bytes");
+
   final begin
     $display("[vlsu_top] ENABLE_VLSU_COALESCE=%0d VLSU_COALESCE_WAIT=%0d vlsu_elem_req_cnt=%0d vlsu_l1d_req_cnt=%0d vlsu_coalesced_cnt=%0d vlsu_store_req_cnt=%0d vlsu_ff_trunc_cnt=%0d vlsu_ff_exc_cnt=%0d",
              ENABLE_VLSU_COALESCE, VLSU_COALESCE_WAIT, vlsu_elem_req_cnt, vlsu_l1d_req_cnt,

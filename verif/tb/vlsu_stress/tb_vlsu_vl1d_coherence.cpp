@@ -1496,6 +1496,40 @@ static bool run_C10(CoherenceTB& tb) {
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// C11: WCB flush timing. A partial line waits WCB_IDLE_FLUSH_CYC (96) while an entry is free, but only
+//      WCB_FULL_FLUSH_CYC (8) once all four entries are taken. No data may be lost either way.
+// -----------------------------------------------------------------------------
+static bool run_C11(CoherenceTB& tb) {
+    int first_aw[5] = {};
+    for (int lines = 1; lines <= 4; ++lines) {
+        tb.reset();
+        tb.fixed_wr_lat = 20;
+        tb.enable_bp    = false;
+        const uint64_t L = MEM_BASE + 0x30000;
+        auto val = [&](int i) { return 0xC110000000000000ULL + uint64_t(lines * 16 + i); };
+        for (int i = 0; i < 4; ++i) tb.dram_write64(L + i * 64ULL, 0);
+        const uint64_t aw0 = tb.axi_aw_cnt;
+        for (int i = 0; i < lines; ++i)
+            if (!tb.issue_direct_req(true, L + i * 64ULL, 3, 0xFF, val(i), uint8_t(14 + (i & 1)), true, true)) return false;
+        int n = 0;
+        while (tb.axi_aw_cnt == aw0 && n < 300) { tb.step_cycle(); n++; }
+        first_aw[lines] = n;
+        if (!tb.wait_all_idle()) { std::printf("[C11] FAIL: timeout with %d lines\n", lines); return false; }
+        for (int i = 0; i < lines; ++i)
+            if (tb.dram_read64(L + i * 64ULL) != val(i)) { std::printf("[C11] FAIL: store lost\n"); return false; }
+        const bool ok = lines < 4 ? (n >= 80 && n <= 110) : (n >= 1 && n <= 20);
+        if (!ok) {
+            std::printf("[C11] FAIL: %d open lines, first flush after %d cycles\n", lines, n);
+            return false;
+        }
+    }
+    tb.dut->tb_direct_en_i = 0;
+    std::printf("[C11] PASS  first flush after %d/%d/%d cycles with 1/2/3 lines open, %d with all 4\n", first_aw[1],
+                first_aw[2], first_aw[3], first_aw[4]);
+    return true;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
 
@@ -1526,6 +1560,7 @@ int main(int argc, char** argv) {
         {"C8", run_C8},
         {"C9", run_C9},
         {"C10", run_C10},
+        {"C11", run_C11},
     };
 
     int passed = 0, total = 0;

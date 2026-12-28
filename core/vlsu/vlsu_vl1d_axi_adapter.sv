@@ -37,7 +37,8 @@ module vlsu_vl1d_axi_adapter
     parameter int unsigned VL1D_LINE_BYTES    = 64,
     parameter int unsigned MSHR_DEPTH         = 8,
     parameter int unsigned WCB_DEPTH          = 4,
-    parameter int unsigned WCB_IDLE_FLUSH_CYC = 32,
+    parameter int unsigned WCB_IDLE_FLUSH_CYC = 96, // idle cycles before a partial line drains (<= 255)
+    parameter int unsigned WCB_FULL_FLUSH_CYC = 8,  // the same while no WCB entry is free
     parameter int unsigned ADDR_W             = VLSU_ADDR_W,
     parameter int unsigned DATA_W             = VLSU_DATA_W,
     parameter int unsigned TID_W              = VLSU_TID_W,
@@ -780,7 +781,10 @@ module vlsu_vl1d_axi_adapter
     for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
       automatic logic [WCB_IDX_W-1:0] idx = wcb_rr_q + WCB_IDX_W'(i);
       automatic logic full_line  = &wcb_q[idx].word_touched;
-      automatic logic idle_hit   = (wcb_q[idx].idle_cnt >= 8'(WCB_IDLE_FLUSH_CYC));
+      // Two thresholds: a partial line may wait long for the rest of its bytes (e.g. the next misaligned
+      // store, still waiting for its load data), but not while it keeps a new line from being opened.
+      automatic logic idle_hit   = (wcb_q[idx].idle_cnt >= 8'(WCB_IDLE_FLUSH_CYC)) ||
+                                   (!wcb_has_free && (wcb_q[idx].idle_cnt >= 8'(WCB_FULL_FLUSH_CYC)));
       if (!wcb_drain_cand_valid && (wcb_q[idx].state == WCB_OPEN) &&
           (wcb_q[idx].force_drain || full_line || idle_hit || host_drain_wcb_i)) begin
         wcb_drain_cand_valid = 1'b1;

@@ -15,7 +15,8 @@ module tb_vlsu_vl1d_stress_wrap
     parameter int unsigned VL1D_LINE_BYTES      = 64,
     parameter int unsigned MSHR_DEPTH           = 8,
     parameter int unsigned WCB_DEPTH            = 4,
-    parameter int unsigned WCB_IDLE_FLUSH_CYC   = 32
+    parameter int unsigned WCB_IDLE_FLUSH_CYC   = 96,
+    parameter int unsigned WCB_FULL_FLUSH_CYC   = 8
 ) (
     input  logic        clk_i,
     input  logic        rst_ni,
@@ -216,7 +217,8 @@ module tb_vlsu_vl1d_stress_wrap
       .VL1D_LINE_BYTES    (VL1D_LINE_BYTES),
       .MSHR_DEPTH         (MSHR_DEPTH),
       .WCB_DEPTH          (WCB_DEPTH),
-      .WCB_IDLE_FLUSH_CYC (WCB_IDLE_FLUSH_CYC)
+      .WCB_IDLE_FLUSH_CYC (WCB_IDLE_FLUSH_CYC),
+      .WCB_FULL_FLUSH_CYC (WCB_FULL_FLUSH_CYC)
   ) i_vlsu_vl1d_axi_adapter (
       .clk_i                  (clk_i),
       .rst_ni                 (rst_ni),

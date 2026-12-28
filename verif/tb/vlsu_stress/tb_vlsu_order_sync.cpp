@@ -25,6 +25,8 @@ struct PendingRsp {
 
 static constexpr uint64_t MEM_BASE = 0x80010000ULL;
 static constexpr size_t   MEM_SIZE = 4096;
+// CHECK 3 stores 4 x e32 = 16 aligned bytes: one request per 8-byte beat on the unit-stride fast path
+static constexpr uint64_t EXP_STORE_REQS = 2;
 
 int main(int argc, char **argv) {
   Verilated::commandArgs(argc, argv);
@@ -256,7 +258,7 @@ int main(int argc, char **argv) {
     bool st_done_now = (top->host_result_valid_o && top->host_result_id_o == 3);
     if (st_done_now) got_st_res = true;
     // Before final store completes, vlsu_st_pending_o must remain 1 while pending stores exist
-    bool expect_pend = (!got_st_res && (!pending.empty() || store_reqs_seen < 4));
+    bool expect_pend = (!got_st_res && (!pending.empty() || store_reqs_seen < EXP_STORE_REQS));
     step_cycle(3, 8, expect_pend);
     if (got_st_res) break;
   }
@@ -275,9 +277,10 @@ int main(int argc, char **argv) {
     std::cerr << "ERROR: vlsu_st_pending_o remained 1 after all stores completed!\n";
     errors++;
   }
-  if (store_reqs_seen != 4 || st_addr_valid_matches != 4) {
+  if (store_reqs_seen != EXP_STORE_REQS || st_addr_valid_matches != EXP_STORE_REQS) {
     std::cerr << "ERROR: store_reqs_seen=" << store_reqs_seen
-              << " st_addr_valid_matches=" << st_addr_valid_matches << " (expected 4/4)\n";
+              << " st_addr_valid_matches=" << st_addr_valid_matches << " (expected " << EXP_STORE_REQS
+              << "/" << EXP_STORE_REQS << ")\n";
     errors++;
   }
   if (load_reqs_while_stalled != 0) {

@@ -29,7 +29,8 @@ module vlsu_top
     parameter int unsigned VL1D_LINE_BYTES        = 64,
     parameter int unsigned VL1D_MSHR_DEPTH        = 8,
     parameter int unsigned VL1D_WCB_DEPTH         = 4,
-    parameter int unsigned VL1D_WCB_IDLE_FLUSH    = 32,
+    parameter int unsigned VL1D_WCB_IDLE_FLUSH    = 96,
+    parameter int unsigned VL1D_WCB_FULL_FLUSH    = 8,
     // CVXIF Types
     parameter int unsigned NrRgprPorts            = 2,
     parameter int unsigned XLEN                   = 64,
@@ -360,6 +361,7 @@ module vlsu_top
           .MSHR_DEPTH         (VL1D_MSHR_DEPTH),
           .WCB_DEPTH          (VL1D_WCB_DEPTH),
           .WCB_IDLE_FLUSH_CYC (VL1D_WCB_IDLE_FLUSH),
+          .WCB_FULL_FLUSH_CYC (VL1D_WCB_FULL_FLUSH),
           .ADDR_W             (PLEN),
           .DATA_W             (XLEN),
           .TID_W              (DcacheIdWidth),

@@ -281,8 +281,8 @@ def generate_golden_artifacts(
                 f"{op.expect_ff_exc} {op.expect_ff_trunc} {op.post_vl} {op.post_vstart} {op.desc}\n"
             )
             if (op.is_store or op.expect_ordered) and op.exp_beats:
-                for elem_idx, paddr in op.exp_beats:
-                    f.write(f"B {op.seq_idx} {elem_idx} {paddr:016x}\n")
+                for elem_idx, paddr, *be in op.exp_beats:
+                    f.write(f"B {op.seq_idx} {elem_idx} {paddr:016x} {be[0] if be else 0}\n")
 
     meta = {
         "use_fault_win": 1 if use_fault_win else 0,

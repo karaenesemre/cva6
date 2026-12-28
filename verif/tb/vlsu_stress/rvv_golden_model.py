@@ -90,7 +90,7 @@ class VectorOpRecord:
     kill_delay: int = 0
     expect_ff_exc: int = 0
     expect_ff_trunc: int = 0
-    exp_beats: List[Tuple[int, int]] = field(default_factory=list)  # list of (elem_idx, paddr)
+    exp_beats: List[Tuple[int, ...]] = field(default_factory=list)  # (elem_idx, paddr[, byte enables])
     # Architectural snapshots AFTER this vector instruction retires
     post_vrf_crc: int = 0
     post_vl: int = 0
@@ -277,7 +277,18 @@ class RVV10GoldenModel:
         rs2_used = 1 if mop == 0b10 else 0
         exp_beats: List[Tuple[int, int]] = []
 
+        # Single-field contiguous stores issue one request per non-empty 8 B word
+        word_beats = is_store and mop == 0b00 and (rs2_lumop != 0 or nf == 0)
+
         def record_beats(elem_i: int, faddr: int, nbytes: int) -> None:
+            if word_beats:
+                for a in range(faddr, faddr + nbytes):
+                    if exp_beats and exp_beats[-1][1] == (a & ~7):
+                        e, w, be = exp_beats[-1]
+                        exp_beats[-1] = (e, w, be | 1 << (a & 7))
+                    else:
+                        exp_beats.append((elem_i, a & ~7, 1 << (a & 7)))
+                return
             boff = faddr & 7
             avail0 = 8 - boff
             exp_beats.append((elem_i, faddr))
