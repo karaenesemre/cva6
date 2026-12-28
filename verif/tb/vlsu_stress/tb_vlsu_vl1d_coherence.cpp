@@ -1165,6 +1165,182 @@ static bool run_C6(CoherenceTB& tb) {
     return true;
 }
 
+// Drive one direct request and hold it for exactly one accepted cycle; returns false if not ready now
+static bool try_direct(CoherenceTB& tb, bool st, uint64_t addr, uint64_t wdata, uint8_t tid) {
+    tb.dut->tb_direct_en_i = 1;
+    tb.dut->eval();
+    if (!tb.dut->tb_req_ready_o) return false;
+    return tb.issue_direct_req(st, addr, 3, 0xFF, wdata, tid, true, true);
+}
+
+// -----------------------------------------------------------------------------
+// C7: Scalar snoops land on both requests held in a FULL mem_req skid
+// -----------------------------------------------------------------------------
+static bool run_C7(CoherenceTB& tb) {
+    tb.reset();
+    tb.fixed_rd_lat = 6;
+    tb.enable_bp    = false;
+    const uint64_t L[3] = {MEM_BASE + 0x8000, MEM_BASE + 0x8040, MEM_BASE + 0x8080};
+    for (int l = 0; l < 3; ++l)
+        for (int w = 0; w < 8; ++w) tb.dram_write64(L[l] + w * 8ULL, 0x0100 * (l + 1) + w);
+
+    // Warm all three lines
+    for (int l = 0; l < 3; ++l) tb.issue_direct_req(false, L[l], 3, 0xFF, 0, uint8_t(l), true, true);
+    if (!tb.wait_all_idle() || tb.direct_rsps.size() != 3) { std::printf("[C7] FAIL: warm-up\n"); return false; }
+    tb.direct_rsps.clear();
+    const uint64_t miss0 = tb.dut->vl1d_rd_miss_o, snp0 = tb.dut->vl1d_snoop_inval_o;
+
+    // Block the response channel: load 0 completes its lookup, loads 1 and 2 fill the skid
+    tb.dut->tb_rsp_ready_i = 0;
+    for (int l = 0; l < 3; ++l) {
+        if (!try_direct(tb, false, L[l], 0, uint8_t(4 + l))) {
+            std::printf("[C7] FAIL: skid refused load %d early\n", l); return false;
+        }
+    }
+    tb.step_cycle();
+    if (!tb.dut->dbg_skid_full_o) { std::printf("[C7] FAIL: skid not full\n"); return false; }
+
+    // Snoop the spill entry first, then the head, both while the skid is full. The head snoop
+    // turns a stalled hit into a miss, which may then leave the skid without a response slot.
+    tb.pulse_scalar_write64(L[2], 0xD00D000000000002ULL);
+    if (!tb.dut->dbg_skid_full_o || !tb.direct_rsps.empty()) {
+        std::printf("[C7] FAIL: skid not full at the second snoop\n"); return false;
+    }
+    tb.pulse_scalar_write64(L[1], 0xD00D000000000001ULL);
+    for (int i = 0; i < 5; ++i) tb.step_cycle();
+    tb.dut->tb_rsp_ready_i = 1;
+    for (int i = 0; i < 400 && tb.direct_rsps.size() < 3; ++i) tb.step_cycle();
+    const uint64_t exp[3] = {0x0100, 0xD00D000000000001ULL, 0xD00D000000000002ULL};
+    if (tb.direct_rsps.size() != 3) { std::printf("[C7] FAIL: lost response\n"); return false; }
+    unsigned seen = 0;
+    for (const auto& r : tb.direct_rsps) {
+        const int l = int(r.tid) - 4;
+        if (l < 0 || l > 2 || (seen >> l & 1U) || r.error || r.rdata != exp[l]) {
+            std::printf("[C7] FAIL [STALE_DATA]: tid=%u got=0x%016llx exp=0x%016llx\n", r.tid,
+                        (unsigned long long)r.rdata, (l < 0 || l > 2) ? 0ULL : (unsigned long long)exp[l]);
+            return false;
+        }
+        seen |= 1U << l;
+    }
+    const uint64_t dm = tb.dut->vl1d_rd_miss_o - miss0, ds = tb.dut->vl1d_snoop_inval_o - snp0;
+    if (dm != 2 || ds != 2) {
+        std::printf("[C7] FAIL: miss_delta=%llu snoop_delta=%llu (expected 2/2)\n",
+                    (unsigned long long)dm, (unsigned long long)ds);
+        return false;
+    }
+    if (!tb.wait_all_idle()) { std::printf("[C7] FAIL: timeout\n"); return false; }
+    tb.dut->tb_direct_en_i = 0;
+    std::printf("[C7] PASS  cycles=%llu skid_full_snoops=2 miss_delta=2 (waiting loads re-fetched)\n",
+                (unsigned long long)tb.cyc);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// C8: WCB drain while the mem_req skid is FULL of stores
+//   A: direct stores, drain forced while both skid entries wait on a full response FIFO
+//   B: RVV stores through the VPU, drain driven exactly as ariane.sv does
+// -----------------------------------------------------------------------------
+static bool run_C8(CoherenceTB& tb) {
+    tb.reset();
+    tb.fixed_wr_lat = 6;
+    tb.enable_bp    = false;
+    const uint64_t D = MEM_BASE + 0x9000;
+    auto pat = [](int i) { return 0xC800000000000000ULL + uint64_t(i) * 0x10001ULL; };
+    for (int w = 0; w < 24; ++w) tb.dram_write64(D + w * 8ULL, 0x5A5A5A5A5A5A5A5AULL);
+
+    // 8 stores (4 words in each of 2 lines) fill the response FIFO; 2 more fill the skid
+    tb.dut->tb_rsp_ready_i = 0;
+    auto addr = [&](int i) { return D + uint64_t(i / 4) * 64 + uint64_t(i % 4) * 8; };
+    for (int i = 0; i < 10; ++i) {
+        if (!try_direct(tb, true, addr(i), pat(i), uint8_t(i))) {
+            std::printf("[C8] FAIL: skid refused store %d early\n", i); return false;
+        }
+    }
+    tb.step_cycle();
+    if (!tb.dut->dbg_skid_full_o) { std::printf("[C8] FAIL: skid not full\n"); return false; }
+    const uint64_t fl0 = tb.dut->vl1d_wcb_flush_o;
+    tb.dut->host_drain_wcb_i = 1;
+    for (int i = 0; i < 28; ++i) tb.step_cycle();  // shorter than WCB_IDLE_FLUSH_CYC
+    if (!tb.dut->dbg_skid_full_o || tb.dut->vl1d_wcb_flush_o != fl0 + 2) {
+        std::printf("[C8] FAIL: drain under full skid flushed %llu lines (expected 2)\n",
+                    (unsigned long long)(tb.dut->vl1d_wcb_flush_o - fl0));
+        return false;
+    }
+    for (int i = 0; i < 10; ++i) {
+        const uint64_t e = i < 8 ? pat(i) : 0x5A5A5A5A5A5A5A5AULL;
+        if (tb.dram_read64(addr(i)) != e) {
+            std::printf("[C8] FAIL: DRAM word %d wrong while skid held\n", i); return false;
+        }
+    }
+    tb.dut->tb_rsp_ready_i = 1;
+    if (!tb.wait_all_idle()) { std::printf("[C8] FAIL: timeout after release\n"); return false; }
+    tb.dut->host_drain_wcb_i = 0;
+    for (int i = 0; i < 10; ++i) {
+        if (tb.direct_rsps.size() != 10 || tb.direct_rsps[i].tid != i || tb.dram_read64(addr(i)) != pat(i)) {
+            std::printf("[C8] FAIL: store %d lost, reordered or corrupted\n", i); return false;
+        }
+    }
+    tb.dut->tb_direct_en_i = 0;
+
+    // Part B: 8 distinct partial lines overrun the 4-entry WCB, so stores back up into the skid
+    tb.fixed_wr_lat = 40;
+    const uint64_t SRC = MEM_BASE + 0xA000, DST = MEM_BASE + 0xB000;
+    for (int w = 0; w < 8; ++w) tb.dram_write64(SRC + w * 8ULL, pat(100 + w));
+    for (int l = 0; l < 8; ++l)
+        for (int w = 0; w < 8; ++w) {
+            tb.dram_write64(DST + l * 64ULL + w * 8ULL, 0);
+            tb.scalar_l1d.read64(DST + l * 64ULL + w * 8ULL, tb.dram);  // scalar L1D holds old data
+        }
+    tb.issue_rvv_op(enc_vsetivli(0, 8, 0x18), 0, 0, 0);
+    tb.issue_rvv_op(enc_vle(4, 10, 7), SRC, 0, 1);
+    tb.issue_rvv_op(enc_vsetivli(0, 4, 0x18), 0, 0, 0);
+    int full_cyc = 0, drain_cyc = 0, next = 0;
+    bool done = false;
+    uint8_t id = 200;
+    for (int i = 0; i < 4000 && !done; ++i) {
+        // Keep issuing while the host load waits, so new stores race the drain
+        const bool iss = next < 8;
+        tb.dut->host_issue_valid_i    = iss;
+        tb.dut->host_commit_valid_i   = iss;
+        tb.dut->host_issue_instr_i    = enc_vse(4, 11, 7);
+        tb.dut->host_issue_id_i       = id;
+        tb.dut->host_commit_id_i      = id;
+        tb.dut->host_issue_rs0_i      = DST + uint64_t(next) * 64;
+        tb.dut->host_issue_rs_valid_i = 1;
+        tb.dut->host_drain_wcb_i      = 0;
+        tb.dut->eval();
+        tb.dut->host_drain_wcb_i = !tb.dut->vlsu_st_pending_o;  // ariane.sv: waiting && !st_pending
+        tb.dut->eval();
+        const bool acc = iss && tb.dut->host_issue_ready_o;
+        full_cyc += tb.dut->dbg_skid_full_o;
+        drain_cyc += tb.dut->host_drain_wcb_i && tb.dut->vl1d_st_busy_o;
+        tb.step_cycle();
+        if (acc) { next++; id++; }
+        tb.dut->eval();
+        done = next == 8 && !tb.dut->dbg_vlsu_busy_o && !tb.dut->vlsu_st_pending_o && !tb.dut->vl1d_st_busy_o;
+    }
+    tb.dut->host_issue_valid_i = tb.dut->host_commit_valid_i = tb.dut->host_drain_wcb_i = 0;
+    if (!done || full_cyc == 0 || drain_cyc == 0) {
+        std::printf("[C8] FAIL: scenario not reached (done=%d skid_full_cycles=%d drain_cycles=%d)\n",
+                    done, full_cyc, drain_cyc);
+        return false;
+    }
+    // Busy just dropped: the scalar side must now see every byte
+    for (int l = 0; l < 8; ++l)
+        for (int w = 0; w < 8; ++w) {
+            const uint64_t e = w < 4 ? pat(100 + w) : 0;
+            const uint64_t g = tb.scalar_l1d.read64(DST + l * 64ULL + w * 8ULL, tb.dram);
+            if (g != e) {
+                std::printf("[C8] FAIL [SCALAR_STALE_READ]: line %d word %d got=0x%016llx exp=0x%016llx\n", l, w,
+                            (unsigned long long)g, (unsigned long long)e);
+                return false;
+            }
+        }
+    std::printf("[C8] PASS  cycles=%llu skid_full_cycles=%d drain_cycles=%d (no store lost or hidden)\n",
+                (unsigned long long)tb.cyc, full_cyc, drain_cyc);
+    return true;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
 
@@ -1191,6 +1367,8 @@ int main(int argc, char** argv) {
         {"C4", run_C4},
         {"C5", run_C5},
         {"C6", run_C6},
+        {"C7", run_C7},
+        {"C8", run_C8},
     };
 
     int passed = 0, total = 0;

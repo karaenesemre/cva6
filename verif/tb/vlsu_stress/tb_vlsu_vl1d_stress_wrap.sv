@@ -160,6 +160,7 @@ module tb_vlsu_vl1d_stress_wrap
   assign host_result_exccode_o  = host_result.exccode;
 
   // Generic vlsu_mem bus connecting vpu_portable_top <-> vlsu_vl1d_axi_adapter
+  logic          vlsu_st_pending;
   logic          mem_req_valid;
   logic          mem_req_ready;
   vlsu_mem_req_t mem_req;
@@ -201,7 +202,7 @@ module tb_vlsu_vl1d_stress_wrap
       .mem_rsp_ready_o      (mem_rsp_ready),
       .mem_rsp_i            (mem_rsp),
       .host_stbuf_empty_i   (1'b1),
-      .vlsu_st_pending_o    (),
+      .vlsu_st_pending_o    (vlsu_st_pending),
       .vlsu_st_addr_valid_o (),
       .vlsu_st_addr_o       (),
       .perf_issue_stall_o   (),
@@ -272,6 +273,13 @@ module tb_vlsu_vl1d_stress_wrap
       .vl1d_wcb_flush_o       (vl1d_wcb_flush_o),
       .vl1d_host_inval_o      (vl1d_host_inval_o)
   );
+
+
+`ifndef SYNTHESIS
+  a_skid_store_pending : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      i_vlsu_vl1d_axi_adapter.skid_has_store |-> vlsu_st_pending)
+  else $error("[vl1d_skid] store in skid while vlsu_st_pending_o is low");
+`endif
 
   // Read-only debug inspection probes
   logic [511:0] dbg_vreg_flat;

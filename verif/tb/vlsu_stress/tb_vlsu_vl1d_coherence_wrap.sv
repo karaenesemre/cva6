@@ -128,7 +128,8 @@ module tb_vlsu_vl1d_coherence_wrap
     input  logic [2:0]  dbg_vrf_word_i,
     output logic [63:0] dbg_vrf_data_o,
     output logic        dbg_vlsu_busy_o,
-    output logic        dbg_valu_busy_o
+    output logic        dbg_valu_busy_o,
+    output logic        dbg_skid_full_o
 );
 
   vlsu_host_issue_req_t  host_issue_req;
@@ -309,6 +310,15 @@ module tb_vlsu_vl1d_coherence_wrap
       .vl1d_wcb_flush_o       (vl1d_wcb_flush_o),
       .vl1d_host_inval_o      (vl1d_host_inval_o)
   );
+
+
+`ifndef SYNTHESIS
+  a_skid_store_pending : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      !tb_direct_en_i && i_vlsu_vl1d_axi_adapter.skid_has_store |-> vlsu_st_pending_o)
+  else $error("[vl1d_skid] store in skid while vlsu_st_pending_o is low");
+`endif
+
+  assign dbg_skid_full_o = !adp_req_ready; // registered ready is low only while both entries are held
 
   // Read-only VRF word probe
   logic [511:0] dbg_vreg_flat;

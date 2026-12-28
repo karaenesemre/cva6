@@ -46,7 +46,7 @@ class MutantSpec:
     mutant_id: str
     target_file: str          # relative to core/vlsu/
     target_line_hint: str     # human-readable File:Line summary
-    suite: str                # "stress" or "order_sync"
+    suite: str                # "stress", "order_sync" or "coherence"
     description: str
     edits: Tuple[EditSpec, ...]
 
@@ -304,6 +304,45 @@ MUTANT_CATALOG: List[MutantSpec] = [
             ),
         ),
     ),
+    MutantSpec(
+        mutant_id="M15_skid_spill_drop",
+        target_file="vlsu_vl1d_axi_adapter.sv",
+        target_line_hint="vlsu_vl1d_axi_adapter.sv:gen_req_skid",
+        suite="coherence",
+        description="Skid advertises ready while the spill entry is occupied, dropping a request",
+        edits=(
+            EditSpec(
+                old="    assign mem_req_ready_o = !spill_valid_q;",
+                new="    assign mem_req_ready_o = 1'b1;",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M16_skid_reorder",
+        target_file="vlsu_vl1d_axi_adapter.sv",
+        target_line_hint="vlsu_vl1d_axi_adapter.sv:gen_req_skid",
+        suite="coherence",
+        description="Skid refills its head from the input instead of the older spill entry",
+        edits=(
+            EditSpec(
+                old="head_q <= spill_valid_q ? spill_q : mem_req_i;",
+                new="head_q <= mem_req_i;",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M17_st_release_wrong_slot",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:st_inflight_live",
+        suite="coherence",
+        description="Same-cycle store release frees the other TID, so a live TID is reused",
+        edits=(
+            EditSpec(
+                old="!(st_rsp_fire && (st_rsp_slot == 1'(t)));",
+                new="!(st_rsp_fire && (st_rsp_slot != 1'(t)));",
+            ),
+        ),
+    ),
 ]
 
 
@@ -455,6 +494,44 @@ def build_order_sync_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, 
     exe = obj_dir / "Vtb_vlsu_order_sync"
     ok = (res.returncode == 0) and exe.exists()
     return ok, (exe if ok else None), res.stdout
+
+
+def build_coherence_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, Optional[Path], str]:
+    """C1-C8 bench on vpu_portable_top + vlsu_vl1d_axi_adapter, with the skid assertions enabled."""
+    if obj_dir.exists():
+        shutil.rmtree(obj_dir)
+    top = "tb_vlsu_vl1d_coherence_wrap"
+    names = ["vpu_pkg", "vlsu_if_pkg", "vpu_vrf", "vpu_valu_behav", "vlsu_core", "vpu_sequencer",
+             "vpu_portable_top", "vlsu_vl1d_axi_adapter"]
+    cmd = (
+        ["verilator", "--cc", "--exe", "--build", "--assert", "-j", str(jobs), "--Mdir", str(obj_dir), "--top-module", top]
+        + VERILATOR_COMMON_FLAGS
+        + ["-CFLAGS", "-O2 -std=c++17"]
+        + [str(rtl_dir / f"{n}.sv") for n in names]
+        + [str(SCRIPT_DIR / f"{top}.sv"), str(SCRIPT_DIR / "tb_vlsu_vl1d_coherence.cpp")]
+    )
+    res = subprocess.run(cmd, cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    exe = obj_dir / f"V{top}"
+    ok = (res.returncode == 0) and exe.exists()
+    return ok, (exe if ok else None), res.stdout
+
+
+def run_coherence_check(exe: Path, timeout_s: int) -> Tuple[bool, Optional[dict], str]:
+    timed_out = False
+    try:
+        res = subprocess.run([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout_s)
+        out, rc = res.stdout, res.returncode
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        rc, timed_out = -1, True
+    if rc == 0 and not timed_out:
+        return True, None, out
+    kind, cyc, sig = classify_failure(out, timed_out)
+    for line in out.splitlines():
+        if "%Error" in line or "] FAIL" in line:
+            sig = line.strip()
+            break
+    return False, {"status": kind, "test": "coherence C1-C8", "seed": "-", "cycle": cyc, "signature": sig}, out
 
 
 def classify_failure(stdout: str, timed_out: bool) -> Tuple[str, str, str]:
@@ -654,6 +731,15 @@ def run_baseline(golden: Dict[str, Tuple[Path, Path, Path, Path, Dict[str, int]]
         print(log_o[-1500:])
         return {"passed": False, "compile_order_sync": False}
 
+    ok_c, exe_c, log_c = build_coherence_tb(rtl_dir, mdir / "obj_coherence", jobs)
+    (mdir / "build_coherence.log").write_text(log_c, encoding="utf-8")
+    if not ok_c or exe_c is None:
+        print("[M0_baseline] ERROR: Coherence TB failed to compile!")
+        print(log_c[-1500:])
+        return {"passed": False, "compile_coherence": False}
+    c_ok, c_fail, _c_out = run_coherence_check(exe_c, timeout_s)
+    print(f"[M0_baseline] Coherence TB : {'PASS' if c_ok else 'FAIL: ' + c_fail['signature']}")
+
     s_ok, s_pass, s_tot, s_fail = run_stress_suite(exe_s, golden, timeout_s, fail_fast=False)
     o_ok, o_fail, o_out = run_order_sync_check(exe_o, timeout_s)
     dt = time.time() - t0
@@ -667,7 +753,7 @@ def run_baseline(golden: Dict[str, Tuple[Path, Path, Path, Path, Dict[str, int]]
         print(f"[M0_baseline] Order-sync failure: {o_fail['signature']}")
 
     return {
-        "passed": s_ok and o_ok,
+        "passed": s_ok and o_ok and c_ok,
         "stress_passed": s_pass,
         "stress_total": s_tot,
         "order_sync_passed": o_ok,
@@ -701,6 +787,8 @@ def run_single_mutant(
         c_ok, exe, clog = build_stress_tb(rtl_dir, mdir / "obj_stress", jobs)
     elif spec.suite == "order_sync":
         c_ok, exe, clog = build_order_sync_tb(rtl_dir, mdir / "obj_order_sync", jobs)
+    elif spec.suite == "coherence":
+        c_ok, exe, clog = build_coherence_tb(rtl_dir, mdir / "obj_coherence", jobs)
     else:
         raise ValueError(f"Unknown suite {spec.suite}")
     (mdir / "compile.log").write_text(clog, encoding="utf-8")
@@ -734,11 +822,12 @@ def run_single_mutant(
             signature = first_fail["signature"]
             (mdir / "first_failure.log").write_text(first_fail["raw_output"], encoding="utf-8")
     else:
-        o_ok, o_fail, o_out = run_order_sync_check(exe, timeout_s)
-        (mdir / "order_sync.log").write_text(o_out, encoding="utf-8")
+        check = run_coherence_check if spec.suite == "coherence" else run_order_sync_check
+        o_ok, o_fail, o_out = check(exe, timeout_s)
+        (mdir / f"{spec.suite}.log").write_text(o_out, encoding="utf-8")
         if o_ok:
             status = "SURVIVED"
-            first_killer = "None (order_sync passed)"
+            first_killer = f"None ({spec.suite} passed)"
             signature = o_out.strip().splitlines()[0] if o_out.strip() else "PASS"
         else:
             assert o_fail is not None
@@ -769,7 +858,7 @@ def main() -> int:
     parser.add_argument("--mutant", type=str, default="", help="Run a specific mutant ID (or substring), or M0_baseline")
     parser.add_argument("--skip-baseline", action="store_true", help="Skip M0_baseline when re-running a single --mutant")
     parser.add_argument("--timeout", type=int, default=30, help="Hard per-simulation timeout in seconds (default: 30)")
-    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="Parallel compile jobs for Verilator --build")
+    parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 4), help="Parallel compile jobs for Verilator --build")
     args = parser.parse_args()
 
     MUT_BUILD_DIR.mkdir(parents=True, exist_ok=True)

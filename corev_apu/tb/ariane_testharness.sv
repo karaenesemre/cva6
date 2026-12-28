@@ -726,10 +726,30 @@ module ariane_testharness #(
   //         streaming subsequent beats back-to-back at 1 beat/cycle.
   //       * AW/W/B path: drains SRAM B responses into b_fifo_q and delays each
   //         B delivery by dram_latency cycles per write burst.
+  //
+  // +dram_latency_mode=serial (default): the latency counter restarts for the burst at
+  //   the FIFO head, so queued bursts are charged one after another. Matches the Ara
+  //   +l2_lat sweep.
+  // +dram_latency_mode=pipelined: every beat / B response is released dram_latency
+  //   cycles after it was queued, so outstanding bursts overlap. An isolated burst has
+  //   the same latency in both modes.
+  // +dram_latency_roi=1: apply dram_latency only between the ROI hints (see p_roi_monitor)
+  //   and 1 cycle elsewhere. Shortens benchmark setup and self-checks.
   int unsigned dram_latency;
+  int unsigned dram_latency_eff;
+  bit          dram_lat_pipelined;
+  bit          dram_lat_roi_only;
+  logic        roi_active_q;
+  string       dram_lat_mode;
   initial begin
     if (!$value$plusargs("dram_latency=%d", dram_latency)) dram_latency = 0;
+    if (!$value$plusargs("dram_latency_mode=%s", dram_lat_mode)) dram_lat_mode = "serial";
+    if (dram_lat_mode != "serial" && dram_lat_mode != "pipelined")
+      $fatal(1, "+dram_latency_mode must be serial or pipelined, got '%s'", dram_lat_mode);
+    dram_lat_pipelined = (dram_lat_mode == "pipelined");
+    if (!$value$plusargs("dram_latency_roi=%d", dram_lat_roi_only)) dram_lat_roi_only = 1'b0;
   end
+  assign dram_latency_eff = (dram_lat_roi_only && !roi_active_q && (dram_latency != 0)) ? 32'd1 : dram_latency;
 
   ariane_axi::req_t  axi_dram_req;
   ariane_axi::resp_t axi_dram_resp;
@@ -754,6 +774,10 @@ module ariane_testharness #(
   logic [DRAM_LAT_B_PTR_W:0]   dram_lat_b_credits_q;
   logic [31:0]                 dram_lat_b_delay_q;
 
+  logic [63:0] dram_lat_now_q;
+  logic [63:0] dram_lat_r_ts_q [DRAM_LAT_R_DEPTH];
+  logic [63:0] dram_lat_b_ts_q [DRAM_LAT_B_DEPTH];
+
   logic [DRAM_LAT_R_PTR_W:0]   dram_lat_ar_beats;
   logic                        dram_lat_r_can_accept_ar;
   logic                        dram_lat_b_can_accept_aw;
@@ -776,9 +800,13 @@ module ariane_testharness #(
   assign dram_lat_b_fifo_empty = (dram_lat_b_cnt_q == '0);
 
   assign dram_lat_r_release = !dram_lat_r_fifo_empty &&
-                              (dram_lat_r_active_q || (dram_lat_r_delay_q >= (dram_latency - 32'd1)));
+                              (dram_lat_pipelined
+                               ? ((dram_lat_now_q - dram_lat_r_ts_q[dram_lat_r_rptr_q]) >= 64'(dram_latency_eff))
+                               : (dram_lat_r_active_q || (dram_lat_r_delay_q >= (dram_latency_eff - 32'd1))));
   assign dram_lat_b_release = !dram_lat_b_fifo_empty &&
-                              (dram_lat_b_delay_q >= (dram_latency - 32'd1));
+                              (dram_lat_pipelined
+                               ? ((dram_lat_now_q - dram_lat_b_ts_q[dram_lat_b_rptr_q]) >= 64'(dram_latency_eff))
+                               : (dram_lat_b_delay_q >= (dram_latency_eff - 32'd1)));
 
   always_comb begin
     if (dram_latency == 0) begin
@@ -845,6 +873,7 @@ module ariane_testharness #(
       // R-beat FIFO push / pop & credit tracking
       if (dram_lat_r_push) begin
         dram_lat_r_fifo_q[dram_lat_r_wptr_q] <= axi_dram_resp.r;
+        dram_lat_r_ts_q[dram_lat_r_wptr_q]   <= dram_lat_now_q;
         dram_lat_r_wptr_q                    <= dram_lat_r_wptr_q + DRAM_LAT_R_PTR_W'(1);
       end
       if (dram_lat_r_pop) begin
@@ -864,7 +893,7 @@ module ariane_testharness #(
         if (dram_lat_r_pop) begin
           dram_lat_r_delay_q  <= 32'd0;
           dram_lat_r_active_q <= !dram_lat_r_fifo_q[dram_lat_r_rptr_q].last;
-        end else if (!dram_lat_r_fifo_empty && (dram_lat_r_delay_q < (dram_latency - 32'd1))) begin
+        end else if (!dram_lat_r_fifo_empty && (dram_lat_r_delay_q < (dram_latency_eff - 32'd1))) begin
           dram_lat_r_delay_q <= dram_lat_r_delay_q + 32'd1;
         end
       end else begin
@@ -877,6 +906,7 @@ module ariane_testharness #(
       // B-response FIFO push / pop & credit tracking
       if (dram_lat_b_push) begin
         dram_lat_b_fifo_q[dram_lat_b_wptr_q] <= axi_dram_resp.b;
+        dram_lat_b_ts_q[dram_lat_b_wptr_q]   <= dram_lat_now_q;
         dram_lat_b_wptr_q                    <= dram_lat_b_wptr_q + DRAM_LAT_B_PTR_W'(1);
       end
       if (dram_lat_b_pop) begin
@@ -894,15 +924,73 @@ module ariane_testharness #(
       // Write B-response per-transaction latency counter
       if (dram_lat_b_pop) begin
         dram_lat_b_delay_q <= 32'd0;
-      end else if (!dram_lat_b_fifo_empty && (dram_lat_b_delay_q < (dram_latency - 32'd1))) begin
+      end else if (!dram_lat_b_fifo_empty && (dram_lat_b_delay_q < (dram_latency_eff - 32'd1))) begin
         dram_lat_b_delay_q <= dram_lat_b_delay_q + 32'd1;
       end
     end
   end
 
+  always_ff @(posedge clk_i or negedge ndmreset_n) begin : p_dram_lat_now
+    if (!ndmreset_n) dram_lat_now_q <= '0;
+    else             dram_lat_now_q <= dram_lat_now_q + 64'd1;
+  end
+
   // pragma translate_off
+  // Benchmark region-of-interest monitor. Software marks regions with custom-use HINTs
+  // (rd = x0, architecturally no-ops; see verif/tb/vlsu_bench/bench.h):
+  //   slti  x0, x0, 1        region start        slti  x0, x0, 2   last vector op retired
+  //   slti  x0, x0, 3        stores drained
+  //   sltiu x0, rs1, id      rs1 = mcycle delta to region end   (1 <= id < 1024)
+  //   sltiu x0, rs1, id+1024 rs1 = mcycle delta to drained; prints the [roi] line
+  generate
+    if (VLSU_MEM_BACKEND) begin : gen_roi_monitor
+`ifndef VLSU_PRE_SKID_RTL  // define it to run this harness on RTL that predates the mem_req skid
+      // host_drain_wcb_i and scalar loads rely on this: no store may hide in the mem_req skid
+      a_skid_store_pending : assert property (@(posedge clk_i) disable iff (!ndmreset_n)
+          i_ariane.gen_cvxif.gen_COPRO_EXAMPLE.i_vlsu_top.gen_private_vl1d_axi_backend.i_vlsu_vl1d_axi_adapter.skid_has_store
+          |-> i_ariane.gen_cvxif.gen_COPRO_EXAMPLE.i_vlsu_top.vlsu_st_pending_o)
+      else $error("[vl1d_skid] store in skid while vlsu_st_pending_o is low");
+`endif
+      typedef logic [4:0][63:0] roi_cnt_t;
+      roi_cnt_t roi_now, roi_t0_q, roi_t1_q, roi_t2_q;
+      assign roi_now = {i_ariane.vl1d_wcb_flush, i_ariane.vl1d_rd_merge, i_ariane.vl1d_rd_miss, i_ariane.vl1d_rd_hit,
+                        i_ariane.gen_cvxif.gen_COPRO_EXAMPLE.i_vlsu_top.vlsu_busy_cycles_q};
+      // Blocking on purpose: both report hints can retire in the same cycle
+      /* verilator lint_off BLKSEQ */
+      logic [63:0] roi_mcycle;
+      always_ff @(posedge clk_i or negedge ndmreset_n) begin : p_roi_monitor
+        if (!ndmreset_n) begin
+          roi_active_q <= 1'b0;
+        end else begin
+          for (int unsigned p = 0; p < CVA6Cfg.NrCommitPorts; p++) begin
+            if (rvfi_instr[p].valid[0] && (rvfi_instr[p].insn[14:0] == 15'h2013)) begin
+              unique case (rvfi_instr[p].insn[31:20])
+                12'd1: begin roi_t0_q <= roi_now; roi_active_q <= 1'b1; end
+                12'd2: roi_t1_q <= roi_now;
+                12'd3: begin roi_t2_q <= roi_now; roi_active_q <= 1'b0; end
+                default: ;
+              endcase
+            end else if (rvfi_instr[p].valid[0] && (rvfi_instr[p].insn[14:0] == 15'h3013)) begin
+              if (rvfi_instr[p].insn[31:20] < 12'd1024) begin
+                roi_mcycle = 64'(rvfi_instr[p].rs1_rdata);
+              end else begin
+                $display("[roi] id=%0d mcycle=%0d mcycle_drained=%0d vlsu_busy=%0d rd_hit=%0d rd_miss=%0d rd_merge=%0d wcb_flush=%0d",
+                         rvfi_instr[p].insn[29:20], roi_mcycle, 64'(rvfi_instr[p].rs1_rdata),
+                         roi_t1_q[0] - roi_t0_q[0], roi_t1_q[1] - roi_t0_q[1], roi_t1_q[2] - roi_t0_q[2],
+                         roi_t1_q[3] - roi_t0_q[3], roi_t2_q[4] - roi_t0_q[4]);
+              end
+            end
+          end
+        end
+      end
+      /* verilator lint_on BLKSEQ */
+    end else begin : gen_no_roi_monitor
+      assign roi_active_q = 1'b0;
+    end
+  endgenerate
+
   final begin
-    $display("[dram_latency] dram_latency=%0d", dram_latency);
+    $display("[dram_latency] dram_latency=%0d mode=%s roi_only=%0d", dram_latency, dram_lat_mode, dram_lat_roi_only);
   end
 
   generate
