@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -25,6 +26,7 @@ TESTS_DIR = SCRIPT_DIR / "tests"
 BUILD_DIR = REPO_DIR / "build" / "vlsu_stress"
 
 sys.path.insert(0, str(SCRIPT_DIR))
+from gen_beat_tests import WORK, LOG_END, write_programs  # noqa: E402
 from rvv_golden_model import RVV10GoldenModel, parse_elf64_sections  # noqa: E402
 
 MEM_BASE = 0x80010000
@@ -54,7 +56,7 @@ TEST_LIST = [
     ("S10_speculative_commit_kill", "t10_speculative_kill.S"),
     ("S11_fault_only_first_errors", "t11_fault_only_first.S"),
     ("S12_vstart_resume_and_bounds", "t12_vstart_semantics.S"),
-]
+] + write_programs(BUILD_DIR / "gen")
 
 # (seed, profile, commit_delay, label)
 SEED_CONFIGS = [
@@ -250,7 +252,7 @@ def generate_golden_artifacts(
     # Assert golden model itself never touched any guard band
     init_bytes = init_mem
     for off in range(MEM_SIZE):
-        in_data = any(s <= off < e for _n, s, e in DATA_BUFFERS)
+        in_data = any(s <= off < e for _n, s, e in DATA_BUFFERS) or ("_beat_" in test_label and WORK <= off < LOG_END)
         if not in_data and model.mem[off] != init_bytes[off]:
             raise RuntimeError(
                 f"Test bug: golden model modified guard byte at 0x{MEM_BASE + off:08x} in {test_label}"
@@ -313,6 +315,7 @@ def main() -> int:
 
     results: List[Tuple[str, str, str, str]] = []
     any_fail = False
+    jobs = []
 
     for test_label, asm_file in TEST_LIST:
         if args.only and args.only not in test_label:
@@ -357,7 +360,13 @@ def main() -> int:
                 cmd.append("--check-vstart")
             if meta["check_vl_final"]:
                 cmd.append("--check-vl-final")
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            jobs.append((test_label, seed_lbl, cmd))
+
+    def run_job(job):
+        return subprocess.run(job[2], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    with ThreadPoolExecutor(min(4, os.cpu_count() or 4)) as pool:
+        for (test_label, seed_lbl, _cmd), res in zip(jobs, pool.map(run_job, jobs)):
             print(res.stdout, end="")
             verdict = "PASS" if res.returncode == 0 else "FAIL"
             if verdict == "FAIL":

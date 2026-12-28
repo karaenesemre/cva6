@@ -18,6 +18,9 @@
 //                - T1: Registered has_more / init_done / pend_zero flags per IQ entry.
 //                - T2: Direct 1-hot cq_merge_oh / cq_alloc_oh + local cq_q[c].waiter_cnt.
 //                - T3: Single-stage 56b AGU (folding +8 & parallel base+cfboff) + flat RR mux.
+//                - F1: Beat path for single-field unit-stride, mask and whole-register loads: one
+//                      8 B memory word per cycle for every EEW, offset, vstart and mask. The
+//                      element path keeps strided, indexed, segmented and fault-only-first ops.
 
 module vlsu_core
   import vpu_pkg::*;
@@ -113,6 +116,7 @@ module vlsu_core
     logic [VL_W-1:0]          vl;
     logic                     vm;
     logic                     no_wait;
+    logic                     beat;          // F1: vl and expand_cnt count bytes, not elements
     logic [4:0]               vd;
     logic [4:0]               vs2;
     logic [ADDR_W-1:0]        base_addr;
@@ -149,7 +153,7 @@ module vlsu_core
     logic [4:0] vreg;
     logic [5:0] vrf_boff;
     logic [2:0] mem_boff;
-    logic [3:0] nbytes;
+    logic [7:0] be;       // VRF byte enables, relative to vrf_boff
   } cq_waiter_t;
 
   typedef struct packed {
@@ -253,7 +257,7 @@ module vlsu_core
   logic         ff_seg_commit_q;
 
   // Performance & FF diagnostic counters (simulation / debug)
-  logic [63:0] vlsu_elem_req_cnt;
+  logic [63:0] vlsu_elem_req_cnt; // element pieces, or 8 B beats for F1 loads
   logic [63:0] vlsu_l1d_req_cnt;
   logic [63:0] vlsu_coalesced_cnt;
   logic [63:0] vlsu_store_req_cnt;
@@ -361,6 +365,40 @@ module vlsu_core
     endcase
   endfunction
 
+  // F1: bytes left in an 8 B beat that starts at byte cnt of an op ending at byte lim (0..8)
+  function automatic logic [3:0] beat_bytes_left(input logic [VL_W-1:0] lim, input logic [VL_W-1:0] cnt);
+    logic [VL_W-1:0] rem;
+    rem = lim - cnt;
+    return (|rem[VL_W-1:3]) ? 4'd8 : {1'b0, rem[2:0]};
+  endfunction
+
+  // F1: v0 mask of the 8 bytes starting at register-group byte pos. Byte i belongs to element
+  // (pos + i) >> eew, so two adjacent v0 bytes always hold all mask bits needed.
+  function automatic logic [7:0] beat_mask_lanes(
+      input logic [VLEN-1:0] v0,
+      input logic [8:0]      pos,
+      input eew_e            eew
+  );
+    logic [8:0] e0;
+    logic [5:0] q0, q1;
+    logic [7:0] win, lanes;
+    logic [3:0] rel;
+    e0  = pos >> eew;
+    q0  = e0[8:3];
+    q1  = q0 + 6'd1; // wraps only past the last element, which the length bound masks off
+    win = 8'({v0[{q1, 3'b000} +: 8], v0[{q0, 3'b000} +: 8]} >> e0[2:0]);
+    for (int i = 0; i < 8; i++) begin
+      unique case (eew)
+        EEW_8:   rel = 4'(i);
+        EEW_16:  rel = ({3'b000, pos[0]}   + 4'(i)) >> 1;
+        EEW_32:  rel = ({2'b00,  pos[1:0]} + 4'(i)) >> 2;
+        default: rel = ({1'b0,   pos[2:0]} + 4'(i)) >> 3;
+      endcase
+      lanes[i] = win[rel[2:0]];
+    end
+    return lanes;
+  endfunction
+
   function automatic logic [2:0] nbytes_to_size(input logic [3:0] nb);
     if (nb == 4'd1)      return 3'd0;
     else if (nb == 4'd2) return 3'd1;
@@ -395,7 +433,8 @@ module vlsu_core
   logic [VL_W-1:0]   disp_init_rem;
   logic [WORD_W-1:0] disp_min_word;
   logic [WORD_W-1:0] disp_max_word;
-  logic              disp_no_wait;
+  logic              disp_beat;
+  logic [VL_W-1:0]   disp_vl_bytes;
 
   always_comb begin
     automatic logic [6:0]        seg_span        = calc_seg_elem_stride(vlsu_disp_uop_i.nf, vlsu_disp_uop_i.eew);
@@ -433,12 +472,11 @@ module vlsu_core
       disp_max_word = addr_hi[ADDR_W-1:3];
     end
 
-    // Aligned 64-bit unit-stride / whole-register non-seg loads already cover full 8 B words -> 0 wait
-    disp_no_wait = !vlsu_disp_uop_i.is_store && !vlsu_disp_uop_i.is_ff &&
-                   (vlsu_disp_uop_i.nf == 3'd0) &&
-                   (vlsu_disp_uop_i.eew == EEW_64) &&
-                   (base_p[2:0] == 3'b000) && vlsu_disp_uop_i.vm &&
-                   ((vlsu_disp_uop_i.mode == VLSU_UNIT) || (vlsu_disp_uop_i.mode == VLSU_WHOLE));
+    // F1: single-field contiguous ops move whole 8 B words. vlm/vsm and vs<n>r arrive with EEW=8
+    // and vl<n>re<eew> with its encoded EEW, so the uop's eew (never vtype.vsew) scales vl and vstart.
+    disp_beat     = (vlsu_disp_uop_i.nf == 3'd0) && !vlsu_disp_uop_i.is_ff &&
+                    !disp_is_strided && !disp_is_idx;
+    disp_vl_bytes = vlsu_disp_uop_i.vl << vlsu_disp_uop_i.eew;
   end
 
   // ---------------------------------------------------------------------------
@@ -495,7 +533,8 @@ module vlsu_core
   logic [ADDR_W-1:0] exp_elem_addr;
   logic [WORD_W-1:0] exp_word_addr;
   logic [2:0]        exp_mem_boff;
-  logic [3:0]        exp_nbytes;
+  logic [7:0]        exp_be;
+  logic [3:0]        exp_beat_bytes; // F1: bytes consumed by this beat, active or not
   logic [4:0]        exp_vreg;
   logic [5:0]        exp_vrf_boff;
   logic              exp_last_piece;
@@ -517,6 +556,10 @@ module vlsu_core
     automatic logic [5:0]        vboff0      = tot_boff[5:0];
     automatic logic [WORD_W-1:0] swa         = '0;
     automatic logic              rblk        = 1'b0;
+    automatic logic [3:0]        b_mem       = 4'd8 - {1'b0, ce.cur_addr[2:0]};
+    automatic logic [3:0]        b_reg       = (&ce.expand_cnt[5:3]) ? (4'd8 - {1'b0, ce.expand_cnt[2:0]}) : 4'd8;
+    automatic logic [3:0]        b_len       = beat_bytes_left(ce.vl, ce.expand_cnt);
+    automatic logic [7:0]        b_be        = 8'd0;
 
     cand_is_idx    = (ce.mode == VLSU_IDX_UNORD) || (ce.mode == VLSU_IDX_ORD);
     exp_iq_idx     = cand_iq_idx;
@@ -530,6 +573,13 @@ module vlsu_core
     // Single v0_mask_i bit-select on selected IQ (replaces 4 replicated 512:1 muxes)
     cand_mask_skip      = cand_valid && !ce.sub_phase && (ce.field_cnt == 3'd0) &&
                           !ce.vm && !v0_mask_i[cand_elem_idx[8:0]];
+    // F1: a beat ends at the next memory word, VRF register or op boundary, whichever is first.
+    // A register split leaves the address inside the same word, so its second half merges in the CQ.
+    exp_beat_bytes = (b_mem < b_reg) ? b_mem : b_reg;
+    if (b_len < exp_beat_bytes) exp_beat_bytes = b_len;
+    b_be = nbytes_to_mask(exp_beat_bytes)
+         & (ce.vm ? 8'hFF : beat_mask_lanes(v0_mask_i, ce.expand_cnt[8:0], ce.eew));
+    if (ce.beat) cand_mask_skip = cand_valid && (b_be == 8'd0);
     cand_mask_skip_fire = cand_mask_skip &&
                           !(exp_is_ff_seg && (!ce.pend_zero || ff_seg_commit_q));
 
@@ -550,13 +600,13 @@ module vlsu_core
 
     if (!ce.sub_phase) begin
       exp_mem_boff   = boff0;
-      exp_nbytes     = crosses ? avail0 : esize;
+      exp_be         = nbytes_to_mask(crosses ? avail0 : esize);
       exp_vrf_boff   = vboff0;
       exp_ff_bshift  = 3'd0;
       exp_last_piece = !crosses;
     end else begin
       exp_mem_boff   = 3'd0;
-      exp_nbytes     = esize - avail0;
+      exp_be         = nbytes_to_mask(esize - avail0);
       exp_vrf_boff   = vboff0 + {2'b00, avail0};
       exp_ff_bshift  = avail0[2:0];
       exp_last_piece = 1'b1;
@@ -565,6 +615,12 @@ module vlsu_core
     exp_elem_addr = eaddr_eff;
     exp_word_addr = swa;
     exp_vreg      = ce.vd + calc_field_vreg_off(ce.field_cnt, ce.regs_per_field) + {2'b00, tot_boff[8:6]};
+    if (ce.beat) begin
+      exp_be         = b_be;
+      exp_vrf_boff   = ce.expand_cnt[5:0];
+      exp_vreg       = ce.vd + {2'b00, ce.expand_cnt[8:6]};
+      exp_last_piece = 1'b1;
+    end
 
     // Single SQ_DEPTH (4-entry) RAW comparator
     rblk = 1'b0;
@@ -579,6 +635,11 @@ module vlsu_core
     exp_ff_elem_last = exp_is_ff_seg && exp_last_piece && (ce.field_cnt == ce.nf);
     exp_valid        = cand_valid && !cand_mask_skip && !exp_raw_blocked;
   end
+
+  logic [VL_W-1:0]   exp_cnt_step;
+  logic [ADDR_W-1:0] exp_addr_step;
+  assign exp_cnt_step  = iq_q[cand_iq_idx].beat ? {{(VL_W-4){1'b0}}, exp_beat_bytes} : VL_W'(1);
+  assign exp_addr_step = iq_q[cand_iq_idx].beat ? {{(ADDR_W-4){1'b0}}, exp_beat_bytes} : iq_q[cand_iq_idx].stride_eff;
 
   // ---------------------------------------------------------------------------
   // 5. Response Demux (Load TIDs 0..13 vs Store TIDs 14..15) & Direct 1-Hot CQ CAM (T2)
@@ -652,7 +713,7 @@ module vlsu_core
       vreg:            exp_vreg,
       vrf_boff:        exp_vrf_boff,
       mem_boff:        exp_mem_boff,
-      nbytes:          exp_nbytes
+      be:              exp_be
     };
   end
 
@@ -917,13 +978,13 @@ module vlsu_core
               ff_split0_hit  = 1'b1;
               ff_split0_vreg = wt.vreg;
               ff_split0_boff = wt.vrf_boff;
-              ff_split0_be   = nbytes_to_mask(wt.nbytes);
+              ff_split0_be   = wt.be;
               ff_split0_data = rsp_shifted_data[w];
             end else begin
               vrf_wr_en_o[w]   = 1'b1;
               vrf_wr_vreg_o[w] = wt.vreg;
               vrf_wr_boff_o[w] = wt.vrf_boff;
-              vrf_wr_be_o[w]   = nbytes_to_mask(wt.nbytes);
+              vrf_wr_be_o[w]   = wt.be;
               vrf_wr_data_o[w] = rsp_shifted_data[w];
             end
           end
@@ -1151,7 +1212,7 @@ module vlsu_core
             if (iq_q[fiq].valid && !iq_q[fiq].killed && wt0.valid) begin
               automatic logic [2:0]  fslot   = wt0.ff_field;
               automatic logic [63:0] sd0     = rsp_shifted_data[0];
-              automatic logic [7:0]  bm0     = nbytes_to_mask(wt0.nbytes);
+              automatic logic [7:0]  bm0     = wt0.be;
               automatic logic [7:0]  bm_sh   = bm0 << wt0.ff_bshift;
               automatic logic [63:0] sd_sh   = sd0 << ({3'd0, wt0.ff_bshift} * 6'd8);
               if (wt0.ff_bshift == 3'd0) begin
@@ -1217,25 +1278,23 @@ module vlsu_core
       end
 
       if (cand_mask_skip_fire) begin
-        automatic logic [VL_W-1:0] nxt_exp = iq_q[cand_iq_idx].expand_cnt + 10'd1;
+        automatic logic [VL_W-1:0] nxt_exp = iq_q[cand_iq_idx].expand_cnt + exp_cnt_step;
         iq_q[cand_iq_idx].expand_cnt <= nxt_exp;
         iq_q[cand_iq_idx].has_more   <= (nxt_exp < iq_q[cand_iq_idx].vl);
-        iq_q[cand_iq_idx].cur_addr   <= iq_q[cand_iq_idx].cur_addr + iq_q[cand_iq_idx].stride_eff;
-        if (!exp_no_wait) begin
-          rr_iq_ptr_q <= cand_iq_idx + 2'd1;
-        end
+        iq_q[cand_iq_idx].cur_addr   <= iq_q[cand_iq_idx].cur_addr + exp_addr_step;
+        rr_iq_ptr_q <= cand_iq_idx + 2'd1;
       end else if (exp_do_merge || exp_do_alloc) begin
         if (exp_last_piece) begin
           iq_q[exp_iq_idx].sub_phase <= 1'b0;
           if (iq_q[exp_iq_idx].field_cnt == iq_q[exp_iq_idx].nf) begin
-            automatic logic [VL_W-1:0] nxt_exp = iq_q[exp_iq_idx].expand_cnt + 10'd1;
+            automatic logic [VL_W-1:0] nxt_exp = iq_q[exp_iq_idx].expand_cnt + exp_cnt_step;
             iq_q[exp_iq_idx].field_cnt  <= 3'd0;
             iq_q[exp_iq_idx].expand_cnt <= nxt_exp;
             iq_q[exp_iq_idx].has_more   <= (nxt_exp < iq_q[exp_iq_idx].vl);
-            iq_q[exp_iq_idx].cur_addr   <= iq_q[exp_iq_idx].cur_addr + iq_q[exp_iq_idx].stride_eff;
-            if (!exp_no_wait) begin
-              rr_iq_ptr_q <= exp_iq_idx + 2'd1;
-            end
+            iq_q[exp_iq_idx].cur_addr   <= iq_q[exp_iq_idx].cur_addr + exp_addr_step;
+            // Alternate between streams on every beat: a stream that kept the port would also take
+            // every MSHR and DRAM slot, and delay e.g. the index load of a following gather
+            rr_iq_ptr_q <= exp_iq_idx + 2'd1;
           end else begin
             iq_q[exp_iq_idx].field_cnt <= iq_q[exp_iq_idx].field_cnt + 3'd1;
           end
@@ -1318,9 +1377,10 @@ module vlsu_core
           iq_q[iq_free_idx].is_ff          <= vlsu_disp_uop_i.is_ff;
           iq_q[iq_free_idx].nf             <= vlsu_disp_uop_i.nf;
           iq_q[iq_free_idx].regs_per_field <= vlsu_disp_uop_i.regs_per_field;
-          iq_q[iq_free_idx].vl             <= vlsu_disp_uop_i.vl;
+          iq_q[iq_free_idx].vl             <= disp_beat ? disp_vl_bytes : vlsu_disp_uop_i.vl;
           iq_q[iq_free_idx].vm             <= vlsu_disp_uop_i.vm;
-          iq_q[iq_free_idx].no_wait        <= disp_no_wait;
+          iq_q[iq_free_idx].no_wait        <= disp_beat; // a beat gains little from waiting for merges
+          iq_q[iq_free_idx].beat           <= disp_beat;
           iq_q[iq_free_idx].vd             <= vlsu_disp_uop_i.vd_vs3;
           iq_q[iq_free_idx].vs2            <= vlsu_disp_uop_i.vs2;
           iq_q[iq_free_idx].base_addr      <= vlsu_disp_uop_i.base_addr[ADDR_W-1:0];
@@ -1328,7 +1388,8 @@ module vlsu_core
           iq_q[iq_free_idx].cur_addr       <= disp_start_addr;
           iq_q[iq_free_idx].init_rem       <= disp_init_rem;
           iq_q[iq_free_idx].init_done      <= (disp_init_rem == 10'd0);
-          iq_q[iq_free_idx].expand_cnt     <= vlsu_disp_uop_i.vstart;
+          iq_q[iq_free_idx].expand_cnt     <= disp_beat ? (vlsu_disp_uop_i.vstart << vlsu_disp_uop_i.eew)
+                                                        : vlsu_disp_uop_i.vstart;
           iq_q[iq_free_idx].has_more       <= (vlsu_disp_uop_i.vstart < vlsu_disp_uop_i.vl);
           iq_q[iq_free_idx].field_cnt      <= 3'd0;
           iq_q[iq_free_idx].sub_phase      <= 1'b0;
