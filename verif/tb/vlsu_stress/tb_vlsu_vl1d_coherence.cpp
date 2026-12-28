@@ -15,7 +15,7 @@
 // Negative Self-Check Flags (verify tests deterministically FAIL when coherence is broken):
 //   --neg-no-snoop       Suppress snoop_inval_valid_i on scalar writes (breaks C1 & C4)
 //   --neg-no-host-inval  Drop host_inval invalidations into simulated scalar L1D (breaks C2)
-//   --only <C1..C6>      Run a single scenario
+//   --only <C1..C10>     Run a single scenario
 
 #include <verilated.h>
 #include "Vtb_vlsu_vl1d_coherence_wrap.h"
@@ -1341,6 +1341,161 @@ static bool run_C8(CoherenceTB& tb) {
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// C9: Back-to-back vL1D hits at 1/cycle, with a scalar snoop swept over every cycle of the stream
+// -----------------------------------------------------------------------------
+static bool run_C9(CoherenceTB& tb) {
+    const int N = 16;
+    int stale_window_hits = 0;
+    for (int off = -1; off < N + 6; ++off) {  // -1: no snoop
+        tb.reset();
+        tb.fixed_rd_lat = 6;
+        tb.enable_bp    = false;
+        const uint64_t L = MEM_BASE + 0xC000;
+        auto old_v = [](int w) { return 0xC900000000000000ULL + uint64_t(w); };
+        for (int w = 0; w < 8; ++w) tb.dram_write64(L + w * 8ULL, old_v(w));
+        tb.issue_direct_req(false, L, 3, 0xFF, 0, 15, true, true);
+        if (!tb.wait_all_idle()) { std::printf("[C9] FAIL: warm-up\n"); return false; }
+        tb.direct_rsps.clear();
+        const uint64_t hit0 = tb.dut->vl1d_rd_hit_o;
+
+        // Stream N loads of word i%8 with TID i; the snoop rewrites the whole line at cycle `off`
+        const uint64_t t0 = tb.cyc;
+        int  sent = 0;
+        bool ok = true;
+        std::vector<uint64_t> acc_cyc(N, 0);
+        uint64_t snoop_cyc = ~0ULL;
+        for (int c = 0; c < 200 && (sent < N || int(tb.direct_rsps.size()) < N); ++c) {
+            if (c == off) {
+                for (int w = 0; w < 8; ++w) tb.scalar_l1d.write64(L + w * 8ULL, ~old_v(w), tb.dram);
+                if (!tb.neg_no_snoop) { tb.pend_snoop_valid = true; tb.pend_snoop_addr = L; }
+                snoop_cyc = tb.cyc;
+            }
+            const bool v = sent < N;
+            tb.dut->tb_direct_en_i     = 1;
+            tb.dut->tb_req_valid_i     = v;
+            tb.dut->tb_req_is_store_i  = 0;
+            tb.dut->tb_req_addr_i      = L + uint64_t(sent % 8) * 8;
+            tb.dut->tb_req_size_i      = 3;
+            tb.dut->tb_req_be_i        = 0xFF;
+            tb.dut->tb_req_tid_i       = uint8_t(sent);
+            tb.dut->tb_req_cacheable_i = tb.dut->tb_req_idempotent_i = 1;
+            tb.dut->eval();
+            const bool rdy = v && tb.dut->tb_req_ready_o;
+            if (rdy) acc_cyc[sent] = tb.cyc;
+            tb.step_cycle();
+            sent += rdy;
+        }
+        tb.dut->tb_req_valid_i = 0;
+        if (int(tb.direct_rsps.size()) != N) {
+            std::printf("[C9] FAIL: off=%d lost response (%zu of %d)\n", off, tb.direct_rsps.size(), N);
+            return false;
+        }
+        // All loads read the same line, so they answer in order. Lookup happens at the skid output,
+        // at least one cycle after acceptance: a load accepted in or after the snoop cycle must miss.
+        bool seen_new = false;
+        for (int i = 0; i < N && ok; ++i) {
+            const auto& r = tb.direct_rsps[i];
+            const uint64_t o = old_v(i % 8);
+            const bool is_new = r.rdata == ~o;
+            if (r.tid != i || r.error || (!is_new && r.rdata != o)) ok = false;
+            if (!is_new && (seen_new || acc_cyc[i] >= snoop_cyc)) ok = false;
+            seen_new |= is_new;
+            if (!ok)
+                std::printf("[C9] FAIL [STALE_DATA]: off=%d load %d tid=%u got=0x%016llx old=0x%016llx\n", off, i, r.tid,
+                            (unsigned long long)r.rdata, (unsigned long long)o);
+        }
+        if (!ok) return false;
+        if (off < 0) {
+            const uint64_t span = tb.direct_rsps[N - 1].cyc - tb.direct_rsps[0].cyc;
+            if (span != uint64_t(N - 1) || tb.dut->vl1d_rd_hit_o - hit0 != uint64_t(N)) {
+                std::printf("[C9] FAIL: %d hits took %llu cycles (expected 1 per cycle)\n", N,
+                            (unsigned long long)span + 1);
+                return false;
+            }
+        }
+        if (seen_new) stale_window_hits++;
+        (void)t0;
+        if (!tb.wait_all_idle()) { std::printf("[C9] FAIL: timeout\n"); return false; }
+    }
+    tb.dut->tb_direct_en_i = 0;
+    std::printf("[C9] PASS  16 hits in 16 cycles; snoop swept over 22 cycles, %d of them hit the stream\n",
+                stale_window_hits);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// C10: Hit responses compete with MSHR and store responses while rsp_ready toggles at random
+// -----------------------------------------------------------------------------
+static bool run_C10(CoherenceTB& tb) {
+    tb.reset();
+    tb.fixed_rd_lat = 5;
+    tb.fixed_wr_lat = 5;
+    tb.enable_bp    = true;
+    const uint64_t R = MEM_BASE + 0x10000, W = MEM_BASE + 0x20000;
+    std::mt19937 rng(0xC10u);
+    auto val = [](uint64_t a) { return a * 0x9E3779B97F4A7C15ULL ^ 0xC10ULL; };
+    for (uint64_t a = R; a < R + 0x8000; a += 8) tb.dram_write64(a, val(a));
+    for (uint64_t a = W; a < W + 0x1000; a += 8) tb.dram_write64(a, 0);
+
+    struct Live { bool on; bool st; uint64_t addr; };
+    std::array<Live, 16> live{};
+    std::map<uint64_t, uint64_t> wr;
+    int done = 0, sent = 0, stalled_hits = 0;
+    const int N = 6000;
+    bool pend = false; Live cur{}; uint8_t ctid = 0; uint64_t cdata = 0;
+    for (int c = 0; c < 200000 && done < N; ++c) {
+        if (!pend && sent < N) {
+            for (int t = 0; t < 16; ++t) {
+                const int k = (t + sent) % 16;
+                if (!live[k].on) {
+                    // 70 % hot-line loads (hits), 15 % loads over 32 KiB (misses), 15 % stores
+                    const unsigned p = rng() % 100;
+                    cur.on = true; cur.st = p >= 85;
+                    cur.addr = cur.st ? W + (rng() % 512) * 8
+                                      : (p < 70 ? R + (rng() % 32) * 8 : R + (rng() % 4096) * 8);
+                    ctid = uint8_t(k); cdata = (uint64_t(rng()) << 32) | rng(); pend = true;
+                    break;
+                }
+            }
+        }
+        tb.dut->tb_direct_en_i     = 1;
+        tb.dut->tb_req_valid_i     = pend;
+        tb.dut->tb_req_is_store_i  = cur.st;
+        tb.dut->tb_req_addr_i      = cur.addr;
+        tb.dut->tb_req_size_i      = 3;
+        tb.dut->tb_req_be_i        = 0xFF;
+        tb.dut->tb_req_wdata_i     = cdata;
+        tb.dut->tb_req_tid_i       = ctid;
+        tb.dut->tb_req_cacheable_i = tb.dut->tb_req_idempotent_i = 1;
+        tb.dut->tb_rsp_ready_i     = (rng() % 100) < ((c / 500) % 2 ? 40u : 90u);
+        tb.dut->eval();
+        stalled_hits += tb.dut->tb_rsp_valid_o && !tb.dut->tb_rsp_ready_i;
+        const bool rdy = pend && tb.dut->tb_req_ready_o;
+        const size_t n0 = tb.direct_rsps.size();
+        if (rdy) { live[ctid] = cur; if (cur.st) wr[cur.addr] = cdata; pend = false; sent++; }
+        tb.step_cycle();
+        if (tb.direct_rsps.size() > n0) {
+            const auto r = tb.direct_rsps.back();
+            if (!live[r.tid].on || r.error || (!live[r.tid].st && r.rdata != val(live[r.tid].addr))) {
+                std::printf("[C10] FAIL: tid=%u on=%d got=0x%016llx (dropped, duplicated or wrong response)\n", r.tid,
+                            live[r.tid].on, (unsigned long long)r.rdata);
+                return false;
+            }
+            live[r.tid].on = false; done++;
+        }
+    }
+    tb.dut->tb_req_valid_i = 0;
+    tb.dut->tb_rsp_ready_i = 1;
+    if (done != N || !tb.wait_all_idle(20000)) { std::printf("[C10] FAIL: %d of %d responses\n", done, N); return false; }
+    for (const auto& kv : wr)
+        if (tb.dram_read64(kv.first) != kv.second) { std::printf("[C10] FAIL: store lost\n"); return false; }
+    tb.dut->tb_direct_en_i = 0;
+    std::printf("[C10] PASS  responses=%d hits=%llu misses=%llu stalled_rsp_cycles=%d\n", done,
+                (unsigned long long)tb.dut->vl1d_rd_hit_o, (unsigned long long)tb.dut->vl1d_rd_miss_o, stalled_hits);
+    return true;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
 
@@ -1369,6 +1524,8 @@ int main(int argc, char** argv) {
         {"C6", run_C6},
         {"C7", run_C7},
         {"C8", run_C8},
+        {"C9", run_C9},
+        {"C10", run_C10},
     };
 
     int passed = 0, total = 0;

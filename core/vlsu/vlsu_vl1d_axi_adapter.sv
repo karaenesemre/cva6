@@ -14,7 +14,7 @@
 //
 // Architecture:
 //   - Read-Only Private vL1D: 16 KiB default (64 sets x 4 ways x 64 B lines),
-//     tree-PLRU replacement, 1-cycle hit path, no dirty bits / silent eviction.
+//     tree-PLRU replacement, 1-cycle hit path at 1 hit/cycle, no dirty bits / silent eviction.
 //   - Non-Blocking Refill MSHRs (MSHR_DEPTH=8): 8-beat 64 B AXI4 INCR refills,
 //     secondary-miss merging across load TIDs, per-beat RRESP error tracking
 //     (Fault-Only-First safe), and Refill-vs-Snoop poisoning.
@@ -569,6 +569,10 @@ module vlsu_vl1d_axi_adapter
   logic st_rsp_full;
   assign st_rsp_full = (st_rsp_cnt_q == (ST_RSP_PTR_W+1)'(ST_RSP_DEPTH));
 
+  // The hit register is free, or its response leaves this cycle. Lookup and acceptance stay in
+  // one cycle, so back-to-back hits open no window in which a snoop or store could be missed.
+  logic hit_slot_ready;
+
   logic load_hit_fire;
   logic load_merge_fire;
   logic load_miss_fire;
@@ -590,8 +594,8 @@ module vlsu_vl1d_axi_adapter
         // Block on WCB/UC-store RAW hazard, same-cycle snoop on same line, or poisoned/draining MSHR
         if (!wcb_any_hit && !uc_st_line_hit && !snoop_req_same_line && !mshr_line_hazard) begin
           if (vl1d_hit) begin
-            // 1-cycle cache hit (only stall if hit_rsp_valid_q is still occupied)
-            if (!hit_rsp_valid_q) begin
+            // 1-cycle cache hit (only stall if the previous hit response cannot leave this cycle)
+            if (hit_slot_ready) begin
               skid_ready = 1'b1;
               load_hit_fire   = 1'b1;
             end
@@ -700,7 +704,20 @@ module vlsu_vl1d_axi_adapter
   end
 
   logic mem_rsp_hs;
-  assign mem_rsp_hs = mem_rsp_valid_o && mem_rsp_ready_i;
+  assign mem_rsp_hs     = mem_rsp_valid_o && mem_rsp_ready_i;
+  assign hit_slot_ready = !hit_rsp_valid_q || (rsp_sel_hit && mem_rsp_ready_i);
+
+`ifndef SYNTHESIS
+  // A hit that lost arbitration (or met a stalled consumer) keeps its TID, word and BRAM line
+  a_hit_rsp_hold : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      (hit_rsp_valid_q && !(rsp_sel_hit && mem_rsp_ready_i)) |=>
+      (hit_rsp_valid_q && $stable(hit_rsp_tid_q) && $stable(hit_woff_q) && $stable(hit_line_q)))
+  else $error("[vl1d_hit] pending hit response overwritten");
+  // No lookup may hit on a line that is being invalidated in the same cycle
+  a_hit_no_snoop : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      load_hit_fire |-> !(snoop_inval_valid_i && (snoop_line == req_line)))
+  else $error("[vl1d_hit] hit accepted during a snoop of the same line");
+`endif
 
   // ---------------------------------------------------------------------------
   // 7. AXI4 AR / R / AW / W / B Channel Combinational Drivers

@@ -316,6 +316,9 @@ module tb_vlsu_vl1d_coherence_wrap
   a_skid_store_pending : assert property (@(posedge clk_i) disable iff (!rst_ni)
       !tb_direct_en_i && i_vlsu_vl1d_axi_adapter.skid_has_store |-> vlsu_st_pending_o)
   else $error("[vl1d_skid] store in skid while vlsu_st_pending_o is low");
+  // The adapter may switch to a higher-priority response while ready is low, so the core must never stall it
+  a_core_rsp_ready : assert property (@(posedge clk_i) disable iff (!rst_ni) !tb_direct_en_i |-> vpu_rsp_ready)
+  else $error("[vlsu_core] mem_rsp_ready_o dropped");
 `endif
 
   assign dbg_skid_full_o = !adp_req_ready; // registered ready is low only while both entries are held
