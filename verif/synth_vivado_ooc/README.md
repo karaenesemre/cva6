@@ -9,19 +9,21 @@ No external CVA6, HPDCache, or CV-X-IF files are required—you can copy the ent
 - `rtl/` — Standalone portable VLSU + Private RO-vL1D RTL + flattened `vlsu_ooc_top.sv` wrapper (with Vivado BRAM/LUTRAM templates applied to `vlsu_vl1d_axi_adapter.sv` only inside this sandbox copy)
 - `constraints/vlsu_ooc.xdc` — 50 MHz (`20.000 ns`) OOC clock and I/O boundary constraints
 - `synth_ooc.tcl` — Relocatable in-memory Vivado OOC synthesis & signoff report script
-- `reports/` — Auto-created on run (`utilization.rpt`, `utilization_hier.rpt`, `timing_summary.rpt`, `latches.rpt`, `drc_methodology.rpt`)
+- `reports/<top>/` — Auto-created on run (`timing_skid_paths.rpt`, `utilization.rpt`, `utilization_hier.rpt`, `timing_summary.rpt`, `latches.rpt`, `drc_methodology.rpt`)
 
 ## Running in Vivado (Windows)
 
 ### Option 1: Windows PowerShell / CMD (Batch Mode — Recommended)
 
-From inside the `verif\synth_vivado_ooc` folder (default Kintex-7 `xc7k325tffg900-2`):
+From inside the `verif\synth_vivado_ooc` folder (default Artix-7 `xc7a100tcsg324-1`, synthesizing `vlsu_subsys_ooc_top` and then standalone `vlsu_core`):
 
 ```powershell
 vivado -mode batch -nojournal -nolog -source synth_ooc.tcl
 ```
 
-Override the FPGA part or top module (e.g., pure VLSU+vL1D subsystem `vlsu_subsys_ooc_top` or full VPU+vL1D `vlsu_ooc_top` on Artix-7 `xc7a200tfbg676-2`):
+One line per top is printed at the end and saved to `reports/summary.txt`. For the subsystem, `timing_skid_paths.rpt` lists the paths into, out of and around the `mem_req` skid, including the store-release path (`mem_rsp` -> `mem_req`).
+
+Override the FPGA part or top modules (comma-separated) (e.g., pure VLSU+vL1D subsystem `vlsu_subsys_ooc_top` or full VPU+vL1D `vlsu_ooc_top` on Artix-7 `xc7a200tfbg676-2`):
 
 ```powershell
 vivado -mode batch -nojournal -nolog -source synth_ooc.tcl -tclargs xc7a200tfbg676-2 vlsu_subsys_ooc_top
@@ -37,7 +39,7 @@ source C:/path/to/cva6/verif/synth_vivado_ooc/synth_ooc.tcl
 To override the target FPGA part from the GUI Tcl Console before sourcing:
 
 ```tcl
-set argv [list xc7a100tcsg324-1 vlsu_ooc_top]; set argc 2; source C:/path/to/cva6/verif/synth_vivado_ooc/synth_ooc.tcl
+set argv [list xc7a200tfbg676-2 vlsu_ooc_top]; set argc 2; source C:/path/to/cva6/verif/synth_vivado_ooc/synth_ooc.tcl
 ```
 
 ## Running on Linux

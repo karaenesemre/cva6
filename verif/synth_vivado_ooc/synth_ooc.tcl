@@ -4,7 +4,8 @@
 #
 # Usage (batch):
 #   vivado -mode batch -source synth_ooc.tcl
-#   vivado -mode batch -source synth_ooc.tcl -tclargs xc7a100tcsg324-1 vlsu_ooc_top
+#   vivado -mode batch -source synth_ooc.tcl -tclargs xc7a200tfbg676-2 vlsu_ooc_top
+#   Default: xc7a100tcsg324-1, vlsu_subsys_ooc_top then standalone vlsu_core
 #
 # Usage (Vivado GUI Tcl Console):
 #   source <path>/verif/synth_vivado_ooc/synth_ooc.tcl
@@ -15,16 +16,21 @@ set rtl_dir    [file join $script_dir rtl]
 set xdc_file   [file join $script_dir constraints vlsu_ooc.xdc]
 set rpt_dir    [file join $script_dir reports]
 
-# Default part & top (overridable via -tclargs <part> <top>)
-set part "xc7k325tffg900-2"
-set top  "vlsu_ooc_top"
+# Default part & tops (overridable via -tclargs <part> <top>[,<top>...])
+set part "xc7a100tcsg324-1"
+set tops [list vlsu_subsys_ooc_top vlsu_core]
 
 if {[info exists argc] && $argc >= 1 && [lindex $argv 0] ne ""} {
     set part [lindex $argv 0]
 }
 if {[info exists argc] && $argc >= 2 && [lindex $argv 1] ne ""} {
-    set top [lindex $argv 1]
+    set tops [split [lindex $argv 1] ","]
 }
+set rpt_root $rpt_dir
+set summary  [list]
+
+foreach top $tops {
+set rpt_dir [file join $rpt_root $top]
 
 puts "=============================================================================="
 puts " Vivado OOC Synthesis Sandbox"
@@ -35,6 +41,7 @@ puts "==========================================================================
 
 # Clean in-memory project flow (works identically on Windows & Linux)
 catch {close_design}
+catch {close_project}
 create_project -in_memory -part $part
 
 # Read SystemVerilog sources in strict package-first compilation order
@@ -66,10 +73,11 @@ puts "INFO: Reading XDC file: $xdc_file"
 read_xdc $xdc_file
 
 # Out-of-Context synthesis
-synth_design -top $top -part $part -mode out_of_context
+synth_design -top $top -part $part -mode out_of_context -flatten_hierarchy rebuilt
 
 # Create reports directory & generate signoff reports
 file mkdir $rpt_dir
+file delete -force [file join $rpt_dir timing_skid_paths.rpt]
 
 set rpt_util      [file join $rpt_dir utilization.rpt]
 set rpt_util_hier [file join $rpt_dir utilization_hier.rpt]
@@ -80,6 +88,22 @@ set rpt_drc       [file join $rpt_dir drc_methodology.rpt]
 report_utilization -file $rpt_util
 report_utilization -hierarchical -file $rpt_util_hier
 report_timing_summary -delay_type max -report_unconstrained -check_timing_verbose -max_paths 10 -input_pins -file $rpt_timing
+
+# Phase 4A path groups: what the mem_req skid cut, and what the same-cycle store release added
+set rpt_skid [file join $rpt_dir timing_skid_paths.rpt]
+set skid_regs [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ *gen_req_skid*}]
+if {[llength $skid_regs] > 0} {
+    set core_regs [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ i_vlsu_core/*}]
+    set adp_regs  [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ i_vlsu_vl1d_axi_adapter/* && NAME !~ *gen_req_skid*}]
+    foreach {name from to} [list \
+        "vlsu_core -> skid (mem_req forward path)"             $core_regs $skid_regs \
+        "adapter -> skid (mem_rsp store release -> mem_req)"   $adp_regs  $skid_regs \
+        "skid -> adapter (WCB / tag / MSHR lookup)"            $skid_regs $adp_regs \
+        "skid -> vlsu_core (registered ready)"                 $skid_regs $core_regs] {
+        set fh [open $rpt_skid a]; puts $fh "\n######## $name"; close $fh
+        report_timing -quiet -from $from -to $to -delay_type max -max_paths 3 -nworst 1 -input_pins -append -file $rpt_skid
+    }
+}
 
 # Latch audit report
 set latch_cells [all_latches]
@@ -142,7 +166,17 @@ puts [format "  FFs         : %d" $ff_cnt]
 puts [format "  BRAM (36Kb) : %.1f  (RAMB36=%d, RAMB18=%d)" $bram_eq $bram36 $bram18]
 puts [format "  DSPs        : %d" $dsp_cnt]
 puts [format "  Latches     : %d" $latch_cnt]
+set nfail [llength [get_timing_paths -quiet -setup -max_paths 100000 -nworst 1 -slack_lesser_than 0]]
 puts [format "  WNS (50 MHz): %s" $wns_str]
+puts [format "  Failing endp: %d" $nfail]
 puts [format "  Est. Fmax   : %s" $fmax_str]
 puts "  Reports     : $rpt_dir"
 puts "=============================================================================="
+lappend summary [format "%-22s LUT=%-6d FF=%-6d BRAM=%-4.1f DSP=%d latch=%d WNS=%s Fmax=%s failing=%d" \
+    $top $lut_cnt $ff_cnt $bram_eq $dsp_cnt $latch_cnt $wns_str $fmax_str $nfail]
+}
+
+set fh [open [file join $rpt_root summary.txt] w]
+puts $fh "part=$part period=20.000ns flatten_hierarchy=rebuilt"
+foreach line $summary { puts $line; puts $fh $line }
+close $fh

@@ -23,6 +23,9 @@
 //   - 64 B Write-Combining Buffer (WCB_DEPTH=4): byte-granular write coalescing,
 //     self-invalidation of vL1D + MSHR poisoning, strict WCB-to-load RAW guard,
 //     8-beat 64 B AXI4 AW/W drain, and post-B deduplicated 16 B host invalidations.
+//   - 2-entry mem_req skid (REQ_SKID=1) with registered ready: cuts the vlsu_core ->
+//     WCB/tag CAM path. All hazard, tag and MSHR lookups happen at the skid output,
+//     so a waiting request always observes snoops and drains that preceded its lookup.
 //   - Non-stalling Scalar Snoop Invalidation Port: 1-cycle invalidation across
 //     all ways + in-flight MSHR poisoning.
 
@@ -40,6 +43,7 @@ module vlsu_vl1d_axi_adapter
     parameter int unsigned TID_W              = VLSU_TID_W,
     parameter int unsigned AXI_ID_W           = 4,
     parameter bit          ENABLE_HOST_INVAL  = 1'b1,
+    parameter bit          REQ_SKID           = 1'b1, // 1 = 2-entry registered mem_req skid, 0 = combinational
     parameter type         mem_req_t          = vlsu_mem_req_t,
     parameter type         mem_rsp_t          = vlsu_mem_rsp_t
 ) (
@@ -122,6 +126,77 @@ module vlsu_vl1d_axi_adapter
     output logic [63:0]              vl1d_wcb_flush_o,
     output logic [63:0]              vl1d_host_inval_o
 );
+
+  // ---------------------------------------------------------------------------
+  // 0. mem_req Skid Buffer (FIFO order, 1 req/cycle, registered ready)
+  //    skid_* is the request seen by every lookup below. A store waiting here is
+  //    still tracked by vlsu_core's st_inflight_q, so vlsu_st_pending_o stays high.
+  // ---------------------------------------------------------------------------
+  logic     skid_valid;
+  logic     skid_ready;
+  mem_req_t skid_req;
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic     skid_has_store; // probed by the testbench skid_store -> vlsu_st_pending assertion
+  /* verilator lint_on UNUSEDSIGNAL */
+
+  if (REQ_SKID) begin : gen_req_skid
+    logic     head_valid_q, spill_valid_q;
+    mem_req_t head_q, spill_q;
+
+    assign mem_req_ready_o = !spill_valid_q;
+    assign skid_valid      = head_valid_q;
+    assign skid_req        = head_q;
+    assign skid_has_store  = (head_valid_q  && (head_q.op  == VLSU_MEM_OP_STORE)) ||
+                             (spill_valid_q && (spill_q.op == VLSU_MEM_OP_STORE));
+
+    always_ff @(posedge clk_i) begin
+      if (!rst_ni) begin
+        head_valid_q  <= 1'b0;
+        spill_valid_q <= 1'b0;
+      end else if (!head_valid_q || skid_ready) begin
+        head_valid_q  <= spill_valid_q || mem_req_valid_i;
+        spill_valid_q <= 1'b0;
+      end else if (mem_req_valid_i) begin
+        spill_valid_q <= 1'b1;
+      end
+    end
+
+    // Reset-free payload
+    always_ff @(posedge clk_i) begin
+      if (!head_valid_q || skid_ready) head_q <= spill_valid_q ? spill_q : mem_req_i;
+      if (!spill_valid_q) spill_q <= mem_req_i;
+    end
+
+`ifndef SYNTHESIS
+    // Reference FIFO: checks order, loss and duplication across the skid
+    mem_req_t ref_q[$];
+    always @(posedge clk_i) begin
+      if (!rst_ni) begin
+        ref_q.delete();
+      end else begin
+        if (skid_valid && skid_ready) begin
+          a_skid_fifo_order : assert (ref_q.size() != 0 && ref_q[0] == skid_req)
+          else $error("[vl1d_skid] FIFO order / payload mismatch at skid output");
+          if (ref_q.size() != 0) void'(ref_q.pop_front());
+        end
+        if (mem_req_valid_i && mem_req_ready_o) ref_q.push_back(mem_req_i);
+      end
+    end
+
+    // A stalled request must hold valid and payload until accepted
+    a_skid_stable : assert property (@(posedge clk_i) disable iff (!rst_ni)
+        (skid_valid && !skid_ready) |=> (skid_valid && $stable(skid_req)))
+    else $error("[vl1d_skid] stalled request changed");
+    a_skid_no_spill_without_head : assert property (@(posedge clk_i) disable iff (!rst_ni)
+        spill_valid_q |-> head_valid_q)
+    else $error("[vl1d_skid] spill occupied without head");
+`endif
+  end else begin : gen_no_req_skid
+    assign mem_req_ready_o = skid_ready;
+    assign skid_valid      = mem_req_valid_i;
+    assign skid_req        = mem_req_i;
+    assign skid_has_store  = 1'b0;
+  end
 
   // ---------------------------------------------------------------------------
   // Derived Geometry Constants
@@ -334,15 +409,15 @@ module vlsu_vl1d_axi_adapter
   logic [WORD_OFF_W-1:0]  req_woff;
   logic [TID_W-1:0]       req_tid;
 
-  assign req_is_load      = mem_req_valid_i && (mem_req_i.op == VLSU_MEM_OP_LOAD);
-  assign req_is_store     = mem_req_valid_i && (mem_req_i.op == VLSU_MEM_OP_STORE);
-  assign req_is_cacheable = mem_req_i.cacheable && mem_req_i.idempotent;
-  assign req_addr         = mem_req_i.addr[ADDR_W-1:0];
+  assign req_is_load      = skid_valid && (skid_req.op == VLSU_MEM_OP_LOAD);
+  assign req_is_store     = skid_valid && (skid_req.op == VLSU_MEM_OP_STORE);
+  assign req_is_cacheable = skid_req.cacheable && skid_req.idempotent;
+  assign req_addr         = skid_req.addr[ADDR_W-1:0];
   assign req_line         = req_addr[ADDR_W-1:BYTE_OFF_W];
   assign req_set          = req_addr[BYTE_OFF_W +: SET_W];
   assign req_tag          = req_addr[BYTE_OFF_W + SET_W +: TAG_W];
   assign req_woff         = req_addr[WORD_BYTES_W +: WORD_OFF_W];
-  assign req_tid          = mem_req_i.tid[TID_W-1:0];
+  assign req_tid          = skid_req.tid[TID_W-1:0];
 
   // Snoop address decomposition (sub-line offset bits intentionally ignored for 64 B invalidation)
   logic [LINE_ADDR_W-1:0] snoop_line;
@@ -354,7 +429,7 @@ module vlsu_vl1d_axi_adapter
 
   /* verilator lint_off UNUSEDSIGNAL */
   logic unused_subline_bits;
-  assign unused_subline_bits = &{1'b0, snoop_inval_addr_i[BYTE_OFF_W-1:0], mem_req_i.bufferable};
+  assign unused_subline_bits = &{1'b0, snoop_inval_addr_i[BYTE_OFF_W-1:0], skid_req.bufferable};
   /* verilator lint_on UNUSEDSIGNAL */
 
   // Per-way 1D distributed tag RAM (2 async read ports, 1 reset-free sync write port)
@@ -502,7 +577,7 @@ module vlsu_vl1d_axi_adapter
   logic store_uc_fire;
 
   always_comb begin
-    mem_req_ready_o = 1'b0;
+    skid_ready = 1'b0;
     load_hit_fire   = 1'b0;
     load_merge_fire = 1'b0;
     load_miss_fire  = 1'b0;
@@ -517,21 +592,21 @@ module vlsu_vl1d_axi_adapter
           if (vl1d_hit) begin
             // 1-cycle cache hit (only stall if hit_rsp_valid_q is still occupied)
             if (!hit_rsp_valid_q) begin
-              mem_req_ready_o = 1'b1;
+              skid_ready = 1'b1;
               load_hit_fire   = 1'b1;
             end
           end else if (mshr_merge_hit) begin
-            mem_req_ready_o = 1'b1;
+            skid_ready = 1'b1;
             load_merge_fire = 1'b1;
           end else if (mshr_has_free) begin
-            mem_req_ready_o = 1'b1;
+            skid_ready = 1'b1;
             load_miss_fire  = 1'b1;
           end
         end
       end else begin
         // Uncacheable / ordered load bypass: drain prior writes first, then allocate dedicated MSHR
         if (!wcb_any_active && !uc_st_busy && mshr_has_free) begin
-          mem_req_ready_o = 1'b1;
+          skid_ready = 1'b1;
           load_uc_fire    = 1'b1;
         end
       end
@@ -539,13 +614,13 @@ module vlsu_vl1d_axi_adapter
       if (req_is_cacheable) begin
         // Cacheable store into WCB (stall if same line currently draining, UC store on same line, or WCB/rsp full)
         if (!wcb_draining_hit && !uc_st_line_hit && !st_rsp_full && (wcb_open_hit || wcb_has_free)) begin
-          mem_req_ready_o = 1'b1;
+          skid_ready = 1'b1;
           store_wcb_fire  = 1'b1;
         end
       end else begin
         // Uncacheable / ordered store bypass: drain matching WCB line first, ensure inval FIFO headroom
         if (!wcb_any_hit && !uc_st_busy && (inval_cnt_q < (INVAL_Q_PTR_W+1)'(INVAL_Q_DEPTH - 2))) begin
-          mem_req_ready_o = 1'b1;
+          skid_ready = 1'b1;
           store_uc_fire   = 1'b1;
         end
       end
@@ -925,7 +1000,7 @@ module vlsu_vl1d_axi_adapter
         mshr_q[mshr_free_idx].poisoned    <= 1'b0;
         mshr_q[mshr_free_idx].line_addr   <= req_line;
         mshr_q[mshr_free_idx].exact_addr  <= req_addr;
-        mshr_q[mshr_free_idx].exact_size  <= mem_req_i.size;
+        mshr_q[mshr_free_idx].exact_size  <= skid_req.size;
         mshr_q[mshr_free_idx].beat_cnt    <= '0;
         mshr_q[mshr_free_idx].err_mask    <= '0;
         mshr_q[mshr_free_idx].waiter_mask <= (MAX_TIDS'(1) << req_tid);
@@ -963,22 +1038,22 @@ module vlsu_vl1d_axi_adapter
           wcb_q[widx].subline_dirty <= (SUBLINES_PER_L'(1) << req_woff[WORD_OFF_W-1:1]);
           wcb_q[widx].idle_cnt      <= 8'd0;
           wcb_q[widx].force_drain   <= 1'b0;
-          wcb_q[widx].word_touched  <= (&mem_req_i.be[BE_W-1:0])
+          wcb_q[widx].word_touched  <= (&skid_req.be[BE_W-1:0])
                                        ? (WORDS_PER_LINE'(1) << req_woff) : '0;
           for (int unsigned k = 0; k < WORDS_PER_LINE; k++) begin
             wcb_data_q[widx][k] <= '0;
             wcb_strb_q[widx][k] <= '0;
           end
-          wcb_data_q[widx][req_woff] <= mem_req_i.wdata[DATA_W-1:0];
-          wcb_strb_q[widx][req_woff] <= mem_req_i.be[BE_W-1:0];
+          wcb_data_q[widx][req_woff] <= skid_req.wdata[DATA_W-1:0];
+          wcb_strb_q[widx][req_woff] <= skid_req.be[BE_W-1:0];
         end else begin
           wcb_q[widx].subline_dirty[req_woff[WORD_OFF_W-1:1]] <= 1'b1;
           wcb_q[widx].idle_cnt                                <= 8'd0;
           wcb_q[widx].word_touched[req_woff]                  <=
-              &(wcb_strb_q[widx][req_woff] | mem_req_i.be[BE_W-1:0]);
+              &(wcb_strb_q[widx][req_woff] | skid_req.be[BE_W-1:0]);
           for (int unsigned b = 0; b < BE_W; b++) begin
-            if (mem_req_i.be[b]) begin
-              wcb_data_q[widx][req_woff][b*8 +: 8] <= mem_req_i.wdata[b*8 +: 8];
+            if (skid_req.be[b]) begin
+              wcb_data_q[widx][req_woff][b*8 +: 8] <= skid_req.wdata[b*8 +: 8];
               wcb_strb_q[widx][req_woff][b]        <= 1'b1;
             end
           end
@@ -995,9 +1070,9 @@ module vlsu_vl1d_axi_adapter
       if (store_uc_fire) begin
         uc_st_state_q <= UC_ST_SEND_AWW;
         uc_st_addr_q  <= req_addr;
-        uc_st_size_q  <= mem_req_i.size;
-        uc_st_be_q    <= mem_req_i.be[BE_W-1:0];
-        uc_st_wdata_q <= mem_req_i.wdata[DATA_W-1:0];
+        uc_st_size_q  <= skid_req.size;
+        uc_st_be_q    <= skid_req.be[BE_W-1:0];
+        uc_st_wdata_q <= skid_req.wdata[DATA_W-1:0];
         uc_st_tid_q   <= req_tid;
         uc_st_err_q   <= 1'b0;
       end

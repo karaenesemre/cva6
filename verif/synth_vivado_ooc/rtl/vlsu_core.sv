@@ -682,6 +682,15 @@ module vlsu_core
   logic [CQ_DEPTH-1:0] cq_war_flush;
   logic                req_store_valid;
 
+  // Same-cycle release: a store response frees its TID and same-word block immediately, which
+  // keeps 1 store/cycle with 2 TIDs across the registered mem_req skid in the backend.
+  logic [ST_MAX_INFLIGHT-1:0] st_inflight_live;
+  always_comb begin
+    for (int t = 0; t < ST_MAX_INFLIGHT; t++) begin
+      st_inflight_live[t] = st_inflight_q[t].valid && !(st_rsp_fire && (st_rsp_slot == 1'(t)));
+    end
+  end
+
   // Direct read addresses of store data (vs3 -> rd0) & store index (vs2 -> rd2) from shared VRF
   logic [8:0] st_total_boff_comb;
   logic [8:0] st_idx_total_boff_comb;
@@ -737,11 +746,11 @@ module vlsu_core
     st_free_tid_slot = 1'b0;
     st_waw_inflight  = 1'b0;
     for (int t = 0; t < ST_MAX_INFLIGHT; t++) begin
-      if (!st_inflight_q[t].valid && !st_has_free_tid) begin
+      if (!st_inflight_live[t] && !st_has_free_tid) begin
         st_has_free_tid  = 1'b1;
         st_free_tid_slot = 1'(t);
       end
-      if (st_inflight_q[t].valid && (st_inflight_q[t].word_addr == st_sub_word_addr)) begin
+      if (st_inflight_live[t] && (st_inflight_q[t].word_addr == st_sub_word_addr)) begin
         st_waw_inflight = 1'b1;
       end
     end
