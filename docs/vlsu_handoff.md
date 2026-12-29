@@ -1,13 +1,14 @@
-# VLSU Devir Notu (Phase 4B sonu)
+# VLSU Devir Notu (Phase 4B ve bellek sıralama düzeltmeleri sonu)
 
-**Tarih:** 29 Aralık 2026. **Branch:** `exp/vlsu-portable-vl1d`. **Son RTL commit'i:** `8a3124106`.
+**Tarih:** 29 Aralık 2026. **Branch:** `exp/vlsu-portable-vl1d`. **Son RTL commit'i:** `94cf1f398`.
 
-Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içindir. Sayıların tamamı [`vlsu_phase4b_report.md`](vlsu_phase4b_report.md) dosyasında, önceki fazın sonuçları [`vlsu_phase4a_baseline.md`](vlsu_phase4a_baseline.md) dosyasındadır.
+Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içindir. Sayıların tamamı [`vlsu_phase4b_report.md`](vlsu_phase4b_report.md) dosyasında, sıralama düzeltmeleri [`vlsu_memory_ordering_report.md`](vlsu_memory_ordering_report.md) dosyasında, önceki fazın sonuçları [`vlsu_phase4a_baseline.md`](vlsu_phase4a_baseline.md) dosyasındadır.
 
 ## 1. Durum
 
 - **Phase 4B bitti.** Planlanan adımlar tamamlandı; Step 5, hedef tutturulduğu için atlandı.
-- **Fonksiyonel testlerin hepsi geçti.**
+- **Skaler ve vektör erişimler arasındaki sıralama hataları düzeltildi** (`1c775b920` ile `94cf1f398` arası). Ayrıntılar ve kabul edilen `s2v` yavaşlaması sıralama raporunda.
+- **Fonksiyonel testlerin hepsi geçti.** Ara `rv64uv` testlerinde kalan kontroller 512 bitten uzun vektör istiyor (bir tanesi test hatası); Spike 512 bitte aynı sonucu veriyor.
 - **Zamanlama bilinmiyor.** 4B henüz Vivado'da sentezlenmedi. 4A zaten 50 MHz'i 2,2 ns farkla kaçırıyordu.
 - **Sıradaki iş:** 4B'nin Vivado sentezi (bölüm 6).
 
@@ -33,7 +34,7 @@ Seçilmiş sonuçlar (cycle, seri gecikme):
 | `bench_rvv_iaxpy` L0 | 9.731 | 8.565 | 1.919 |
 | `bench_rvv_spmv` L80 | 50.220 | 49.836 | 209.521 |
 
-Son RTL'de doğrulama: stress iki backend'de 84/84, coherence 11/11, order-sync geçti, mutant 29/29 yakalandı, SoC testleri 40/40, benchmark koşuları 72/72.
+4B RTL'inde doğrulama (sıralama düzeltmelerinden sonraki sonuçlar raporunda): stress iki backend'de 84/84, coherence 11/11, order-sync geçti, mutant 29/29 yakalandı, SoC testleri 40/40, benchmark koşuları 72/72.
 
 ## 3. Alınan kararlar
 
@@ -67,7 +68,8 @@ Son RTL'de doğrulama: stress iki backend'de 84/84, coherence 11/11, order-sync 
 3. **Store instruction'ları arasındaki boşluk.** Yaklaşık 3 cycle, `micro_unit` için toplam yaklaşık 95 cycle. RTL'den tahmin edildi, ölçülmedi.
 4. **`iaxpy` L0'da Ara'dan yaklaşık 4,5 kat yavaş.** Bu fazda incelenmedi.
 5. **Simülatörler dışarıdan durdurulabiliyor.** Kaynağı bulunamadı; `ariane_tb` bu durumda yine de `SUCCESS` yazıyor. Kesilen koşuları `run_vlsu_bench.py` instret karşılaştırmasıyla reddediyor, ama yalnızca `SUCCESS` satırına bakan başka script'ler korumasız. Bir simülatör 2,4 GB'a kadar RAM kullanıyor: 15-16 GB'lık makinede en fazla 3 tane, WSL varsayılan ayarında en fazla 2 tane çalıştırılmalı.
-6. **`vlsu_elem_req_cnt` eski raporlarla karşılaştırılamaz.** Hızlı yolda artık element değil, 8 byte'a kadar beat sayıyor. Karşılaştırma için `vlsu_l1d_req_cnt` kullanılmalı.
+6. **`shared` arka uçta bölge monitörü yok.** Mikro testlerin gecikmeli ölçümü `--full-latency` ister, yoksa araç hata verir.
+7. **`vlsu_elem_req_cnt` eski raporlarla karşılaştırılamaz.** Hızlı yolda artık element değil, 8 byte'a kadar beat sayıyor. Karşılaştırma için `vlsu_l1d_req_cnt` kullanılmalı.
 
 ## 6. Sıradaki adımlar
 
@@ -99,11 +101,15 @@ Testler:
 # Stress (backend başına 84/84 beklenir)
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend vl1d_axi
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend direct
-# Coherence, order-sync ve stress baseline'ı, ardından 29 mutant (4 çekirdekte yaklaşık 45 dakika, 5-6 GB disk)
+# Coherence, order-sync ve stress baseline'ı, ardından 31 mutant: M1-M29, M35, M36 (4 çekirdekte yaklaşık 45 dakika, 5-6 GB disk)
 python3 verif/tb/vlsu_stress/run_mutation_test.py --workers 4
+# SoC düzeyi mutantlar M30-M34 ve M37
+python3 verif/tb/vlsu_bench/run_soc_mutants.py
 # SoC simülatörü ve sweep
 verif/tb/vlsu_bench/build_sim.sh build/sim_4b
 python3 verif/tb/vlsu_bench/run_vlsu_bench.py --sim 4b=build/sim_4b/Variane_testharness --out build/sweep -j 2
+# Sıralama, kesme, CSR ve rastgele testler
+python3 verif/tb/vlsu_bench/run_vlsu_bench.py --sim 4b=build/sim_4b/Variane_testharness --out build/tests --lat 0 --set tests,random --seeds 10
 # 4A ile karşılaştırma tabloları
 python3 verif/tb/vlsu_bench/summarize.py 4A=verif/tb/vlsu_bench/results/phase4a:new 4B=verif/tb/vlsu_bench/results/phase4b:4b
 ```
