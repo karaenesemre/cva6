@@ -1749,6 +1749,12 @@ module decoder
       endcase
     end
     if (CVA6Cfg.CvxifEn) begin
+      // Without a vector unit of its own the core implements no vector CSR. The state belongs to the
+      // coprocessor, so the access is offloaded. If the coprocessor rejects it, it is illegal as before.
+      if (!CVA6Cfg.RVV && instr.itype.opcode == riscv::OpcodeSystem && instr.itype.funct3[13:12] != 2'b00 &&
+          instr.itype.imm inside {riscv::CSR_VSTART, riscv::CSR_VXSAT, riscv::CSR_VXRM, riscv::CSR_VCSR,
+                                  riscv::CSR_VL, riscv::CSR_VTYPE, riscv::CSR_VLENB})
+        illegal_instr = 1'b1;
       if (~ex_i.valid && (is_illegal_i || illegal_instr)) begin
         instruction_o.fu = CVXIF;
         instruction_o.rs1 = instr.r4type.rs1;

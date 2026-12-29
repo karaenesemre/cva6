@@ -91,8 +91,11 @@ module vpu_sequencer
   localparam logic [6:0]  OPCODE_LOAD_FP  = 7'b0000111; // 0x07 (RVV 1.0 loads)
   localparam logic [6:0]  OPCODE_STORE_FP = 7'b0100111; // 0x27 (RVV 1.0 stores)
   localparam logic [6:0]  OPCODE_OP_V     = 7'b1010111; // 0x57 (RVV 1.0 config / vmv)
-  localparam logic [6:0]  OPCODE_SYSTEM   = 7'b1110011; // 0x73 (Zicsr vstart = 0x008)
+  localparam logic [6:0]  OPCODE_SYSTEM   = 7'b1110011; // 0x73 (Zicsr vstart, vl, vtype, vlenb)
   localparam logic [11:0] CSR_VSTART      = 12'h008;
+  localparam logic [11:0] CSR_VL          = 12'hC20;
+  localparam logic [11:0] CSR_VTYPE       = 12'hC21;
+  localparam logic [11:0] CSR_VLENB       = 12'hC22;
 
   localparam int unsigned SB_DEPTH        = 8;          // 4 IQ loads + 4 SQ stores
 
@@ -348,23 +351,33 @@ module vpu_sequencer
   assign is_rvv_store_op = (opcode == OPCODE_STORE_FP) && is_rvv_ls_width;
   assign is_rvv_ls_op    = is_rvv_load_op || is_rvv_store_op;
 
-  // --- RVV 1.0 Zicsr access to vstart (CSR 0x008) ---
+  // --- RVV 1.0 Zicsr access to vstart (CSR 0x008) and the read-only vl / vtype / vlenb (0xC20-0xC22) ---
+  logic            is_rvv_csr;
   logic            is_rvv_csr_vstart;
+  logic            is_rvv_csr_ro;
+  logic [XLEN-1:0] csr_ro_rdata;
   logic            csr_is_imm;
   logic            csr_do_write;
   logic [XLEN-1:0] csr_src;
   logic [XLEN-1:0] csr_old_vstart;
   logic [VL_W-1:0] csr_next_vstart;
 
-  assign is_rvv_csr_vstart = (opcode == OPCODE_SYSTEM) && (instr[31:20] == CSR_VSTART) &&
-                             ((funct3 == 3'b001) || (funct3 == 3'b010) || (funct3 == 3'b011) ||
-                              (funct3 == 3'b101) || (funct3 == 3'b110) || (funct3 == 3'b111));
+  assign is_rvv_csr        = (opcode == OPCODE_SYSTEM) && (funct3[1:0] != 2'b00);
+  assign is_rvv_csr_vstart = is_rvv_csr && (instr[31:20] == CSR_VSTART);
+  assign is_rvv_csr_ro     = is_rvv_csr && ((instr[31:20] == CSR_VL) || (instr[31:20] == CSR_VTYPE) ||
+                                            (instr[31:20] == CSR_VLENB));
   assign csr_is_imm        = funct3[2];
   assign csr_do_write      = (funct3[1:0] == 2'b01) || (rs1_idx != 5'd0);
   assign csr_src           = csr_is_imm ? {{(XLEN-5){1'b0}}, rs1_idx} : host_issue_req_i.rs0;
   assign csr_old_vstart    = {{(XLEN-VL_W){1'b0}}, vstart_q};
 
   always_comb begin
+    unique case (instr[21:20])
+      CSR_VL[1:0]:    csr_ro_rdata = {{(XLEN-VL_W){1'b0}}, vl_q};
+      CSR_VTYPE[1:0]: csr_ro_rdata = {vtype_q.vill, {(XLEN-9){1'b0}}, vtype_q.vma, vtype_q.vta,
+                                      vtype_q.vsew, vtype_q.vlmul};
+      default:        csr_ro_rdata = XLEN'(VLENB);
+    endcase
     unique case (funct3[1:0])
       2'b01:   csr_next_vstart = {1'b0, csr_src[8:0]};
       2'b10:   csr_next_vstart = {1'b0, vstart_q[8:0] | csr_src[8:0]};
@@ -373,9 +386,10 @@ module vpu_sequencer
     endcase
   end
 
-  // Claim all VPU/RVV opcodes (plus vstart CSR 0x008) so host adapter routes non-VPU ops elsewhere
+  // Claim all VPU/RVV opcodes (plus the vector CSRs above) so host adapter routes non-VPU ops elsewhere
   logic is_vpu_opcode;
-  assign is_vpu_opcode = is_leg_any || (opcode == OPCODE_OP_V) || is_rvv_ls_op || is_rvv_csr_vstart;
+  assign is_vpu_opcode = is_leg_any || (opcode == OPCODE_OP_V) || is_rvv_ls_op ||
+                         is_rvv_csr_vstart || is_rvv_csr_ro;
 
   // ---------------------------------------------------------------------------
   // 5. vsetvli / vsetivli / vsetvl Next-State Computation
@@ -625,6 +639,14 @@ module vpu_sequencer
       dec_is_local  = 1'b1;
       dec_writeback = (rd_idx != 5'd0);
       dec_reg_read  = csr_is_imm ? 2'b00 : 2'b01;
+
+    end else if (is_rvv_csr_ro) begin
+      // Read-only: any write is illegal
+      if (!csr_do_write) begin
+        dec_accept    = 1'b1;
+        dec_is_local  = 1'b1;
+        dec_writeback = (rd_idx != 5'd0);
+      end
 
     // -------------------------------------------------------------------------
     // B. RVV 1.0 vmv.x.s / vmv.s.x (Section 16.1)
@@ -1336,6 +1358,7 @@ module vpu_sequencer
         automatic logic [XLEN-1:0] loc_res_val = '0;
         if (is_rvv_vset)             loc_res_val = {{(XLEN-VL_W){1'b0}}, vset_next_vl};
         else if (is_rvv_csr_vstart)  loc_res_val = csr_old_vstart;
+        else if (is_rvv_csr_ro)      loc_res_val = csr_ro_rdata;
         else if (is_rvv_vmv_xs)      loc_res_val = vmv_xs_rdata;
         else if (is_leg_vext)        loc_res_val = leg_vext_rdata;
         else                         loc_res_val = '0;
@@ -1357,7 +1380,7 @@ module vpu_sequencer
             if (csr_do_write) begin
               vstart_q <= csr_next_vstart;
             end
-          end else if (!is_leg_vext) begin
+          end else if (!is_leg_vext && !is_rvv_csr_ro) begin
             vstart_q <= 10'd0;
           end
         end else begin
@@ -1373,7 +1396,7 @@ module vpu_sequencer
           loc_pend_vl_q           <= vset_next_vl;
           loc_pend_is_vstart_wr_q <= is_rvv_csr_vstart && csr_do_write;
           loc_pend_vstart_q       <= csr_next_vstart;
-          loc_pend_clr_vstart_q   <= !is_rvv_csr_vstart && !is_leg_vext;
+          loc_pend_clr_vstart_q   <= !is_rvv_csr_vstart && !is_rvv_csr_ro && !is_leg_vext;
           loc_pend_is_vmv_sx_q    <= is_rvv_vmv_sx && (vl_q != 10'd0);
           loc_pend_vrf_vreg_q     <= rd_idx;
           loc_pend_vrf_be_q       <= vmv_sx_be;
