@@ -46,6 +46,12 @@ module store_buffer
     input logic [1:0] data_size_i,  // type of request we are making (e.g.: bytes to write)
     input ariane_pkg::fu_op cbo_op_i,  // type of cache block operation
 
+    // Next store to be sent, and whether it has retired. It is held back while st_conflict_i is set:
+    // older data of the same line is still on its way to memory (VLSU write-combining buffer)
+    output logic st_next_retired_o,
+    output logic [CVA6Cfg.PLEN-1:0] st_next_paddr_o,
+    input logic st_conflict_i,
+
     // D$ interface
     // Store cache response - DCACHE
     output ypb_store_req_t ypb_store_req_o,
@@ -168,6 +174,14 @@ module store_buffer
   // ----------------------------------------
 
   logic direct_req_from_speculative;
+  // The address comes from registers only. A request that was already granted is not held back.
+  logic st_hold;
+  assign st_next_retired_o = commit_queue_q[commit_read_pointer_q].valid;
+  assign st_next_paddr_o = commit_queue_q[commit_read_pointer_q].valid ?
+      commit_queue_q[commit_read_pointer_q].address :
+      speculative_queue_q[speculative_read_pointer_q].address;
+  assign st_hold = st_conflict_i && !pending_rvalid_q;
+
   // we will never kill a request in the store buffer since we already know that the translation is valid
   // e.g.: a kill request will only be necessary if we are not sure if the requested memory address will result in a TLB fault
 
@@ -222,7 +236,7 @@ module store_buffer
     // if the entry in the commit queue is valid and not speculative anymore we can issue this instruction
     // A full in-flight tracking holds the request back: its address could no
     // longer be reported to the load unit.
-    if (commit_queue_q[commit_read_pointer_q].valid && !inflight_full) begin
+    if (commit_queue_q[commit_read_pointer_q].valid && !inflight_full && !st_hold) begin
       ypb_store_req_o.preq = ((!CVA6Cfg.StoreAckOnGrant || commit_is_cbo) && pending_rvalid_q) ? 1'b0 : 1'b1;
       if (ypb_store_rsp_i.pgnt) pending_rvalid_n = 1'b1;
 
@@ -235,7 +249,7 @@ module store_buffer
         commit_status_cnt--;
       end
     end else if (speculative_queue_q[speculative_read_pointer_q].valid) begin
-      if (commit_i && (commit_write_pointer_q == speculative_read_pointer_q) && !inflight_full) begin
+      if (commit_i && (commit_write_pointer_q == speculative_read_pointer_q) && !inflight_full && !st_hold) begin
         ypb_store_req_o.preq = ((!CVA6Cfg.StoreAckOnGrant || spec_is_cbo) && pending_rvalid_q) ? '0 : 1'b1;
         direct_req_from_speculative = 1'b1;
         if (ypb_store_rsp_i.pgnt) pending_rvalid_n = 1'b1;

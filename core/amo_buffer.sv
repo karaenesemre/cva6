@@ -36,7 +36,11 @@ module amo_buffer #(
     input ypb_amo_rsp_t ypb_amo_rsp_i,
     // Auxiliary signals
     input logic amo_valid_commit_i,  // We have a valid AMO in the commit stage
-    input logic no_st_pending_i  // there is currently no store pending anymore
+    input logic no_st_pending_i,  // there is currently no store pending anymore
+    // AMO that waits to be sent. It is held back while older data of its line is on its way to memory
+    output logic amo_waiting_o,
+    output logic [CVA6Cfg.PLEN-1:0] amo_paddr_o,
+    input logic amo_conflict_i
 );
   logic flush_amo_buffer;
   logic amo_valid;
@@ -62,7 +66,10 @@ module amo_buffer #(
   // or sent meanwhile.
   assign ypb_amo_req_o.vreq = '0;
   assign ypb_amo_req_o.vaddr = '0;
-  assign ypb_amo_req_o.preq = no_st_pending_i & amo_valid_commit_i & amo_valid & !amo_sent_q;
+  assign ypb_amo_req_o.preq = no_st_pending_i & amo_valid_commit_i & amo_valid & !amo_sent_q &
+      !amo_conflict_i;
+  assign amo_waiting_o = no_st_pending_i & amo_valid_commit_i & amo_valid & !amo_sent_q;
+  assign amo_paddr_o = amo_data_out.paddr;
   assign ypb_amo_req_o.paddr = amo_data_out.paddr;
   assign ypb_amo_req_o.we = 1'b1;
   assign ypb_amo_req_o.be = CVA6Cfg.IS_XLEN64 ? ariane_pkg::be_gen(

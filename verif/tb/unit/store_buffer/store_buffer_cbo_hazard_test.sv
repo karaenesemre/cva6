@@ -74,6 +74,9 @@ module store_buffer_cbo_hazard_test;
       .be_i(be),
       .data_size_i(data_size),
       .cbo_op_i(cbo_op),
+      .st_next_retired_o(),
+      .st_next_paddr_o(),
+      .st_conflict_i(1'b0),
       .ypb_store_rsp_i(req_port_i),
       .ypb_store_req_o(req_port_o)
   );

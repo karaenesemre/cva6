@@ -46,6 +46,10 @@ module store_unit
     output logic commit_ready_o,
     // TO_BE_COMPLETED - TO_BE_COMPLETED
     input logic amo_valid_commit_i,
+    // Retired store / AMO to be sent next, held back while older VLSU data of its line is pending - VLSU
+    output logic host_st_valid_o,
+    output logic [CVA6Cfg.PLEN-1:0] host_st_paddr_o,
+    input logic host_st_conflict_i,
     // Data Endian mode - CSR_REGFILE
     input logic mbe_i,
     // Store result is valid - ISSUE_STAGE
@@ -310,6 +314,12 @@ module store_unit
   // ---------------
   // Store Queue
   // ---------------
+  logic st_next_retired, amo_waiting;
+  logic [CVA6Cfg.PLEN-1:0] st_next_paddr, amo_paddr;
+  // An AMO is sent once the commit queue is empty. No store retires while the AMO waits at commit.
+  assign host_st_valid_o = st_next_retired || amo_waiting;
+  assign host_st_paddr_o = amo_waiting ? amo_paddr : st_next_paddr;
+
   store_buffer #(
       .CVA6Cfg(CVA6Cfg),
       .ypb_store_req_t(ypb_store_req_t),
@@ -337,6 +347,9 @@ module store_unit
       .cbo_op_i             (cbo_op),
       .be_i                 (st_be),
       .data_size_i          (st_data_size),
+      .st_next_retired_o    (st_next_retired),
+      .st_next_paddr_o      (st_next_paddr),
+      .st_conflict_i        (host_st_conflict_i),
       .ypb_store_req_o      (ypb_store_req_o),
       .ypb_store_rsp_i      (ypb_store_rsp_i)
   );
@@ -359,9 +372,14 @@ module store_unit
         .ypb_amo_req_o     (ypb_amo_req_o),
         .ypb_amo_rsp_i     (ypb_amo_rsp_i),
         .amo_valid_commit_i(amo_valid_commit_i),
-        .no_st_pending_i   (no_st_pending_o)
+        .no_st_pending_i   (no_st_pending_o),
+        .amo_waiting_o     (amo_waiting),
+        .amo_paddr_o       (amo_paddr),
+        .amo_conflict_i    (host_st_conflict_i)
     );
   end else begin
+    assign amo_waiting      = 1'b0;
+    assign amo_paddr        = '0;
     assign amo_buffer_ready = '1;
     assign ypb_amo_req_o    = '0;
   end

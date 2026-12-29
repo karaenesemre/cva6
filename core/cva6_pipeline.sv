@@ -156,6 +156,12 @@ module cva6_pipeline
     input  logic vlsu_st_committed_busy_i,
     input  logic vlsu_st_spec_busy_i,
     output logic host_ld_waiting_vlsu_o,
+    // Retired store / AMO to be sent next, held back while older VLSU data of its line is pending - VLSU
+    output logic host_st_valid_o,
+    output logic [CVA6Cfg.PLEN-1:0] host_st_paddr_o,
+    input logic host_st_conflict_i,
+    // A fence waits for committed vector stores: drain the VLSU write-combining buffer - VLSU
+    output logic host_fence_waiting_o,
     output logic host_stbuf_empty_o,
     // DCLS
     input dcls_common_modules_data_t dcls_from_common_i,
@@ -1024,6 +1030,9 @@ CVA6Cfg.NrCommitPorts
       .vlsu_st_committed_busy_i     (vlsu_st_committed_busy_i),
       .vlsu_st_spec_busy_i          (vlsu_st_spec_busy_i),
       .host_ld_waiting_vlsu_o       (host_ld_waiting_vlsu_o),
+      .host_st_valid_o              (host_st_valid_o),
+      .host_st_paddr_o              (host_st_paddr_o),
+      .host_st_conflict_i           (host_st_conflict_i),
       // PMP
       .pmpcfg_i                     (pmpcfg),
       .pmpaddr_i                    (pmpaddr),
@@ -1050,7 +1059,11 @@ CVA6Cfg.NrCommitPorts
 
   // we have to make sure that the whole write buffer path is empty before
   // used e.g. for fence instructions.
-  assign no_st_pending_commit = no_st_pending_ex & dcache_wbuffer_empty_i;
+  // Vector stores wait in the VLSU's own write-combining buffer (private vL1D) after they retire.
+  assign no_st_pending_commit = no_st_pending_ex & dcache_wbuffer_empty_i & !vlsu_st_committed_busy_i;
+  assign host_fence_waiting_o = vlsu_st_committed_busy_i && commit_instr_id_commit[0].valid &&
+      (commit_instr_id_commit[0].op inside {ariane_pkg::FENCE, ariane_pkg::FENCE_I, ariane_pkg::SFENCE_VMA,
+                                            ariane_pkg::HFENCE_VVMA, ariane_pkg::HFENCE_GVMA});
   // Glitch-free host store-buffer empty for private vL1D (closes the 1-2 cycle
   // handoff window between LSU store_buffer grant and HPDCache wbuf allocation,
   // while never stalling on younger uncommitted speculative scalar stores).

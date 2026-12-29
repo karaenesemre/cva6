@@ -83,6 +83,10 @@ module vlsu_top
     input  logic                     snoop_inval_valid_i,
     input  logic [PLEN-1:0]          snoop_inval_addr_i,
     input  logic                     host_drain_wcb_i,
+    // Retired scalar store / AMO held back while its line waits in the WCB (constant 0 for MEM_BACKEND=0)
+    input  logic                     host_st_valid_i,
+    input  logic [PLEN-1:0]          host_st_addr_i,
+    output logic                     host_st_conflict_o,
     output logic                     vlsu_st_committed_busy_o,
     output logic                     vlsu_st_spec_busy_o,
     // Private RO-vL1D AXI4 Master interface (active only when MEM_BACKEND=1)
@@ -314,6 +318,7 @@ module vlsu_top
 
       assign vlsu_dcache_req_inval_o = 1'b0;
       assign vl1d_st_busy            = 1'b0;
+      assign host_st_conflict_o      = 1'b0;
 
       assign vl1d_axi_arvalid_o = 1'b0;
       assign vl1d_axi_arid_o    = '0;
@@ -414,6 +419,9 @@ module vlsu_top
           .snoop_inval_valid_i    (snoop_inval_valid_i),
           .snoop_inval_addr_i     (snoop_inval_addr_i),
           .host_drain_wcb_i       (host_drain_wcb_i),
+          .host_st_valid_i        (host_st_valid_i),
+          .host_st_addr_i         (host_st_addr_i),
+          .host_st_conflict_o     (host_st_conflict_o),
           .host_inval_req_valid_o (host_inval_req_valid),
           .host_inval_req_ready_i (vlsu_dcache_req_ready_i),
           .host_inval_req_addr_o  (host_inval_req_addr),

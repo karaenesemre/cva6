@@ -203,6 +203,10 @@ module cva6_top
         .vlsu_st_committed_busy_i(1'b0),
         .vlsu_st_spec_busy_i(1'b0),
         .host_ld_waiting_vlsu_o(),
+        .host_st_valid_o(),
+        .host_st_paddr_o(),
+        .host_st_conflict_i(1'b0),
+        .host_fence_waiting_o(),
         .dcls_from_common_i(common_to_main),
         .dcls_to_common_o(common_from_main)
     );
@@ -250,6 +254,10 @@ module cva6_top
         .vlsu_st_committed_busy_i(1'b0),
         .vlsu_st_spec_busy_i(1'b0),
         .host_ld_waiting_vlsu_o(),
+        .host_st_valid_o(),
+        .host_st_paddr_o(),
+        .host_st_conflict_i(1'b0),
+        .host_fence_waiting_o(),
         .dcls_from_common_i(common_to_shadow),
         .dcls_to_common_o(common_from_shadow)
     );
@@ -295,6 +303,10 @@ module cva6_top
         .vlsu_st_committed_busy_i(1'b0),
         .vlsu_st_spec_busy_i(1'b0),
         .host_ld_waiting_vlsu_o(),
+        .host_st_valid_o(),
+        .host_st_paddr_o(),
+        .host_st_conflict_i(1'b0),
+        .host_fence_waiting_o(),
         .dcls_from_common_i('0),
         .dcls_to_common_o()
     );

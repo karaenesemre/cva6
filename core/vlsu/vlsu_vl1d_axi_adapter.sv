@@ -109,6 +109,14 @@ module vlsu_vl1d_axi_adapter
 
     input  logic                     host_drain_wcb_i,
 
+    // Oldest retired scalar store / AMO that the host still holds back. It must not reach memory
+    // before older vector data of the same 64 B line: host_st_conflict_o stays high until the AXI
+    // write response of that line, and the line is drained at once. The address is compared even
+    // while host_st_valid_i is low (a store can leave in the cycle it retires).
+    input  logic                     host_st_valid_i,
+    input  logic [ADDR_W-1:0]        host_st_addr_i,
+    output logic                     host_st_conflict_o,
+
     output logic                     host_inval_req_valid_o,
     input  logic                     host_inval_req_ready_i,
     output logic [ADDR_W-1:0]        host_inval_req_addr_o,
@@ -430,7 +438,8 @@ module vlsu_vl1d_axi_adapter
 
   /* verilator lint_off UNUSEDSIGNAL */
   logic unused_subline_bits;
-  assign unused_subline_bits = &{1'b0, snoop_inval_addr_i[BYTE_OFF_W-1:0], skid_req.bufferable};
+  assign unused_subline_bits = &{1'b0, snoop_inval_addr_i[BYTE_OFF_W-1:0],
+                                 host_st_addr_i[BYTE_OFF_W-1:0], skid_req.bufferable};
   /* verilator lint_on UNUSEDSIGNAL */
 
   // Per-way 1D distributed tag RAM (2 async read ports, 1 reset-free sync write port)
@@ -554,6 +563,18 @@ module vlsu_vl1d_axi_adapter
       end
     end
   end
+
+  // Retired scalar store / AMO against vector data that has no write response yet
+  logic [WCB_DEPTH-1:0]   host_st_wcb_match;
+  logic [LINE_ADDR_W-1:0] host_st_line;
+  assign host_st_line = host_st_addr_i[ADDR_W-1:BYTE_OFF_W];
+  for (genvar i = 0; i < WCB_DEPTH; i++) begin : gen_host_st_match
+    assign host_st_wcb_match[i] = (wcb_q[i].state inside {WCB_OPEN, WCB_DRAIN_AWW, WCB_WAIT_B}) &&
+                                  (wcb_q[i].line_addr == host_st_line);
+  end
+  assign host_st_conflict_o = (|host_st_wcb_match) ||
+                              ((uc_st_state_q inside {UC_ST_SEND_AWW, UC_ST_WAIT_B}) &&
+                               (uc_st_addr_q[ADDR_W-1:BYTE_OFF_W] == host_st_line));
 
   // Same-line UC store hazard check
   logic uc_st_line_hit;
@@ -1037,6 +1058,11 @@ module vlsu_vl1d_axi_adapter
         for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
           if (wcb_q[i].state == WCB_OPEN) wcb_q[i].force_drain <= 1'b1;
         end
+      end
+
+      // A retired scalar store / AMO waits for this line: write it out now
+      for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
+        if (host_st_valid_i && host_st_wcb_match[i]) wcb_q[i].force_drain <= 1'b1;
       end
 
       // Store acceptance: poison matching in-flight MSHR (vL1D self-inval in sync-reset block)

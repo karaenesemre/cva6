@@ -960,6 +960,32 @@ module ariane_testharness #(
           |-> i_ariane.gen_cvxif.gen_COPRO_EXAMPLE.i_vlsu_top.vlsu_st_pending_o)
       else $error("[vl1d_skid] store in skid while vlsu_st_pending_o is low");
 `endif
+`ifndef VLSU_PRE_ORDER_RTL  // define it to run this harness on RTL without the WCB line interlock
+      // No scalar store or AMO reaches the D$ while vector data of its 64 B line has no write response:
+      // that data is older and would overwrite the scalar one.
+      logic wcb_line_hit;
+      always_comb begin
+        wcb_line_hit = 1'b0;
+        for (int unsigned i = 0; i < 4; i++) begin
+          // 1..3: OPEN, DRAIN_AWW, WAIT_B
+          if ((i_ariane.gen_cvxif.gen_COPRO_EXAMPLE.i_vlsu_top.gen_private_vl1d_axi_backend.i_vlsu_vl1d_axi_adapter.wcb_q[i].state inside {3'd1, 3'd2, 3'd3}) &&
+              (i_ariane.gen_cvxif.gen_COPRO_EXAMPLE.i_vlsu_top.gen_private_vl1d_axi_backend.i_vlsu_vl1d_axi_adapter.wcb_q[i].line_addr == i_ariane.dcache_snoop_st_paddr[CVA6Cfg.PLEN-1:6]))
+            wcb_line_hit = 1'b1;
+        end
+      end
+      a_scalar_st_after_wcb : assert property (@(posedge clk_i) disable iff (!ndmreset_n)
+          i_ariane.dcache_snoop_st_valid |-> !wcb_line_hit)
+      else $fatal(1, "[wcb_order] scalar store overtook older vector data of its line");
+      // The interlock only waits for AXI, so it always ends
+      int unsigned st_hold_cyc_q;
+      always_ff @(posedge clk_i or negedge ndmreset_n) begin
+        if (!ndmreset_n) st_hold_cyc_q <= '0;
+        else if (i_ariane.host_st_valid && i_ariane.host_st_conflict) st_hold_cyc_q <= st_hold_cyc_q + 1;
+        else st_hold_cyc_q <= '0;
+      end
+      a_st_hold_ends : assert property (@(posedge clk_i) disable iff (!ndmreset_n) st_hold_cyc_q < 20000)
+      else $fatal(1, "[wcb_order] scalar store held back forever");
+`endif
       typedef logic [4:0][63:0] roi_cnt_t;
       roi_cnt_t roi_now, roi_t0_q, roi_t1_q, roi_t2_q;
       assign roi_now = {i_ariane.vl1d_wcb_flush, i_ariane.vl1d_rd_merge, i_ariane.vl1d_rd_miss, i_ariane.vl1d_rd_hit,

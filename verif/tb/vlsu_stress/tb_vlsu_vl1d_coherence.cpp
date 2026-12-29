@@ -15,7 +15,7 @@
 // Negative Self-Check Flags (verify tests deterministically FAIL when coherence is broken):
 //   --neg-no-snoop       Suppress snoop_inval_valid_i on scalar writes (breaks C1 & C4)
 //   --neg-no-host-inval  Drop host_inval invalidations into simulated scalar L1D (breaks C2)
-//   --only <C1..C10>     Run a single scenario
+//   --only <C1..C12>     Run a single scenario
 
 #include <verilated.h>
 #include "Vtb_vlsu_vl1d_coherence_wrap.h"
@@ -243,6 +243,8 @@ struct CoherenceTB {
         dut->snoop_inval_valid_i    = 0;
         dut->snoop_inval_addr_i     = 0;
         dut->host_drain_wcb_i       = 0;
+        dut->host_st_valid_i        = 0;
+        dut->host_st_addr_i         = 0;
         dut->host_inval_req_ready_i = 0;
         dut->host_inval_rsp_valid_i = 0;
         dut->dbg_vrf_vreg_i         = 0;
@@ -1530,6 +1532,67 @@ static bool run_C11(CoherenceTB& tb) {
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// C12: A retired scalar store or AMO to a line in the WCB is held until the B response of that line.
+//      Waiting flushes this line at once and no other one; a store to a free line is never held.
+// -----------------------------------------------------------------------------
+static bool run_C12(CoherenceTB& tb) {
+    const uint64_t L = MEM_BASE + 0x34000;
+    int held[3] = {};
+    for (int lat : {4, 60}) {
+        // when = 0: the line is open, 1: its AW/W beats are on the way, 2: only B is missing
+        for (int when = 0; when < 3; ++when) {
+            tb.reset();
+            tb.fixed_wr_lat = lat;
+            tb.enable_bp    = false;
+            for (int i = 0; i < 2; ++i) {
+                tb.dram_write64(L + i * 64ULL + 8, 0);
+                if (!tb.issue_direct_req(true, L + i * 64ULL + 8, 3, 0xFF, 0xC12ULL + i, uint8_t(14 + i), true, true)) return false;
+            }
+            tb.dut->host_st_valid_i = 1;
+            tb.dut->host_st_addr_i  = L + 2 * 64ULL;
+            for (int i = 0; i < 20; ++i) {
+                tb.dut->eval();
+                if (tb.dut->host_st_conflict_o) { std::printf("[C12] FAIL: store to a free line held\n"); return false; }
+                tb.step_cycle();
+            }
+            if (tb.axi_aw_cnt != 0) { std::printf("[C12] FAIL: free line flushed the WCB\n"); return false; }
+            // Another byte of line 0. Withdrawn in between for when > 0: the interlock must not depend on
+            // having seen the store from the start.
+            tb.dut->host_st_addr_i = L + 63;
+            for (int n = 0; when > 0 && tb.axi_aw_cnt == 0 && n < 50; ++n) tb.step_cycle();
+            if (when == 2) for (int i = 0; i < 3; ++i) { tb.dut->host_st_valid_i = 0; tb.step_cycle(); }
+            tb.dut->host_st_valid_i = 1;
+            int n = 0;
+            for (;; ++n) {
+                tb.dut->eval();
+                if (!tb.dut->host_st_conflict_o) break;
+                if (tb.axi_b_cnt != 0 && n > 400) { std::printf("[C12] FAIL: never released\n"); return false; }
+                if (n > 500) { std::printf("[C12] FAIL: timeout\n"); return false; }
+                tb.step_cycle();
+            }
+            if (tb.axi_b_cnt != 1 || tb.axi_aw_cnt != 1) {
+                std::printf("[C12] FAIL: released after %d cycles with %llu AW and %llu B (lat=%d when=%d)\n", n,
+                            (unsigned long long)tb.axi_aw_cnt, (unsigned long long)tb.axi_b_cnt, lat, when);
+                return false;
+            }
+            held[when] = n;
+            tb.dut->host_st_valid_i = 0;
+            if (!tb.wait_all_idle()) { std::printf("[C12] FAIL: timeout at the end\n"); return false; }
+            for (int i = 0; i < 2; ++i)
+                if (tb.dram_read64(L + i * 64ULL + 8) != 0xC12ULL + i) {
+                    std::printf("[C12] FAIL: store %d lost (lat=%d when=%d, got 0x%llx)\n", i, lat, when,
+                                (unsigned long long)tb.dram_read64(L + i * 64ULL + 8));
+                    return false;
+                }
+        }
+    }
+    tb.dut->tb_direct_en_i = 0;
+    std::printf("[C12] PASS  held for %d/%d/%d cycles (line open / draining / waiting for B), other line untouched\n",
+                held[0], held[1], held[2]);
+    return true;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
 
@@ -1561,6 +1624,7 @@ int main(int argc, char** argv) {
         {"C9", run_C9},
         {"C10", run_C10},
         {"C11", run_C11},
+        {"C12", run_C12},
     };
 
     int passed = 0, total = 0;

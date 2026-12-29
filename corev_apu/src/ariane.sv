@@ -103,6 +103,10 @@ module ariane import ariane_pkg::*; #(
   logic                    vlsu_st_committed_busy;
   logic                    vlsu_st_spec_busy;
   logic                    host_ld_waiting_vlsu;
+  logic                    host_fence_waiting;
+  logic                    host_st_valid;
+  logic [CVA6Cfg.PLEN-1:0] host_st_paddr;
+  logic                    host_st_conflict;
 
   // Private RO-vL1D flat AXI4 master signals
   logic                    vl1d_axi_arvalid;
@@ -187,6 +191,10 @@ module ariane import ariane_pkg::*; #(
     .vlsu_st_committed_busy_i    ( vlsu_st_committed_busy     ),
     .vlsu_st_spec_busy_i         ( vlsu_st_spec_busy          ),
     .host_ld_waiting_vlsu_o      ( host_ld_waiting_vlsu       ),
+    .host_st_valid_o             ( host_st_valid              ),
+    .host_st_paddr_o             ( host_st_paddr              ),
+    .host_st_conflict_i          ( host_st_conflict           ),
+    .host_fence_waiting_o        ( host_fence_waiting         ),
     .dcls_from_common_i          ( '0                         ),
     .dcls_to_common_o            (                            )
   );
@@ -242,7 +250,11 @@ module ariane import ariane_pkg::*; #(
         .vlsu_st_addr_o              ( /* unused */               ),
         .snoop_inval_valid_i         ( dcache_snoop_st_valid      ),
         .snoop_inval_addr_i          ( dcache_snoop_st_paddr      ),
-        .host_drain_wcb_i            ( host_ld_waiting_vlsu && !vlsu_st_pending ),
+        // A fence drains at once: every vector store still pending is younger and has no commit yet
+        .host_drain_wcb_i            ( (host_ld_waiting_vlsu && !vlsu_st_pending) || host_fence_waiting ),
+        .host_st_valid_i             ( host_st_valid              ),
+        .host_st_addr_i              ( host_st_paddr              ),
+        .host_st_conflict_o          ( host_st_conflict           ),
         .vlsu_st_committed_busy_o    ( vlsu_st_committed_busy     ),
         .vlsu_st_spec_busy_o         ( vlsu_st_spec_busy          ),
         .vl1d_axi_arvalid_o          ( vl1d_axi_arvalid           ),
@@ -305,6 +317,7 @@ module ariane import ariane_pkg::*; #(
       assign vlsu_st_pending            = 1'b0;
       assign vlsu_st_committed_busy     = 1'b0;
       assign vlsu_st_spec_busy          = 1'b0;
+      assign host_st_conflict           = 1'b0;
       assign vl1d_axi_arvalid = 1'b0;
       assign vl1d_axi_arid    = '0;
       assign vl1d_axi_araddr  = '0;
@@ -348,6 +361,7 @@ module ariane import ariane_pkg::*; #(
     assign vlsu_st_pending            = 1'b0;
     assign vlsu_st_committed_busy     = 1'b0;
     assign vlsu_st_spec_busy          = 1'b0;
+    assign host_st_conflict           = 1'b0;
     assign vl1d_axi_arvalid = 1'b0;
     assign vl1d_axi_arid    = '0;
     assign vl1d_axi_araddr  = '0;

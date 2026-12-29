@@ -165,6 +165,10 @@ module load_store_unit
     input  logic vlsu_st_committed_busy_i,
     input  logic vlsu_st_spec_busy_i,
     output logic host_ld_waiting_vlsu_o,
+    // Retired store / AMO to be sent next, held back while older VLSU data of its line is pending - VLSU
+    output logic host_st_valid_o,
+    output logic [CVA6Cfg.PLEN-1:0] host_st_paddr_o,
+    input logic host_st_conflict_i,
     // PMP configuration - CSR_REGFILE
     input riscv::pmpcfg_t [avoid_neg(CVA6Cfg.NrPMPEntries-1):0] pmpcfg_i,
     // PMP address - CSR_REGFILE
@@ -458,6 +462,9 @@ module load_store_unit
       .commit_i,
       .commit_ready_o,
       .amo_valid_commit_i,
+      .host_st_valid_o,
+      .host_st_paddr_o,
+      .host_st_conflict_i,
       .mbe_i     (mbe_i),
 
       .valid_o              (st_valid),

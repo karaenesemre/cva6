@@ -256,6 +256,10 @@ module ex_stage
     input  logic vlsu_st_committed_busy_i,
     input  logic vlsu_st_spec_busy_i,
     output logic host_ld_waiting_vlsu_o,
+    // Retired store / AMO to be sent next, held back while older VLSU data of its line is pending - VLSU
+    output logic host_st_valid_o,
+    output logic [CVA6Cfg.PLEN-1:0] host_st_paddr_o,
+    input logic host_st_conflict_i,
     // To count the instruction TLB misses - PERF_COUNTERS
     output logic itlb_miss_o,
     // To count the data TLB misses - PERF_COUNTERS
@@ -631,6 +635,9 @@ module ex_stage
       .vlsu_st_committed_busy_i(vlsu_st_committed_busy_i),
       .vlsu_st_spec_busy_i     (vlsu_st_spec_busy_i),
       .host_ld_waiting_vlsu_o  (host_ld_waiting_vlsu_o),
+      .host_st_valid_o         (host_st_valid_o),
+      .host_st_paddr_o         (host_st_paddr_o),
+      .host_st_conflict_i      (host_st_conflict_i),
       .amo_valid_commit_i,
       .tinst_i                (lsu_tinst),
       .pmpcfg_i,

@@ -516,6 +516,19 @@ MUTANT_CATALOG: List[MutantSpec] = [
             ),
         ),
     ),
+    MutantSpec(
+        mutant_id="M36_wcb_conflict_released_early",
+        target_file="vlsu_vl1d_axi_adapter.sv",
+        target_line_hint="vlsu_vl1d_axi_adapter.sv:host_st_wcb_match",
+        suite="coherence",
+        description="A scalar store to a WCB line is released before the B response of the line",
+        edits=(
+            EditSpec(
+                old="(wcb_q[i].state inside {WCB_OPEN, WCB_DRAIN_AWW, WCB_WAIT_B})",
+                new="(wcb_q[i].state inside {WCB_OPEN, WCB_DRAIN_AWW})",
+            ),
+        ),
+    ),
 ]
 
 
@@ -670,7 +683,7 @@ def build_order_sync_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, 
 
 
 def build_coherence_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, Optional[Path], str]:
-    """C1-C11 bench on vpu_portable_top + vlsu_vl1d_axi_adapter, with the skid assertions enabled."""
+    """C1-C12 bench on vpu_portable_top + vlsu_vl1d_axi_adapter, with the skid assertions enabled."""
     if obj_dir.exists():
         shutil.rmtree(obj_dir)
     top = "tb_vlsu_vl1d_coherence_wrap"
@@ -704,7 +717,7 @@ def run_coherence_check(exe: Path, timeout_s: int) -> Tuple[bool, Optional[dict]
         if "%Error" in line or "] FAIL" in line:
             sig = line.strip()
             break
-    return False, {"status": kind, "test": "coherence C1-C11", "seed": "-", "cycle": cyc, "signature": sig}, out
+    return False, {"status": kind, "test": "coherence C1-C12", "seed": "-", "cycle": cyc, "signature": sig}, out
 
 
 def classify_failure(stdout: str, timed_out: bool) -> Tuple[str, str, str]:

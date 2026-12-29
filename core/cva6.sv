@@ -102,6 +102,12 @@ module cva6
     input  logic                             vlsu_st_committed_busy_i,
     input  logic                             vlsu_st_spec_busy_i,
     output logic                             host_ld_waiting_vlsu_o,
+    // Retired scalar store / AMO to be sent next, held back while its line waits in the VLSU WCB
+    output logic                             host_st_valid_o,
+    output logic [CVA6Cfg.PLEN-1:0]          host_st_paddr_o,
+    input  logic                             host_st_conflict_i,
+    // A fence at commit waits for the VLSU WCB
+    output logic                             host_fence_waiting_o,
     // DCLS
     input dcls_common_modules_data_t dcls_from_common_i,
     output dcls_common_modules_ctrl_t dcls_to_common_o
@@ -360,6 +366,10 @@ module cva6
       .vlsu_st_committed_busy_i (vlsu_st_committed_busy_i),
       .vlsu_st_spec_busy_i      (vlsu_st_spec_busy_i),
       .host_ld_waiting_vlsu_o   (host_ld_waiting_vlsu_o),
+      .host_st_valid_o          (host_st_valid_o),
+      .host_st_paddr_o          (host_st_paddr_o),
+      .host_st_conflict_i       (host_st_conflict_i),
+      .host_fence_waiting_o     (host_fence_waiting_o),
       .host_stbuf_empty_o       (host_stbuf_empty_o),
       .dcls_from_common_i,
       .dcls_to_common_o
