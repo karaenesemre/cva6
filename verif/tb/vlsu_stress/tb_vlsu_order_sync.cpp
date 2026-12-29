@@ -2,10 +2,11 @@
 // Standalone Verification Check for vpu_portable_top ENABLE_HOST_ORDER_SYNC=1:
 //   1. Holding host_stbuf_empty_i=0 cleanly stalls vector load memory requests (0 reads issued).
 //   2. Releasing host_stbuf_empty_i=1 unblocks vector loads and completes bit-exactly with 0 errors.
-//   3. During queued + in-flight vector stores (including deferred commit & delayed write responses),
-//      vlsu_st_pending_o stays continuously 1 from dispatch until final write response retirement,
-//      vlsu_st_addr_valid_o / vlsu_st_addr_o report exact store addresses, and stores are not
-//      deadlocked by host_stbuf_empty_i=0 while a subsequent vector load waits for release.
+//   3. A committed vector store issues 0 writes while host_stbuf_empty_i=0 (it must not overtake an
+//      older scalar store) and all of them after the release. vlsu_st_pending_o stays continuously 1
+//      from dispatch until final write response retirement, vlsu_st_addr_valid_o / vlsu_st_addr_o
+//      report exact store addresses, and writes already sent complete while host_stbuf_empty_i is 0
+//      again and a younger vector load waits for release.
 
 #include <cstdint>
 #include <cstring>
@@ -75,6 +76,7 @@ int main(int argc, char **argv) {
   int errors = 0;
   uint64_t load_reqs_while_stalled = 0;
   uint64_t store_reqs_seen = 0;
+  uint64_t store_reqs_while_stalled = 0;
   uint64_t st_addr_valid_matches = 0;
   bool st_pending_dropped_early = false;
 
@@ -111,6 +113,9 @@ int main(int argc, char **argv) {
       uint64_t off  = (addr & ~7ULL) - MEM_BASE;
       if (top->mem_req_is_store_o) {
         store_reqs_seen++;
+        if (!top->host_stbuf_empty_i) {
+          store_reqs_while_stalled++;
+        }
         if (top->vlsu_st_addr_valid_o && (top->vlsu_st_addr_o == addr)) {
           st_addr_valid_matches++;
         } else {
@@ -225,11 +230,13 @@ int main(int argc, char **argv) {
 
   // =========================================================================
   // CHECK 3: Issue vse32.v v1, (MEM_BASE+0x100) with DEFERRED commit + 8-cycle
-  //          write response latency while host_stbuf_empty_i=0.
+  //          write response latency, first with host_stbuf_empty_i=0.
   //          Verify:
   //            - vlsu_st_pending_o == 1 from dispatch through deferred commit &
   //              all in-flight write responses until final store retirement.
-  //            - Store beats still issue even while host_stbuf_empty_i == 0.
+  //            - No store beat issues while host_stbuf_empty_i == 0, committed or not;
+  //              all of them issue after host_stbuf_empty_i == 1.
+  //            - Beats already sent complete with host_stbuf_empty_i back at 0.
   //            - A younger vle32.v v2 issued during this window stalls until
   //              host_stbuf_empty_i == 1, then loads exact stored data.
   //            - vlsu_st_pending_o drops cleanly to 0 after store retires.
@@ -251,7 +258,24 @@ int main(int argc, char **argv) {
   // Issue younger vle32.v v2, (MEM_BASE+0x100) while store is in flight & host_stbuf_empty_i=0
   issue_op(0x0200E107U, 4, MEM_BASE + 0x100ULL, true);
 
-  // Wait for store result id=3 while host_stbuf_empty_i stays 0
+  // The committed store must wait for the older scalar stores
+  for (int k = 0; k < 25; k++) {
+    step_cycle(3, 8, /*expect_st_pending=*/true);
+  }
+  if (store_reqs_while_stalled != 0) {
+    std::cerr << "ERROR: vse32.v issued " << store_reqs_while_stalled
+              << " writes while host_stbuf_empty_i=0!\n";
+    errors++;
+  }
+
+  // Release until the last beat has left, then hold host_stbuf_empty_i=0 again
+  top->host_stbuf_empty_i = 1;
+  for (int k = 0; k < 40 && store_reqs_seen < EXP_STORE_REQS; k++) {
+    step_cycle(3, 8, /*expect_st_pending=*/true);
+  }
+  top->host_stbuf_empty_i = 0;
+
+  // Wait for store result id=3 while host_stbuf_empty_i is 0
   bool got_st_res = false;
   for (int k = 0; k < 80; k++) {
     top->clk_i = 0; top->eval();
@@ -266,7 +290,7 @@ int main(int argc, char **argv) {
   step_cycle(3, 8);
   top->clk_i = 0; top->eval();
   if (!got_st_res) {
-    std::cerr << "ERROR: vse32.v did not complete while host_stbuf_empty_i=0!\n";
+    std::cerr << "ERROR: vse32.v did not complete after its writes were sent!\n";
     errors++;
   }
   if (st_pending_dropped_early) {
@@ -328,6 +352,7 @@ int main(int argc, char **argv) {
   std::cout << "[VLSU_ORDER_SYNC] ENABLE_HOST_ORDER_SYNC=1 result="
             << (errors == 0 ? "PASS" : "FAIL")
             << " stalled_ld_reqs=" << load_reqs_while_stalled
+            << " stalled_st_reqs=" << store_reqs_while_stalled
             << " store_reqs=" << store_reqs_seen
             << " st_addr_matches=" << st_addr_valid_matches
             << " st_pending_early_drop=" << (st_pending_dropped_early ? 1 : 0)

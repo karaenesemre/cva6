@@ -245,8 +245,8 @@ MUTANT_CATALOG: List[MutantSpec] = [
         description="Ignore host_stbuf_empty_i when ENABLE_HOST_ORDER_SYNC==1",
         edits=(
             EditSpec(
-                old="  assign load_order_stall = ENABLE_HOST_ORDER_SYNC && !host_stbuf_empty_i;",
-                new="  assign load_order_stall = 1'b0;",
+                old="  assign host_order_stall = ENABLE_HOST_ORDER_SYNC && !host_stbuf_empty_i;",
+                new="  assign host_order_stall = 1'b0;",
                 count=1,
             ),
         ),
@@ -499,6 +499,20 @@ MUTANT_CATALOG: List[MutantSpec] = [
             EditSpec(
                 old="(!wcb_has_free && (wcb_q[idx].idle_cnt >= 8'(WCB_FULL_FLUSH_CYC)));",
                 new="1'b0;",
+            ),
+        ),
+    ),
+    # M30-M34 are in the commit/kill logic of the core: verif/tb/vlsu_bench/run_soc_mutants.py
+    MutantSpec(
+        mutant_id="M35_store_ignores_host_stbuf",
+        target_file="vlsu_core.sv",
+        target_line_hint="vlsu_core.sv:sel_store_req",
+        suite="order_sync",
+        description="Vector stores do not wait for older scalar stores to leave the store buffer",
+        edits=(
+            EditSpec(
+                old="  assign sel_store_req = req_store_valid && !host_order_stall;",
+                new="  assign sel_store_req = req_store_valid;",
             ),
         ),
     ),
