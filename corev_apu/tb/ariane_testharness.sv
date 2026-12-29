@@ -779,6 +779,7 @@ module ariane_testharness #(
   logic [63:0] dram_lat_b_ts_q [DRAM_LAT_B_DEPTH];
 
   logic [DRAM_LAT_R_PTR_W:0]   dram_lat_ar_beats;
+  logic [DRAM_LAT_R_PTR_W:0]   dram_lat_atop_beats;
   logic                        dram_lat_r_can_accept_ar;
   logic                        dram_lat_b_can_accept_aw;
   logic                        dram_lat_r_fifo_empty;
@@ -794,7 +795,14 @@ module ariane_testharness #(
 
   assign dram_lat_ar_beats        = (DRAM_LAT_R_PTR_W+1)'({1'b0, axi_merged_req.ar.len}) + (DRAM_LAT_R_PTR_W+1)'(1);
   assign dram_lat_r_can_accept_ar = ({1'b0, dram_lat_r_credits_q} + {1'b0, dram_lat_ar_beats}) <= (DRAM_LAT_R_PTR_W+2)'(DRAM_LAT_R_DEPTH);
-  assign dram_lat_b_can_accept_aw = (dram_lat_b_credits_q < (DRAM_LAT_B_PTR_W+1)'(DRAM_LAT_B_DEPTH));
+  // An atomic AW with ATOP_R_RESP also returns R beats: they need R credits like an AR burst
+  assign dram_lat_atop_beats      = axi_merged_req.aw.atop[axi_pkg::ATOP_R_RESP]
+                                  ? (DRAM_LAT_R_PTR_W+1)'({1'b0, axi_merged_req.aw.len}) + (DRAM_LAT_R_PTR_W+1)'(1) : '0;
+  assign dram_lat_b_can_accept_aw = (dram_lat_b_credits_q < (DRAM_LAT_B_PTR_W+1)'(DRAM_LAT_B_DEPTH)) &&
+                                    ((dram_lat_atop_beats == '0) ||
+                                     (({2'b0, dram_lat_r_credits_q} + {2'b0, dram_lat_atop_beats} +
+                                       (axi_merged_req.ar_valid ? {2'b0, dram_lat_ar_beats} : '0))
+                                      <= (DRAM_LAT_R_PTR_W+3)'(DRAM_LAT_R_DEPTH)));
 
   assign dram_lat_r_fifo_empty = (dram_lat_r_cnt_q == '0);
   assign dram_lat_b_fifo_empty = (dram_lat_b_cnt_q == '0);
@@ -886,6 +894,7 @@ module ariane_testharness #(
       endcase
       dram_lat_r_credits_q <= dram_lat_r_credits_q
                             + (dram_lat_ar_hs ? dram_lat_ar_beats : '0)
+                            + (dram_lat_aw_hs ? dram_lat_atop_beats : '0)
                             - (dram_lat_r_pop ? (DRAM_LAT_R_PTR_W+1)'(1) : '0);
 
       // Read burst per-transaction latency FSM
