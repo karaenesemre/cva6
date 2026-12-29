@@ -52,7 +52,9 @@ module cvxif_fu
 
 
 
-  assign result_ready_o = 1'b1;
+  // A rejected instruction reports its exception on the same write-back port: the result of an older
+  // instruction that arrives in this cycle has to wait, or it would be lost.
+  assign result_ready_o = !x_illegal_i;
 
   assign x_ready_o = 1'b1; // Readiness of cvxif_fu is determined in issue stage by CVXIF issue interface
   // Result signals
