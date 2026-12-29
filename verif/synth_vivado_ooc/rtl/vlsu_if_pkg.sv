@@ -40,6 +40,7 @@ package vlsu_if_pkg;
     logic       accept;        // 1 = legal VPU instruction accepted
     logic       writeback;     // 1 = scalar destination rd writeback on result channel
     logic [1:0] register_read; // [0] = rs1 required, [1] = rs2 required
+    logic       exc;           // 1 = result may carry an exception (fault-only-first element 0)
   } vlsu_host_issue_resp_t;
 
   typedef struct packed {

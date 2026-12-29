@@ -907,7 +907,7 @@ module vlsu_core
   logic [CQ_DEPTH-1:0] cq_issue_eligible;
   logic                req_load_valid;
   logic [TID_W-1:0]    req_load_idx;
-  logic                load_order_stall;
+  logic                host_order_stall;
   logic                sel_store_req;
   logic                sel_load_req;
   logic                store_req_fire;
@@ -965,11 +965,14 @@ module vlsu_core
     end
   end
 
-  // Optional host store-buffer ordering gate (0-cycle; completely bypassed when ENABLE_HOST_ORDER_SYNC==0)
-  assign load_order_stall = ENABLE_HOST_ORDER_SYNC && !host_stbuf_empty_i;
+  // Optional host store-buffer ordering gate (0-cycle; completely bypassed when ENABLE_HOST_ORDER_SYNC==0).
+  // No vector access, load or store, leaves while a retired scalar store is still on its way to memory:
+  // a vector store that overtakes it would be overwritten by the older data. Every store the host reports
+  // here is older than the waiting instruction, which gets its commit only after all of them have retired.
+  assign host_order_stall = ENABLE_HOST_ORDER_SYNC && !host_stbuf_empty_i;
 
-  assign sel_store_req = req_store_valid;
-  assign sel_load_req  = !req_store_valid && req_load_valid && !load_order_stall;
+  assign sel_store_req = req_store_valid && !host_order_stall;
+  assign sel_load_req  = !req_store_valid && req_load_valid && !host_order_stall;
 
   // Line-level / address store visibility for external host coherence monitoring
   assign vlsu_st_addr_valid_o = sel_store_req;
