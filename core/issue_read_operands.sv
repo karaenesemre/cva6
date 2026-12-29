@@ -613,7 +613,11 @@ module issue_read_operands
       end
 
       if (CVA6Cfg.CvxifEn) begin
-        stall_raw[0] = x_transaction_rejected ? 1'b0 : stall_rs1[0] || stall_rs2[0] || stall_rs3[0];
+        // The issue handshake with the coprocessor is the issue: it takes an instruction only once the
+        // registers it reads are valid. The register fields of the others may hold anything (a vector
+        // register, an immediate). Stalling on them would offload the same instruction again.
+        stall_raw[0] = (x_transaction_accepted_o || x_transaction_rejected) ? 1'b0 :
+                       stall_rs1[0] || stall_rs2[0] || stall_rs3[0];
       end
     end
 
@@ -1101,6 +1105,11 @@ module issue_read_operands
   end
 
   //pragma translate_off
+  if (CVA6Cfg.CvxifEn) begin : gen_x_issue_once
+    assert property (@(posedge clk_i) disable iff (!rst_ni)
+        (x_transaction_accepted_o || x_transaction_rejected) |-> issue_ack_o[0])
+    else $fatal(1, "[cvxif] instruction offloaded but not issued");
+  end
   initial begin
     assert (OPERANDS_PER_INSTR == 2 || (OPERANDS_PER_INSTR == 3 && CVA6Cfg.CvxifEn))
     else
