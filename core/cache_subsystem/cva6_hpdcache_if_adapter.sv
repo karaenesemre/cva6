@@ -143,9 +143,18 @@ module cva6_hpdcache_if_adapter
 
       assign hpdcache_req.need_rsp = 1'b1;
 
-      assign hpdcache_req_abort_o = ypb_load_req_i.kill_req;
+      // The arbiter of the HPDcache keeps a request it has seen and accepts it later, even if the load
+      // unit has withdrawn it by then (a flush, or a load that starts to wait for a vector store).
+      // Nobody expects the response of such a request: abort it in its second phase.
+      logic withdrawn_q;
+      assign hpdcache_req_abort_o = ypb_load_req_i.kill_req || withdrawn_q;
 
       if (CVA6Cfg.TwoPhaseReq) begin
+        always_ff @(posedge clk_i or negedge rst_ni) begin : withdrawn_ff
+          if (!rst_ni) withdrawn_q <= 1'b0;
+          else withdrawn_q <= hpdcache_req_ready_i && !ypb_load_req_i.vreq;
+        end
+
         // The request is done in 2 phases, s0: index, s1: tag
         assign hpdcache_req.phys_indexed = 1'b0;
         assign hpdcache_req_valid_o = ypb_load_req_i.vreq;
@@ -167,6 +176,7 @@ module cva6_hpdcache_if_adapter
         assign ypb_load_rsp_o.pgnt = 1'b1;  //if hpdcache is always ready to accept tag in s1
 
       end else begin
+        assign withdrawn_q = 1'b0;
         // The request is done in 1 phase, s0: index and tag
         assign hpdcache_req.phys_indexed = 1'b1;
         assign hpdcache_req_valid_o = ypb_load_req_i.preq;
@@ -559,6 +569,12 @@ else if (IsZcmtPort == 1'b1) begin : zcmt_port_gen
       //  Assertions
       //  {{{
       //    pragma translate_off
+      // The HPDcache accepts a request it has seen even if it is withdrawn: a store held back too late
+      // would be written twice
+      store_not_withdrawn_assert :
+      assert property (@(posedge clk_i) disable iff (rst_ni !== 1'b1)
+          (hpdcache_req_valid_o && !hpdcache_req_ready_i) |=> hpdcache_req_valid_o)
+      else $fatal(1, "[hpdcache_if] store or AMO request withdrawn");
       forward_one_request_assert :
       assert property (@(posedge clk_i) disable iff (rst_ni !== 1'b1) ($onehot0(
           {forward_store, forward_amo, forward_flush}

@@ -697,4 +697,10 @@ module load_unit
   else `ASSERT_FATAL("invalid address offset used with {LB, LBU}");
   //pragma translate_on
 
+  //pragma translate_off
+  // A response without its load would complete whatever instruction reuses the transaction ID
+  assert property (@(posedge clk_i) disable iff (!rst_ni) ypb_load_rsp_i.rvalid |-> ldbuf_valid_q[ldbuf_rindex])
+  else $fatal(1, "[load_unit] response without an outstanding load");
+  //pragma translate_on
+
 endmodule

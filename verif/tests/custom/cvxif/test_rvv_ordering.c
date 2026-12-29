@@ -86,11 +86,17 @@ static void __attribute__((noinline)) wrong_path(void) {
   BD(82,0,""); BD(82,1,"nop\n"); BD(82,2,"nop\n nop\n"); BD(82,3,"nop\n nop\n nop\n");
 }
 
-// scalar load held in the LSU -> vector store (T90, T91); vector operation that must execute once (T95-T97)
+// scalar load held in the LSU -> vector store (T90-T94); vector operation that must execute once (T95-T97)
 static void __attribute__((noinline)) held_load(void) {
   /* WAR scalar load (held in LSU by an older partially overlapping store) -> younger vector store */
   SW(90, "sb %[d],0(%[a])\n", "ld %[x],0(%[a])\n", "vse64.v v2,(%[a])\n", x, 0x11111111111111AAul);
   SW(91, PRED "sb %[d],0(%[a])\n", "ld %[x],0(%[a])\n", "vse64.v v2,(%[a])\n", x, 0x11111111111111AAul);
+  /* scalar load right behind a load miss -> vector store: the store makes the load wait while the D$ takes its request */
+  for (int i = 0; i < 4; i++) {
+    SW(92, PRE0, "ld t4,(%[z])\n ld %[x],0(%[a])\n", "vse64.v v2,(%[b])\n vredsum.vs v3,v1,v1\n", x, 0x1111111111111111ul);
+    SW(93, PRE0, "ld t4,(%[z])\n", "ld %[x],0(%[a])\n vse64.v v2,(%[b])\n vredsum.vs v3,v1,v1\n", x, 0x1111111111111111ul);
+    SW(94, PRE0, "vse64.v v2,(%[b])\n", "ld t4,(%[z])\n ld %[x],0(%[a])\n vse64.v v1,(%[o])\n vredsum.vs v3,v1,v1\n", x, 0x1111111111111111ul);
+  }
   /* younger non-idempotent vector op behind a fence: must execute once: 0x11.. + 0x11.. = 0x22.. */
   SW(95, PRED "fence\n", "vadd.vv v1,v1,v1\n", "vse64.v v1,(%[o])\n", R64(O), 0x2222222222222222ul);
   /* the vs1 field names v28, not x28 (t3), which the div still has to write: no dependency, and one execution */
