@@ -25,7 +25,8 @@ SUITES = ["vlsu_micro", "vlsu_unit_sweep", "vlsu_short_vec", "vlsu_reuse_coheren
 APPS = ["iaxpy", "rgb2gray", "sparse_gcs", "transpose", "spmv"]
 TESTS = ["cva6_rvv_ls_basic", "cva6_rvv_ls_indexed_ff", "cva6_rvv_ls_segmented", "cva6_rvv_valu_basic",
          "cva6_rvv_valu_redsum", "cva6_vlsu_load_store", "cva6_vlsu_stream_write", "cva6_vlsu_strided_indexed",
-         "cva6_vlsu_vld64", "test_rvv_coherence"]
+         "cva6_vlsu_vld64", "test_rvv_coherence", "test_rvv_csr", "test_rvv_irq", "test_rvv_ordering",
+         "test_rvv_reject_collision"]
 
 
 def compile_elf(src: Path, elf: Path, defs=()):
@@ -68,13 +69,32 @@ def instret(log: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+def regions_from_trace(trace: Path) -> list:
+    """Region cycles from the commit trace. The testharness has its region monitor for the private
+    backend only. The time between the csrr mcycle instructions of bench.h is what they read."""
+    regions, csrr = [], []
+    with open(trace) as f:
+        for line in f:
+            m = re.match(r"\s*(\d+) 0x[0-9a-f]+ \S+ \(0x([0-9a-f]{8})\)", line)
+            if not m:
+                continue
+            cycle, insn = int(m[1]), int(m[2], 16)
+            if insn & 0xFFFFF07F == 0xB0002073:  # csrr rd, mcycle
+                csrr = csrr[-2:] + [cycle]
+            elif insn & 0x7FFF == 0x3013 and insn >> 20 >= 1024 and len(csrr) == 3:
+                regions.append({"id": (insn >> 20) - 1024, "mcycle": csrr[1] - csrr[0], "mcycle_drained": csrr[2] - csrr[0]})
+    return regions
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sim", action="append", required=True, metavar="NAME=EXE")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--lat", default="0,20,40,80")
     ap.add_argument("--mode", default="serial", choices=["serial", "pipelined"])
-    ap.add_argument("--set", default="micro,apps", help="comma list of micro, apps, tests")
+    ap.add_argument("--set", default="micro,apps", help="comma list of micro, apps, tests, random")
+    ap.add_argument("--seed", type=int, default=1, help="first seed of the random ordering programs")
+    ap.add_argument("--seeds", type=int, default=10, help="number of random ordering programs")
     ap.add_argument("--only", default="", help="regex on program names")
     ap.add_argument("--full-latency", action="store_true",
                     help="apply the latency to setup and checks too, not only to the timed regions")
@@ -92,7 +112,14 @@ def main() -> int:
         progs += [(f"bench_rvv_thrash_mix_mode{'AB'[m]}", "app", CUSTOM / "cvxif/bench_rvv_thrash_mix.S",
                    (f"-DTHRASH_MODE={m}",)) for m in (0, 1)]
     if "tests" in sets:
-        progs += [(s, "test", CUSTOM / f"cvxif/{s}.S", ()) for s in TESTS]
+        progs += [(s, "test", next((CUSTOM / "cvxif").glob(f"{s}.[cS]")), ()) for s in TESTS]
+    if "random" in sets:
+        # Even seeds run under timer interrupts
+        for seed in range(a.seed, a.seed + a.seeds):
+            src = out / "elf" / f"random_{seed}.c"
+            subprocess.run([sys.executable, str(HERE / "gen_random_ordering.py"), "--seed", str(seed), "-o", str(src),
+                            *(["--irq"] if seed % 2 == 0 else [])], check=True)
+            progs.append((src.stem, "test", src, ()))
     progs = [p for p in progs if re.search(a.only, p[0])]
     kinds = {}
     for name, kind, src, defs in progs:
@@ -122,6 +149,11 @@ def main() -> int:
             if kinds[name] == "micro":
                 names = region_names(name)
                 got = [dict(re.findall(r"(\w+)=(\d+)", ln)) for ln in re.findall(r"^\[roi\].*$", log, re.M)]
+                if not got:
+                    got = regions_from_trace(out / "logs" / f"{sim}-{name}-L{lat}-{mode}" / "trace_hart_0.dasm")
+                    if lat and not a.full_latency:
+                        ok = False
+                        print("no region monitor in this simulator: the latency was not applied, use --full-latency")
                 if sorted(int(g["id"]) for g in got) != sorted(names):
                     ok = False
                 for g in got:
