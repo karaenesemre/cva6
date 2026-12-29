@@ -37,6 +37,10 @@ module issue_read_operands
     input logic rst_ni,
     // Prevent from issuing - CONTROLLER
     input logic flush_i,
+    // Flush whole scoreboard - CONTROLLER
+    input logic flush_sb_i,
+    // Debug single step - CSR_REGFILE
+    input logic single_step_i,
     // Entry about the instruction to issue - SCOREBOARD
     input scoreboard_entry_t [CVA6Cfg.NrIssuePorts-1:0] issue_instr_i,
     input scoreboard_entry_t [CVA6Cfg.NrIssuePorts-1:0] issue_instr_i_prev,
@@ -243,11 +247,16 @@ module issue_read_operands
       .x_issue_req_t (x_issue_req_t),
       .x_issue_resp_t(x_issue_resp_t),
       .x_register_t  (x_register_t),
-      .x_commit_t    (x_commit_t)
+      .x_commit_t    (x_commit_t),
+      .scoreboard_entry_t(scoreboard_entry_t)
   ) i_cvxif_issue_register_commit_if_driver (
       .clk_i           (clk_i),
       .rst_ni          (rst_ni),
       .flush_i         (flush_i),
+      .flush_sb_i      (flush_sb_i),
+      .single_step_i   (single_step_i),
+      .sb_issued_i     (fwd_i.still_issued),
+      .sb_entry_i      (fwd_i.sbe),
       .hart_id_i       (hart_id_i),
       .issue_ready_i   (x_issue_ready_i),
       .issue_resp_i    (x_issue_resp_i),

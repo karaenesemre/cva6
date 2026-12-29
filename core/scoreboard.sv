@@ -353,6 +353,14 @@ module scoreboard #(
     else `ASSERT_FATAL("Issue acknowledged but instruction is not valid");
   end
 
+  // A coprocessor result always belongs to a live offloaded instruction: a stale one would
+  // complete whatever instruction reuses the transaction ID.
+  if (CVA6Cfg.CvxifEn) begin : gen_x_result_owner
+    assert property (@(posedge clk_i) disable iff (!rst_ni) wt_valid_i[ariane_pkg::X_WB] |->
+        mem_q[trans_id_i[ariane_pkg::X_WB]].issued && mem_q[trans_id_i[ariane_pkg::X_WB]].sbe.fu == ariane_pkg::CVXIF)
+    else `ASSERT_FATAL("CV-X-IF result without a live offloaded instruction");
+  end
+
   // there should never be more than one instruction writing the same destination register (except x0)
   // check that no functional unit is retiring with the same transaction id
   for (genvar i = 0; i < CVA6Cfg.NrWbPorts; i++) begin

@@ -40,6 +40,8 @@ module issue_stage
     input logic flush_unissued_instr_i,
     // Flush whole scoreboard - CONTROLLER
     input logic flush_i,
+    // Debug single step - CSR_REGFILE
+    input logic single_step_i,
     // Handshake's data with decode stage - ID_STAGE
     input scoreboard_entry_t [CVA6Cfg.NrIssuePorts-1:0] decoded_instr_i,
     input scoreboard_entry_t [CVA6Cfg.NrIssuePorts-1:0] decoded_instr_i_prev,
@@ -254,6 +256,8 @@ module issue_stage
       .clk_i,
       .rst_ni,
       .flush_i                 (flush_unissued_instr_i),
+      .flush_sb_i              (flush_i),
+      .single_step_i,
       .issue_instr_i           (issue_instr_sb_iro),
       .issue_instr_i_prev      (decoded_instr_i_prev),
       .orig_instr_i            (orig_instr_sb_iro),

@@ -121,6 +121,7 @@ module tb_vlsu_stress_wrap
     logic           accept;
     writeregflags_t writeback;
     readregflags_t  register_read;
+    logic           exc;
   } x_issue_resp_t;
 
   typedef struct packed {
@@ -152,7 +153,9 @@ module tb_vlsu_stress_wrap
     logic              issue_valid;
     x_issue_req_t      issue_req;
     logic              register_valid;
+    /* verilator lint_off SYMRSVDWORD */  // the field name is given by the CV-X-IF types
     x_register_t       register;
+    /* verilator lint_on SYMRSVDWORD */
     logic              commit_valid;
     x_commit_t         commit;
     logic              result_ready;

@@ -89,6 +89,7 @@ module vlsu_cvxif_adapter
       cvxif_resp_o.issue_resp.accept        = host_issue_resp_i.accept;
       cvxif_resp_o.issue_resp.writeback     = host_issue_resp_i.writeback ? writeregflags_t'(1) : '0;
       cvxif_resp_o.issue_resp.register_read = readregflags_t'(host_issue_resp_i.register_read);
+      cvxif_resp_o.issue_resp.exc           = host_issue_resp_i.exc;
       cvxif_resp_o.issue_ready              = host_issue_ready_i;
       cvxif_resp_o.register_ready           = host_issue_ready_i;
     end else begin

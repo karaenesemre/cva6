@@ -113,6 +113,8 @@ module vpu_sequencer
     logic                 clr_vstart;
     logic                 is_store;
     logic                 is_ff;
+    logic                 zero_hi;     // legacy VLSE32/VLXE32: clear vd[511:256] on commit
+    logic [4:0]           zero_vreg;
     logic                 res_pending;
     logic                 exc;
     logic [5:0]           exccode;
@@ -1099,6 +1101,7 @@ module vpu_sequencer
         host_issue_resp_o.accept        = 1'b1;
         host_issue_resp_o.writeback     = dec_writeback;
         host_issue_resp_o.register_read = dec_reg_read;
+        host_issue_resp_o.exc           = dec_is_vlsu && dec_vlsu_uop.is_ff;
         host_issue_ready_o              = dec_is_local ? local_can_accept
                                         : dec_is_valu  ? valu_can_accept
                                                        : vlsu_can_accept;
@@ -1184,10 +1187,12 @@ module vpu_sequencer
       vrf_seq_wr_vreg_o       = rd_idx;
       vrf_seq_wr_be_o         = vmv_sx_be;
       vrf_seq_wr_data_o[63:0] = host_issue_req_i.rs0;
-    end else if (vlsu_issue_hs && dec_legacy_zero_hi && !same_cyc_kill) begin
-      // Preserve Phase 2B legacy custom-0 VLSE32/VLXE32 upper 256-bit zeroing
+    end else if ((vlsu_issue_hs && dec_legacy_zero_hi && same_cyc_commit) ||
+                 (def_commit_hit && !def_commit_kill && sb_q[def_commit_idx].zero_hi)) begin
+      // Preserve Phase 2B legacy custom-0 VLSE32/VLXE32 upper 256-bit zeroing. All writers of
+      // this port fire on the commit channel, which carries one instruction per cycle.
       vrf_seq_wr_en_o   = 1'b1;
-      vrf_seq_wr_vreg_o = dec_vlsu_uop.vd_vs3;
+      vrf_seq_wr_vreg_o = def_commit_hit ? sb_q[def_commit_idx].zero_vreg : dec_vlsu_uop.vd_vs3;
       vrf_seq_wr_be_o   = {32'hFFFF_FFFF, 32'h0000_0000};
       vrf_seq_wr_data_o = '0;
     end
@@ -1384,6 +1389,8 @@ module vpu_sequencer
           sb_q[sb_free_idx].clr_vstart  <= !is_leg_any;
           sb_q[sb_free_idx].is_store    <= vlsu_issue_hs ? dec_vlsu_uop.is_store : 1'b0;
           sb_q[sb_free_idx].is_ff       <= vlsu_issue_hs ? dec_vlsu_uop.is_ff    : 1'b0;
+          sb_q[sb_free_idx].zero_hi     <= vlsu_issue_hs && dec_legacy_zero_hi;
+          sb_q[sb_free_idx].zero_vreg   <= dec_vlsu_uop.vd_vs3;
           sb_q[sb_free_idx].res_pending <= 1'b0;
           sb_q[sb_free_idx].exc         <= 1'b0;
           sb_q[sb_free_idx].exccode     <= 6'd0;

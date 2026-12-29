@@ -25,6 +25,7 @@
     logic accept; /*Is the offloaded instruction (id) accepted by the coprocessor?*/ \
     writeregflags_t writeback; /*Will the coprocessor perform a writeback in the core to rd?*/ \
     readregflags_t register_read; /*Will the coprocessor perform require specific registers to be read?*/ \
+    logic exc; /*Can the accepted instruction return a synchronous exception (result.exc)?*/ \
 }
 
 `define X_REGISTER_T(Cfg, hartid_t, id_t, readregflags_t) struct packed { \
