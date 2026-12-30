@@ -254,7 +254,7 @@ module tb_vlsu_vl1d_coherence_wrap
       .valu_busy_o          (dbg_valu_busy_o)
   );
 `else
-  // Direct port only: the VPU takes nearly all of the build time, and the replacement bench never uses it
+  // Direct port only: the VPU takes nearly all of the build time, and the replacement and random benches never use it
   assign host_issue_ready_o = 1'b0;
   assign host_issue_resp    = '0;
   assign host_result_valid_o = 1'b0;

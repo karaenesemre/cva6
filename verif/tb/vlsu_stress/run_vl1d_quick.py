@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Quick checks of the private vL1D: coherence C1-C12 and replacement P1-P4 (1, 2, 4 and 8 ways), no mutants.
+Quick checks of the private vL1D: coherence C1-C12, replacement P1-P4 (1, 2, 4 and 8 ways) and, in lockstep
+only, random traffic with a fixed seed. No mutants.
 
 By default every bench also runs in lockstep with the adapter of LOCKSTEP_REF: one output bit that differs
 in one cycle fails the run. After an intended change of the adapter's timing use --no-lockstep, or --ref
@@ -50,6 +51,8 @@ def main() -> int:
 
     items = [("coherence", "tb_vlsu_vl1d_coherence.cpp", 4)]
     items += [(f"plru_w{w}", "tb_vlsu_vl1d_plru.cpp", w) for w in mut.PLRU_WAYS]
+    if extra:
+        items.append(("fuzz", "tb_vlsu_vl1d_fuzz.cpp", 4))
     failed = False
     with ThreadPoolExecutor(a.j) as pool:
         for name, ok, note, dt in pool.map(bench, items):

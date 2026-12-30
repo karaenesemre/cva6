@@ -710,7 +710,7 @@ def build_coherence_tb(rtl_dir: Path, obj_dir: Path, jobs: int, cpp: str = "tb_v
     cmd = (
         ["verilator", "--cc", "--exe", "--build", "--assert", "-j", str(jobs), "--Mdir", str(obj_dir), "--top-module", top,
          f"-GVL1D_WAYS={ways}"]
-        + (["-DTB_NO_VPU"] if cpp == "tb_vlsu_vl1d_plru.cpp" else [])
+        + (["-DTB_NO_VPU"] if cpp in ("tb_vlsu_vl1d_plru.cpp", "tb_vlsu_vl1d_fuzz.cpp") else [])
         + VERILATOR_COMMON_FLAGS
         + ["-CFLAGS", f"{opt} -std=c++17 -DVL1D_WAYS={ways}"]
         + [str(rtl_dir / f"{n}.sv") for n in names]

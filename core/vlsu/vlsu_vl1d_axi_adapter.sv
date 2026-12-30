@@ -227,10 +227,9 @@ module vlsu_vl1d_axi_adapter
   localparam int unsigned SUBLINES_PER_L = VL1D_LINE_BYTES / 16;             // 4 (16 B HPDCache lines)
   localparam int unsigned ST_RSP_DEPTH   = 8;
   localparam int unsigned ST_RSP_PTR_W   = $clog2(ST_RSP_DEPTH);
-  localparam int unsigned INVAL_Q_DEPTH  = 16;
-  localparam int unsigned INVAL_Q_PTR_W  = $clog2(INVAL_Q_DEPTH);
+  localparam int unsigned WR_ID_W        = $clog2(WCB_DEPTH + 1);            // WCB entries, then the uncached store
 
-  localparam logic [AXI_ID_W-1:0] UC_ST_AXI_ID = AXI_ID_W'(WCB_DEPTH);
+  localparam logic [WR_ID_W-1:0] UC_WR_ID = WR_ID_W'(WCB_DEPTH);
 
   // ---------------------------------------------------------------------------
   // 1. Read-Only Private vL1D Tag, Data & PLRU Arrays
@@ -304,13 +303,13 @@ module vlsu_vl1d_axi_adapter
     WCB_OPEN       = 3'd1,
     WCB_DRAIN_AWW  = 3'd2,
     WCB_WAIT_B     = 3'd3,
-    WCB_EMIT_INVAL = 3'd4
+    WCB_RELEASE    = 3'd4   // complete; the bridge still needs line_addr
   } wcb_state_e;
 
   typedef struct packed {
     wcb_state_e                  state;
     logic [LINE_ADDR_W-1:0]      line_addr;
-    logic [SUBLINES_PER_L-1:0]   subline_dirty;
+    logic [SUBLINES_PER_L-1:0]   sectors;       // written 16 B sectors
     logic [7:0]                  idle_cnt;
     logic                        force_drain;
     logic [WORDS_PER_LINE-1:0]   word_touched;
@@ -337,16 +336,23 @@ module vlsu_vl1d_axi_adapter
   logic [TID_W-1:0]    uc_st_tid_q;
   logic                uc_st_err_q;
 
-  // Shared AXI AW/W serialization state (serves 1 WCB burst or 1 UC store at a time)
-  logic                  wr_bus_active_q;
-  logic                  wr_bus_is_uc_q;
-  logic [WCB_IDX_W-1:0]  wr_bus_wcb_idx_q;
-  logic                  wr_aw_done_q;
-  logic                  wr_w_done_q;
-  logic [WORD_OFF_W-1:0] wr_beat_cnt_q;
+  // Write interface to the bridge
+  logic                                     wr_req_valid, wr_req_ready;
+  logic [WR_ID_W-1:0]                       wr_req_id;
+  logic [WR_ID_W-1:0]                       wr_rd_id, wr_inval_id;
+  logic [WORD_OFF_W-1:0]                    wr_rd_beat;
+  logic [ADDR_W-1:0]                        wr_rd_addr, wr_inval_addr;
+  logic [DATA_W-1:0]                        wr_rd_data;
+  logic [BE_W-1:0]                          wr_rd_strb;
+  logic                                     wr_data_done, wr_cmpl, wr_cmpl_err;
+  logic [WR_ID_W-1:0]                       wr_data_done_id, wr_cmpl_id;
+  logic [WCB_DEPTH-1:0]                     wr_release;
+  logic [WCB_DEPTH-1:0][SUBLINES_PER_L-1:0] wr_sectors;
+  logic                                     uc_wr_credit;
+  logic                                     bridge_busy;
 
   // ---------------------------------------------------------------------------
-  // 4. Response FIFOs & Deduplicated 16 B Host Invalidation Queue
+  // 4. Response FIFOs
   // ---------------------------------------------------------------------------
   // 1-cycle cacheable load hit response metadata (rdata comes from BRAM hit_line_q)
   logic             hit_rsp_valid_q;
@@ -358,13 +364,6 @@ module vlsu_vl1d_axi_adapter
   logic [ST_RSP_PTR_W-1:0] st_rsp_rptr_q;
   logic [ST_RSP_PTR_W:0]   st_rsp_cnt_q;
 
-  // Deduplicated 16 B host invalidation FIFO
-  logic [INVAL_Q_DEPTH-1:0][ADDR_W-5:0] inval_q; // 16 B-aligned address [ADDR_W-1:4]
-  logic [INVAL_Q_PTR_W-1:0] inval_wptr_q;
-  logic [INVAL_Q_PTR_W-1:0] inval_rptr_q;
-  logic [INVAL_Q_PTR_W:0]   inval_cnt_q;
-  logic [5:0]               inval_inflight_cnt_q;
-
   // Performance counters
   logic [63:0] cnt_rd_hit_q;
   logic [63:0] cnt_rd_miss_q;
@@ -372,7 +371,6 @@ module vlsu_vl1d_axi_adapter
   logic [63:0] cnt_snoop_inval_q;
   logic [63:0] cnt_mshr_poison_q;
   logic [63:0] cnt_wcb_flush_q;
-  logic [63:0] cnt_host_inval_q;
 
   assign vl1d_rd_hit_o      = cnt_rd_hit_q;
   assign vl1d_rd_miss_o     = cnt_rd_miss_q;
@@ -380,7 +378,6 @@ module vlsu_vl1d_axi_adapter
   assign vl1d_snoop_inval_o = cnt_snoop_inval_q;
   assign vl1d_mshr_poison_o = cnt_mshr_poison_q;
   assign vl1d_wcb_flush_o   = cnt_wcb_flush_q;
-  assign vl1d_host_inval_o  = cnt_host_inval_q;
 
   // ---------------------------------------------------------------------------
   // 5. Combinational Request Decode, Tag Lookup & Hazard Checks
@@ -498,7 +495,7 @@ module vlsu_vl1d_axi_adapter
   logic [WCB_IDX_W-1:0] wcb_free_idx;
   logic                 wcb_open_hit;
   logic [WCB_IDX_W-1:0] wcb_open_idx;
-  logic                 wcb_any_hit;      // any non-free WCB entry (except WCB_EMIT_INVAL) matches req_line
+  logic                 wcb_any_hit;      // any WCB entry before B completion matches req_line
   logic                 wcb_draining_hit; // WCB_DRAIN_AWW or WCB_WAIT_B matches req_line
   logic                 wcb_any_active;   // any WCB entry before B completion (for UC load ordering)
   logic                 wcb_has_open;
@@ -521,7 +518,7 @@ module vlsu_vl1d_axi_adapter
           wcb_free_idx = idx;
         end
       end else begin
-        if (wcb_q[idx].state != WCB_EMIT_INVAL) begin
+        if (wcb_q[idx].state != WCB_RELEASE) begin
           wcb_any_active = 1'b1;
           if (wcb_q[idx].line_addr == req_line) begin
             wcb_any_hit = 1'b1;
@@ -621,8 +618,8 @@ module vlsu_vl1d_axi_adapter
           store_wcb_fire  = 1'b1;
         end
       end else begin
-        // Uncacheable / ordered store bypass: drain matching WCB line first, ensure inval FIFO headroom
-        if (!wcb_any_hit && !uc_st_busy && (inval_cnt_q < (INVAL_Q_PTR_W+1)'(INVAL_Q_DEPTH - 2))) begin
+        // Uncacheable / ordered store bypass: drain matching WCB line first, ensure the bridge can take its side effects
+        if (!wcb_any_hit && !uc_st_busy && uc_wr_credit) begin
           skid_ready = 1'b1;
           store_uc_fire   = 1'b1;
         end
@@ -719,7 +716,7 @@ module vlsu_vl1d_axi_adapter
 `endif
 
   // ---------------------------------------------------------------------------
-  // 7. AXI4 AR / R / AW / W / B Channel Combinational Drivers
+  // 7. AXI4 AR / R Channel Drivers and the Write Bridge
   // ---------------------------------------------------------------------------
   // AR channel (driven strictly from latched ar_active_q / ar_idx_q for AXI stability)
   assign axi_arvalid_o = ar_active_q;
@@ -735,28 +732,73 @@ module vlsu_vl1d_axi_adapter
   // R channel: always ready (MSHR slots buffer full bursts before draining responses)
   assign axi_rready_o = 1'b1;
 
-  // AW & W channels (driven strictly from latched wr_bus_* registers)
-  assign axi_awvalid_o = wr_bus_active_q && !wr_aw_done_q;
-  assign axi_awid_o    = wr_bus_is_uc_q ? UC_ST_AXI_ID : AXI_ID_W'(wr_bus_wcb_idx_q);
-  assign axi_awaddr_o  = wr_bus_is_uc_q
-                       ? uc_st_addr_q
-                       : {wcb_q[wr_bus_wcb_idx_q].line_addr, {BYTE_OFF_W{1'b0}}};
-  assign axi_awlen_o   = wr_bus_is_uc_q ? 8'd0 : 8'(WORDS_PER_LINE - 1);
-  assign axi_awsize_o  = wr_bus_is_uc_q ? uc_st_size_q : 3'(WORD_BYTES_W);
-  assign axi_awburst_o = 2'b01; // INCR
-  assign axi_awcache_o = wr_bus_is_uc_q ? 4'b0000 : 4'b0011; // Bufferable write-through
+  // Writes: offer the uncached store first, then the next WCB entry. The bridge reads the accepted one by its ID.
+  assign wr_req_valid = (uc_st_state_q == UC_ST_SEND_AWW) || wcb_drain_cand_valid;
+  assign wr_req_id    = (uc_st_state_q == UC_ST_SEND_AWW) ? UC_WR_ID : WR_ID_W'(wcb_drain_cand_idx);
 
-  assign axi_wvalid_o  = wr_bus_active_q && !wr_w_done_q;
-  assign axi_wdata_o   = wr_bus_is_uc_q ? uc_st_wdata_q : wcb_data_q[wr_bus_wcb_idx_q][wr_beat_cnt_q];
-  assign axi_wstrb_o   = wr_bus_is_uc_q ? uc_st_be_q    : wcb_strb_q[wr_bus_wcb_idx_q][wr_beat_cnt_q];
-  assign axi_wlast_o   = wr_bus_is_uc_q ? 1'b1          : (wr_beat_cnt_q == WORD_OFF_W'(WORDS_PER_LINE - 1));
+  assign wr_rd_addr    = (wr_rd_id == UC_WR_ID) ? uc_st_addr_q
+                       : {wcb_q[wr_rd_id[WCB_IDX_W-1:0]].line_addr, {BYTE_OFF_W{1'b0}}};
+  assign wr_rd_data    = (wr_rd_id == UC_WR_ID) ? uc_st_wdata_q : wcb_data_q[wr_rd_id[WCB_IDX_W-1:0]][wr_rd_beat];
+  assign wr_rd_strb    = (wr_rd_id == UC_WR_ID) ? uc_st_be_q    : wcb_strb_q[wr_rd_id[WCB_IDX_W-1:0]][wr_rd_beat];
+  assign wr_inval_addr = (wr_inval_id == UC_WR_ID) ? uc_st_addr_q
+                       : {wcb_q[wr_inval_id[WCB_IDX_W-1:0]].line_addr, {BYTE_OFF_W{1'b0}}};
+  for (genvar i = 0; i < WCB_DEPTH; i++) begin : gen_wr_sectors
+    assign wr_sectors[i] = wcb_q[i].sectors;
+  end
 
-  // B channel: always ready (WCB entries and UC store hold state until B returns)
-  assign axi_bready_o = 1'b1;
-
-  // Deduplicated 16 B host invalidation output port (disabled when ENABLE_HOST_INVAL == 0)
-  assign host_inval_req_valid_o = ENABLE_HOST_INVAL ? (inval_cnt_q != '0) : 1'b0;
-  assign host_inval_req_addr_o  = ENABLE_HOST_INVAL ? {inval_q[inval_rptr_q], 4'b0000} : '0;
+  vl1d_axi4_bridge #(
+      .LINE_BYTES        (VL1D_LINE_BYTES),
+      .WCB_DEPTH         (WCB_DEPTH),
+      .ADDR_W            (ADDR_W),
+      .DATA_W            (DATA_W),
+      .AXI_ID_W          (AXI_ID_W),
+      .ENABLE_HOST_INVAL (ENABLE_HOST_INVAL)
+  ) i_bridge (
+      .clk_i,
+      .rst_ni,
+      .wr_req_valid_i    (wr_req_valid),
+      .wr_req_ready_o    (wr_req_ready),
+      .wr_req_id_i       (wr_req_id),
+      .wr_rd_id_o        (wr_rd_id),
+      .wr_rd_beat_o      (wr_rd_beat),
+      .wr_rd_addr_i      (wr_rd_addr),
+      .wr_rd_size_i      (uc_st_size_q),
+      .wr_rd_data_i      (wr_rd_data),
+      .wr_rd_strb_i      (wr_rd_strb),
+      .wr_data_done_o    (wr_data_done),
+      .wr_data_done_id_o (wr_data_done_id),
+      .wr_cmpl_o         (wr_cmpl),
+      .wr_cmpl_id_o      (wr_cmpl_id),
+      .wr_cmpl_err_o     (wr_cmpl_err),
+      .wr_release_o      (wr_release),
+      .wr_sectors_i      (wr_sectors),
+      .wr_inval_id_o     (wr_inval_id),
+      .wr_inval_addr_i   (wr_inval_addr),
+      .uc_wr_credit_o    (uc_wr_credit),
+      .busy_o            (bridge_busy),
+      .axi_awvalid_o,
+      .axi_awready_i,
+      .axi_awid_o,
+      .axi_awaddr_o,
+      .axi_awlen_o,
+      .axi_awsize_o,
+      .axi_awburst_o,
+      .axi_awcache_o,
+      .axi_wvalid_o,
+      .axi_wready_i,
+      .axi_wdata_o,
+      .axi_wstrb_o,
+      .axi_wlast_o,
+      .axi_bvalid_i,
+      .axi_bready_o,
+      .axi_bid_i,
+      .axi_bresp_i,
+      .host_inval_req_valid_o,
+      .host_inval_req_ready_i,
+      .host_inval_req_addr_o,
+      .host_inval_rsp_valid_i,
+      .cnt_host_inval_o  (vl1d_host_inval_o)
+  );
 
   // Busy / ordering status output (high until all WCB, AXI writes, and enabled host invals complete)
   logic any_wcb_nonfree;
@@ -768,7 +810,7 @@ module vlsu_vl1d_axi_adapter
   end
   assign vl1d_st_busy_o = any_wcb_nonfree
                        || (uc_st_state_q != UC_ST_IDLE)
-                       || (ENABLE_HOST_INVAL && ((inval_cnt_q != '0) || (inval_inflight_cnt_q != '0)));
+                       || bridge_busy;
 
   // Next WCB entry eligible to start draining to AXI AW/W
   logic                 wcb_drain_cand_valid;
@@ -801,33 +843,6 @@ module vlsu_vl1d_axi_adapter
       if (!ar_cand_valid && (mshr_q[m].state == MSHR_SEND_AR)) begin
         ar_cand_valid = 1'b1;
         ar_cand_idx   = MSHR_IDX_W'(m);
-      end
-    end
-  end
-
-  // Next WCB entry in WCB_EMIT_INVAL ready to push 16 B invalidation into inval_q
-  logic                  inval_push_valid;
-  logic [WCB_IDX_W-1:0]  inval_push_wcb_idx;
-  logic [1:0]            inval_push_sub_idx;
-  logic [ADDR_W-5:0]     inval_push_addr;
-  always_comb begin
-    inval_push_valid   = 1'b0;
-    inval_push_wcb_idx = '0;
-    inval_push_sub_idx = 2'd0;
-    inval_push_addr    = '0;
-    if (inval_cnt_q < (INVAL_Q_PTR_W+1)'(INVAL_Q_DEPTH)) begin
-      for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
-        if (!inval_push_valid && (wcb_q[i].state == WCB_EMIT_INVAL) && (wcb_q[i].subline_dirty != '0)) begin
-          inval_push_valid   = 1'b1;
-          inval_push_wcb_idx = WCB_IDX_W'(i);
-          for (int unsigned s = 0; s < SUBLINES_PER_L; s++) begin
-            if (wcb_q[i].subline_dirty[s]) begin
-              inval_push_sub_idx = 2'(s);
-              break;
-            end
-          end
-          inval_push_addr = {wcb_q[i].line_addr, inval_push_sub_idx};
-        end
       end
     end
   end
@@ -999,12 +1014,6 @@ module vlsu_vl1d_axi_adapter
       uc_st_wdata_q        <= '0;
       uc_st_tid_q          <= '0;
       uc_st_err_q          <= 1'b0;
-      wr_bus_active_q      <= 1'b0;
-      wr_bus_is_uc_q       <= 1'b0;
-      wr_bus_wcb_idx_q     <= '0;
-      wr_aw_done_q         <= 1'b0;
-      wr_w_done_q          <= 1'b0;
-      wr_beat_cnt_q        <= '0;
       hit_rsp_valid_q      <= 1'b0;
       hit_rsp_tid_q        <= '0;
       hit_woff_q           <= '0;
@@ -1012,25 +1021,15 @@ module vlsu_vl1d_axi_adapter
       st_rsp_rptr_q        <= '0;
       st_rsp_cnt_q         <= '0;
       st_rsp_fifo_q        <= '0;
-      inval_wptr_q         <= '0;
-      inval_rptr_q         <= '0;
-      inval_cnt_q          <= '0;
-      inval_inflight_cnt_q <= '0;
-      inval_q              <= '0;
       cnt_rd_hit_q         <= 64'd0;
       cnt_rd_miss_q        <= 64'd0;
       cnt_rd_merge_q       <= 64'd0;
       cnt_snoop_inval_q    <= 64'd0;
       cnt_mshr_poison_q    <= 64'd0;
       cnt_wcb_flush_q      <= 64'd0;
-      cnt_host_inval_q     <= 64'd0;
     end else begin
       automatic logic st_rsp_push = store_wcb_fire;
       automatic logic st_rsp_pop  = rsp_sel_st_fifo && mem_rsp_hs;
-      automatic logic inv_push_uc = ENABLE_HOST_INVAL && (uc_st_state_q == UC_ST_WAIT_B) && axi_bvalid_i && (axi_bid_i == UC_ST_AXI_ID);
-      automatic logic inv_push    = ENABLE_HOST_INVAL && (inval_push_valid || inv_push_uc) && (inval_cnt_q < (INVAL_Q_PTR_W+1)'(INVAL_Q_DEPTH));
-      automatic logic inv_pop     = ENABLE_HOST_INVAL && host_inval_req_valid_o && host_inval_req_ready_i;
-      automatic logic inv_rsp_in  = ENABLE_HOST_INVAL && host_inval_rsp_valid_i;
 
       // -----------------------------------------------------------------------
       // A. Response consumption on mem_rsp_o
@@ -1124,7 +1123,7 @@ module vlsu_vl1d_axi_adapter
         if (!wcb_open_hit) begin
           wcb_q[widx].state         <= WCB_OPEN;
           wcb_q[widx].line_addr     <= req_line;
-          wcb_q[widx].subline_dirty <= (SUBLINES_PER_L'(1) << req_woff[WORD_OFF_W-1:1]);
+          wcb_q[widx].sectors <= (SUBLINES_PER_L'(1) << req_woff[WORD_OFF_W-1:1]);
           wcb_q[widx].idle_cnt      <= 8'd0;
           wcb_q[widx].force_drain   <= 1'b0;
           wcb_q[widx].word_touched  <= (&skid_req.be[BE_W-1:0])
@@ -1136,7 +1135,7 @@ module vlsu_vl1d_axi_adapter
           wcb_data_q[widx][req_woff] <= skid_req.wdata[DATA_W-1:0];
           wcb_strb_q[widx][req_woff] <= skid_req.be[BE_W-1:0];
         end else begin
-          wcb_q[widx].subline_dirty[req_woff[WORD_OFF_W-1:1]] <= 1'b1;
+          wcb_q[widx].sectors[req_woff[WORD_OFF_W-1:1]] <= 1'b1;
           wcb_q[widx].idle_cnt                                <= 8'd0;
           wcb_q[widx].word_touched[req_woff]                  <=
               &(wcb_strb_q[widx][req_woff] | skid_req.be[BE_W-1:0]);
@@ -1224,101 +1223,30 @@ module vlsu_vl1d_axi_adapter
       end
 
       // -----------------------------------------------------------------------
-      // E. AXI4 AW / W / B Drain Controller (WCB + Uncacheable Store)
+      // E. Writes: acceptance by the bridge, data taken, completion, release
       // -----------------------------------------------------------------------
-      if (!wr_bus_active_q) begin
-        if (uc_st_state_q == UC_ST_SEND_AWW) begin
-          wr_bus_active_q <= 1'b1;
-          wr_bus_is_uc_q  <= 1'b1;
-          wr_aw_done_q    <= 1'b0;
-          wr_w_done_q     <= 1'b0;
-          wr_beat_cnt_q   <= '0;
-        end else if (wcb_drain_cand_valid) begin
-          wr_bus_active_q                <= 1'b1;
-          wr_bus_is_uc_q                 <= 1'b0;
-          wr_bus_wcb_idx_q               <= wcb_drain_cand_idx;
-          wr_aw_done_q                   <= 1'b0;
-          wr_w_done_q                    <= 1'b0;
-          wr_beat_cnt_q                  <= '0;
-          wcb_q[wcb_drain_cand_idx].state <= WCB_DRAIN_AWW;
-          wcb_rr_q                       <= wcb_drain_cand_idx + WCB_IDX_W'(1);
-          cnt_wcb_flush_q                <= cnt_wcb_flush_q + 64'd1;
-        end
-      end else begin
-        automatic logic aw_hs   = axi_awvalid_o && axi_awready_i;
-        automatic logic w_hs    = axi_wvalid_o  && axi_wready_i;
-        automatic logic aw_fin  = wr_aw_done_q  || aw_hs;
-        automatic logic w_fin   = wr_w_done_q   || (w_hs && axi_wlast_o);
-
-        if (aw_hs) wr_aw_done_q <= 1'b1;
-        if (w_hs) begin
-          if (axi_wlast_o) wr_w_done_q   <= 1'b1;
-          else             wr_beat_cnt_q <= wr_beat_cnt_q + WORD_OFF_W'(1);
-        end
-
-        if (aw_fin && w_fin) begin
-          wr_bus_active_q <= 1'b0;
-          if (wr_bus_is_uc_q) begin
-            uc_st_state_q <= UC_ST_WAIT_B;
-          end else begin
-            wcb_q[wr_bus_wcb_idx_q].state <= WCB_WAIT_B;
-          end
-        end
+      if (wr_req_valid && wr_req_ready && (wr_req_id != UC_WR_ID)) begin
+        wcb_q[wcb_drain_cand_idx].state <= WCB_DRAIN_AWW;
+        wcb_rr_q                        <= wcb_drain_cand_idx + WCB_IDX_W'(1);
+        cnt_wcb_flush_q                 <= cnt_wcb_flush_q + 64'd1;
       end
 
-      // AXI4 B response handling
-      if (axi_bvalid_i && axi_bready_o) begin
-        if (axi_bid_i == UC_ST_AXI_ID) begin
-          uc_st_err_q   <= (axi_bresp_i != 2'b00);
-          uc_st_state_q <= UC_ST_RSP;
-        end else begin
-          automatic logic [WCB_IDX_W-1:0] bidx = axi_bid_i[WCB_IDX_W-1:0];
-          if (wcb_q[bidx].state == WCB_WAIT_B) begin
-            wcb_q[bidx].state <= ENABLE_HOST_INVAL ? WCB_EMIT_INVAL : WCB_FREE;
-          end
-        end
+      if (wr_data_done) begin
+        if (wr_data_done_id == UC_WR_ID) uc_st_state_q <= UC_ST_WAIT_B;
+        else wcb_q[wr_data_done_id[WCB_IDX_W-1:0]].state <= WCB_WAIT_B;
       end
 
-      // -----------------------------------------------------------------------
-      // F. Post-B Deduplicated 16 B Host Invalidation Emission
-      // -----------------------------------------------------------------------
-      if (inv_push) begin
-        if (inv_push_uc) begin
-          inval_q[inval_wptr_q] <= uc_st_addr_q[ADDR_W-1:4];
-        end else begin
-          automatic logic [SUBLINES_PER_L-1:0] rem_sub =
-              wcb_q[inval_push_wcb_idx].subline_dirty & ~(SUBLINES_PER_L'(1) << inval_push_sub_idx);
-          inval_q[inval_wptr_q]                    <= inval_push_addr;
-          wcb_q[inval_push_wcb_idx].subline_dirty  <= rem_sub;
-          if (rem_sub == '0) begin
-            wcb_q[inval_push_wcb_idx].state <= WCB_FREE;
-          end
-        end
-        inval_wptr_q     <= inval_wptr_q + INVAL_Q_PTR_W'(1);
-        cnt_host_inval_q <= cnt_host_inval_q + 64'd1;
+      if (wr_cmpl && (wr_cmpl_id == UC_WR_ID)) begin
+        uc_st_err_q   <= wr_cmpl_err;
+        uc_st_state_q <= UC_ST_RSP;
       end
-
-      // Free any WCB_EMIT_INVAL entry with zero dirty sublines
       for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
-        if ((wcb_q[i].state == WCB_EMIT_INVAL) && (wcb_q[i].subline_dirty == '0)) begin
+        if (wr_release[i]) begin
           wcb_q[i].state <= WCB_FREE;
+        end else if (wr_cmpl && (wr_cmpl_id == WR_ID_W'(i)) && (wcb_q[i].state == WCB_WAIT_B)) begin
+          wcb_q[i].state <= WCB_RELEASE;
         end
       end
-
-      if (inv_pop) begin
-        inval_rptr_q <= inval_rptr_q + INVAL_Q_PTR_W'(1);
-      end
-      unique case ({inv_push, inv_pop})
-        2'b10:   inval_cnt_q <= inval_cnt_q + (INVAL_Q_PTR_W+1)'(1);
-        2'b01:   inval_cnt_q <= inval_cnt_q - (INVAL_Q_PTR_W+1)'(1);
-        default: ;
-      endcase
-
-      unique case ({inv_pop, inv_rsp_in})
-        2'b10:   inval_inflight_cnt_q <= inval_inflight_cnt_q + 6'd1;
-        2'b01:   inval_inflight_cnt_q <= inval_inflight_cnt_q - 6'd1;
-        default: ;
-      endcase
     end
   end
 

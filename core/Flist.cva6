@@ -121,6 +121,7 @@ ${CVA6_REPO_DIR}/core/vlsu/vpu_valu_behav.sv
 ${CVA6_REPO_DIR}/core/vlsu/vpu_portable_top.sv
 ${CVA6_REPO_DIR}/core/vlsu/vlsu_cvxif_adapter.sv
 ${CVA6_REPO_DIR}/core/vlsu/vlsu_hpdcache_adapter.sv
+${CVA6_REPO_DIR}/core/vlsu/vl1d_axi4_bridge.sv
 ${CVA6_REPO_DIR}/core/vlsu/vlsu_vl1d_axi_adapter.sv
 ${CVA6_REPO_DIR}/core/vlsu/vlsu_axi_2to1_mux.sv
 ${CVA6_REPO_DIR}/core/vlsu/vlsu_top.sv
