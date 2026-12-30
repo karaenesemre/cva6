@@ -49,7 +49,7 @@ class MutantSpec:
     mutant_id: str
     target_file: str          # relative to core/vlsu/
     target_line_hint: str     # human-readable File:Line summary
-    suite: str                # "stress", "order_sync" or "coherence"
+    suite: str                # "stress", "order_sync", "coherence" or "plru"
     description: str
     edits: Tuple[EditSpec, ...]
 
@@ -529,6 +529,19 @@ MUTANT_CATALOG: List[MutantSpec] = [
             ),
         ),
     ),
+    MutantSpec(
+        mutant_id="M38_plru_hit_update_drop",
+        target_file="vlsu_vl1d_axi_adapter.sv",
+        target_line_hint="vlsu_vl1d_axi_adapter.sv:gen_plru",
+        suite="plru",
+        description="A read hit does not update the replacement tree",
+        edits=(
+            EditSpec(
+                old="          if (load_hit_fire && hit_node[n])      plru_q[req_set][n]          <= hit_dir[n];\n",
+                new="",
+            ),
+        ),
+    ),
 ]
 
 
@@ -682,19 +695,21 @@ def build_order_sync_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, 
     return ok, (exe if ok else None), res.stdout
 
 
-def build_coherence_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, Optional[Path], str]:
-    """C1-C12 bench on vpu_portable_top + vlsu_vl1d_axi_adapter, with the skid assertions enabled."""
+def build_coherence_tb(rtl_dir: Path, obj_dir: Path, jobs: int, cpp: str = "tb_vlsu_vl1d_coherence.cpp",
+                       ways: int = 4) -> Tuple[bool, Optional[Path], str]:
+    """Bench on vpu_portable_top + vlsu_vl1d_axi_adapter, with the skid assertions enabled."""
     if obj_dir.exists():
         shutil.rmtree(obj_dir)
     top = "tb_vlsu_vl1d_coherence_wrap"
     names = ["vpu_pkg", "vlsu_if_pkg", "vpu_vrf", "vpu_valu_behav", "vlsu_core", "vpu_sequencer",
              "vpu_portable_top", "vlsu_vl1d_axi_adapter"]
     cmd = (
-        ["verilator", "--cc", "--exe", "--build", "--assert", "-j", str(jobs), "--Mdir", str(obj_dir), "--top-module", top]
+        ["verilator", "--cc", "--exe", "--build", "--assert", "-j", str(jobs), "--Mdir", str(obj_dir), "--top-module", top,
+         f"-GVL1D_WAYS={ways}"]
         + VERILATOR_COMMON_FLAGS
-        + ["-CFLAGS", "-O2 -std=c++17"]
+        + ["-CFLAGS", f"-O2 -std=c++17 -DVL1D_WAYS={ways}"]
         + [str(rtl_dir / f"{n}.sv") for n in names]
-        + [str(SCRIPT_DIR / f"{top}.sv"), str(SCRIPT_DIR / "tb_vlsu_vl1d_coherence.cpp")]
+        + [str(SCRIPT_DIR / f"{top}.sv"), str(SCRIPT_DIR / cpp)]
     )
     res = subprocess.run(cmd, cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     exe = obj_dir / f"V{top}"
@@ -702,7 +717,12 @@ def build_coherence_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, O
     return ok, (exe if ok else None), res.stdout
 
 
-def run_coherence_check(exe: Path, timeout_s: int) -> Tuple[bool, Optional[dict], str]:
+def build_plru_tb(rtl_dir: Path, obj_dir: Path, jobs: int, ways: int = 4) -> Tuple[bool, Optional[Path], str]:
+    """Replacement bench P1-P4 for one way count."""
+    return build_coherence_tb(rtl_dir, obj_dir, jobs, "tb_vlsu_vl1d_plru.cpp", ways)
+
+
+def run_coherence_check(exe: Path, timeout_s: int, name: str = "coherence C1-C12") -> Tuple[bool, Optional[dict], str]:
     timed_out = False
     try:
         res = subprocess.run([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout_s)
@@ -714,10 +734,13 @@ def run_coherence_check(exe: Path, timeout_s: int) -> Tuple[bool, Optional[dict]
         return True, None, out
     kind, cyc, sig = classify_failure(out, timed_out)
     for line in out.splitlines():
-        if "%Error" in line or "] FAIL" in line:
+        if "%Error" in line or "] FAIL" in line or "FAIL [" in line:
             sig = line.strip()
             break
-    return False, {"status": kind, "test": "coherence C1-C12", "seed": "-", "cycle": cyc, "signature": sig}, out
+    return False, {"status": kind, "test": name, "seed": "-", "cycle": cyc, "signature": sig}, out
+
+
+PLRU_WAYS = (1, 2, 4, 8)
 
 
 def classify_failure(stdout: str, timed_out: bool) -> Tuple[str, str, str]:
@@ -896,7 +919,7 @@ def run_order_sync_check(exe: Path, timeout_s: int) -> Tuple[bool, Optional[dict
 
 def run_baseline(golden: Dict[str, Tuple[Path, Path, Path, Path, Dict[str, int]]], jobs: int, timeout_s: int) -> dict:
     print("\n" + "=" * 78)
-    print("[M0_baseline] Verifying unmutated copy of core/vlsu/ (stress + coherence + order_sync)")
+    print("[M0_baseline] Verifying unmutated copy of core/vlsu/ (stress + coherence + replacement + order_sync)")
     print("=" * 78)
     mdir = MUT_BUILD_DIR / "M0_baseline"
     rtl_dir = mdir / "rtl"
@@ -926,6 +949,18 @@ def run_baseline(golden: Dict[str, Tuple[Path, Path, Path, Path, Dict[str, int]]
     c_ok, c_fail, _c_out = run_coherence_check(exe_c, timeout_s)
     print(f"[M0_baseline] Coherence TB : {'PASS' if c_ok else 'FAIL: ' + c_fail['signature']}")
 
+    p_ok = True
+    for ways in PLRU_WAYS:
+        built, exe_p, log_p = build_plru_tb(rtl_dir, mdir / f"obj_plru_w{ways}", jobs, ways)
+        (mdir / f"build_plru_w{ways}.log").write_text(log_p, encoding="utf-8")
+        if not built or exe_p is None:
+            print(f"[M0_baseline] ERROR: Replacement TB failed to compile for {ways} ways!")
+            print(log_p[-1500:])
+            return {"passed": False, "compile_plru": False}
+        ok, fail, _out = run_coherence_check(exe_p, timeout_s, "vl1d_plru P1-P4")
+        print(f"[M0_baseline] Replacement TB, {ways} ways: {'PASS' if ok else 'FAIL: ' + fail['signature']}")
+        p_ok &= ok
+
     s_ok, s_pass, s_tot, s_fail = run_stress_suite(exe_s, golden, timeout_s, fail_fast=False)
     o_ok, o_fail, o_out = run_order_sync_check(exe_o, timeout_s)
     dt = time.time() - t0
@@ -939,7 +974,7 @@ def run_baseline(golden: Dict[str, Tuple[Path, Path, Path, Path, Dict[str, int]]
         print(f"[M0_baseline] Order-sync failure: {o_fail['signature']}")
 
     return {
-        "passed": s_ok and o_ok and c_ok,
+        "passed": s_ok and o_ok and c_ok and p_ok,
         "stress_passed": s_pass,
         "stress_total": s_tot,
         "order_sync_passed": o_ok,
@@ -975,6 +1010,8 @@ def run_single_mutant(
         c_ok, exe, clog = build_order_sync_tb(rtl_dir, mdir / "obj_order_sync", jobs)
     elif spec.suite == "coherence":
         c_ok, exe, clog = build_coherence_tb(rtl_dir, mdir / "obj_coherence", jobs)
+    elif spec.suite == "plru":
+        c_ok, exe, clog = build_plru_tb(rtl_dir, mdir / "obj_plru", jobs)
     else:
         raise ValueError(f"Unknown suite {spec.suite}")
     (mdir / "compile.log").write_text(clog, encoding="utf-8")
@@ -1008,8 +1045,12 @@ def run_single_mutant(
             signature = first_fail["signature"]
             (mdir / "first_failure.log").write_text(first_fail["raw_output"], encoding="utf-8")
     else:
-        check = run_coherence_check if spec.suite == "coherence" else run_order_sync_check
-        o_ok, o_fail, o_out = check(exe, timeout_s)
+        if spec.suite == "order_sync":
+            o_ok, o_fail, o_out = run_order_sync_check(exe, timeout_s)
+        elif spec.suite == "plru":
+            o_ok, o_fail, o_out = run_coherence_check(exe, timeout_s, "vl1d_plru P1-P4")
+        else:
+            o_ok, o_fail, o_out = run_coherence_check(exe, timeout_s)
         (mdir / f"{spec.suite}.log").write_text(o_out, encoding="utf-8")
         if o_ok:
             status = "SURVIVED"

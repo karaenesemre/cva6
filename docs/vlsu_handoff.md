@@ -1,6 +1,6 @@
 # VLSU Devir Notu (Phase 4B ve bellek sıralama düzeltmeleri sonu)
 
-**Tarih:** 29 Aralık 2026. **Branch:** `exp/vlsu-portable-vl1d`. **Son RTL commit'i:** `94cf1f398`.
+**Tarih:** 30 Aralık 2026. **Branch:** `exp/vlsu-portable-vl1d`. **Son RTL değişikliği:** `94cf1f398` üzerine RO-vL1D için genel Tree-PLRU.
 
 Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içindir. Sayıların tamamı [`vlsu_phase4b_report.md`](vlsu_phase4b_report.md) dosyasında, sıralama düzeltmeleri [`vlsu_memory_ordering_report.md`](vlsu_memory_ordering_report.md) dosyasında, önceki fazın sonuçları [`vlsu_phase4a_baseline.md`](vlsu_phase4a_baseline.md) dosyasındadır.
 
@@ -8,6 +8,7 @@ Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içi
 
 - **Phase 4B bitti.** Planlanan adımlar tamamlandı; Step 5, hedef tutturulduğu için atlandı.
 - **Skaler ve vektör erişimler arasındaki sıralama hataları düzeltildi** (`1c775b920` ile `94cf1f398` arası). Ayrıntılar ve kabul edilen `s2v` yavaşlaması sıralama raporunda.
+- **RO-vL1D yer değiştirme politikası her way sayısında Tree-PLRU** (1, 2, 4, 8 test edildi). 4-way zaten Tree-PLRU'ydu; diğerleri round-robin'di. Aynı cycle'da aynı set'e gelen hit ve refill'de hit'in güncellemesi artık kaybolmuyor. Benchmark'larda (L0 ve L80) hiçbir cycle değişmedi.
 - **Fonksiyonel testlerin hepsi geçti.** Ara `rv64uv` testlerinde kalan kontroller 512 bitten uzun vektör istiyor (bir tanesi test hatası); Spike 512 bitte aynı sonucu veriyor.
 - **Zamanlama bilinmiyor.** 4B henüz Vivado'da sentezlenmedi. 4A zaten 50 MHz'i 2,2 ns farkla kaçırıyordu.
 - **Sıradaki iş:** 4B'nin Vivado sentezi (bölüm 6).
@@ -101,7 +102,7 @@ Testler:
 # Stress (backend başına 84/84 beklenir)
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend vl1d_axi
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend direct
-# Coherence, order-sync ve stress baseline'ı, ardından 31 mutant: M1-M29, M35, M36 (4 çekirdekte yaklaşık 45 dakika, 5-6 GB disk)
+# Coherence, replacement (1, 2, 4, 8 way), order-sync ve stress baseline'ı, ardından 32 mutant: M1-M29, M35, M36, M38 (4 çekirdekte yaklaşık 45 dakika, 5-6 GB disk)
 python3 verif/tb/vlsu_stress/run_mutation_test.py --workers 4
 # SoC düzeyi mutantlar M30-M34 ve M37
 python3 verif/tb/vlsu_bench/run_soc_mutants.py

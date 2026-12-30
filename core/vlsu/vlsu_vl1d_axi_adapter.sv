@@ -14,7 +14,8 @@
 //
 // Architecture:
 //   - Read-Only Private vL1D: 16 KiB default (64 sets x 4 ways x 64 B lines),
-//     tree-PLRU replacement, 1-cycle hit path at 1 hit/cycle, no dirty bits / silent eviction.
+//     tree-PLRU replacement (any power-of-two way count), 1-cycle hit path at 1 hit/cycle,
+//     no dirty bits / silent eviction.
 //   - Non-Blocking Refill MSHRs (MSHR_DEPTH=8): 8-beat 64 B AXI4 INCR refills,
 //     secondary-miss merging across load TIDs, per-beat RRESP error tracking
 //     (Fault-Only-First safe), and Refill-vs-Snoop poisoning.
@@ -242,10 +243,16 @@ module vlsu_vl1d_axi_adapter
   // ---------------------------------------------------------------------------
   localparam int unsigned DATA_RAM_DEPTH = NUM_SETS * VL1D_WAYS;      // 256
   localparam int unsigned DATA_RAM_W     = WORDS_PER_LINE * DATA_W;   // 512
+  localparam int unsigned DATA_ADDR_W    = $clog2(DATA_RAM_DEPTH);    // 8
+
+`ifndef SYNTHESIS
+  initial begin
+    a_ways_pow2 : assert ((VL1D_WAYS > 0) && ((VL1D_WAYS & (VL1D_WAYS - 1)) == 0))
+    else $fatal(1, "[vl1d] VL1D_WAYS must be a power of two");
+  end
+`endif
 
   logic [NUM_SETS-1:0][VL1D_WAYS-1:0] valid_q;
-  logic [NUM_SETS-1:0][2:0]           plru_q;   // 3-bit tree-PLRU (4-way)
-  logic [NUM_SETS-1:0][WAY_W-1:0]     rr_way_q; // fallback for non-4-way configs
 
   // Combinational install controls (computed in section 6D, consumed by BRAM/LUTRAM)
   logic                  vl1d_install_en;
@@ -258,36 +265,6 @@ module vlsu_vl1d_axi_adapter
   logic [DATA_RAM_W-1:0] data_ram [0:DATA_RAM_DEPTH-1];
   logic [DATA_RAM_W-1:0] hit_line_q;
   logic [WORD_OFF_W-1:0] hit_woff_q;
-
-  function automatic logic [WAY_W-1:0] plru_victim(
-      input logic [2:0]       bits,
-      input logic [WAY_W-1:0] rr_fallback
-  );
-    if (VL1D_WAYS == 4) begin
-      // Tree-PLRU: bits[0]=root (0->left,1->right), bits[1]=left(0/1), bits[2]=right(2/3)
-      if (!bits[0]) return WAY_W'({1'b0, bits[1]});
-      else          return WAY_W'({1'b1, bits[2]});
-    end else begin
-      return rr_fallback;
-    end
-  endfunction
-
-  function automatic logic [2:0] plru_update(
-      input logic [2:0]       bits,
-      input logic [WAY_W-1:0] hit_way
-  );
-    logic [2:0] nxt;
-    nxt = bits;
-    if (VL1D_WAYS == 4) begin
-      unique case (hit_way[1:0])
-        2'd0: begin nxt[0] = 1'b1; nxt[1] = 1'b1; end
-        2'd1: begin nxt[0] = 1'b1; nxt[1] = 1'b0; end
-        2'd2: begin nxt[0] = 1'b0; nxt[2] = 1'b1; end
-        2'd3: begin nxt[0] = 1'b0; nxt[2] = 1'b0; end
-      endcase
-    end
-    return nxt;
-  endfunction
 
   // ---------------------------------------------------------------------------
   // 2. Non-Blocking Refill MSHRs (Cacheable 64 B Bursts + Uncacheable Bypass)
@@ -856,6 +833,71 @@ module vlsu_vl1d_axi_adapter
   end
 
   // ---------------------------------------------------------------------------
+  // 7A. Tree-PLRU Replacement State (VL1D_WAYS - 1 bits per set)
+  //     Heap order: node 0 is the root and node n has the children 2n+1 and 2n+2, so level l starts
+  //     at node 2^l - 1. A node bit names the half to replace next (0 = lower ways, 1 = upper ways).
+  // ---------------------------------------------------------------------------
+  logic [SET_W-1:0] refill_set;
+  logic [WAY_W-1:0] plru_way; // way the tree gives up in refill_set
+  assign refill_set = mshr_q[axi_rid_i[MSHR_IDX_W-1:0]].line_addr[SET_W-1:0];
+
+  if (VL1D_WAYS > 1) begin : gen_plru
+    localparam int unsigned NODES = VL1D_WAYS - 1;
+
+    logic [NUM_SETS-1:0][NODES-1:0] plru_q;
+    logic [NODES-1:0]               hit_node, hit_dir, refill_node, refill_dir;
+
+    // The nodes on the path to a way ...
+    function automatic logic [NODES-1:0] path_nodes(input logic [WAY_W-1:0] way);
+      for (int unsigned l = 0; l < WAY_W; l++) begin
+        for (int unsigned n = 0; n < (1 << l); n++) begin
+          path_nodes[(1 << l) - 1 + n] = ((32'(way) >> (WAY_W - l)) == n);
+        end
+      end
+    endfunction
+
+    // ... and the direction that points each of them away from it
+    function automatic logic [NODES-1:0] path_dirs(input logic [WAY_W-1:0] way);
+      for (int unsigned l = 0; l < WAY_W; l++) begin
+        for (int unsigned n = 0; n < (1 << l); n++) begin
+          path_dirs[(1 << l) - 1 + n] = !way[WAY_W-1-l];
+        end
+      end
+    endfunction
+
+    // Follow the node bits from the root down to a way
+    function automatic logic [WAY_W-1:0] tree_way(input logic [NODES-1:0] tree);
+      tree_way = '0;
+      for (int unsigned l = 0; l < WAY_W; l++) begin
+        for (int unsigned n = 0; n < (1 << l); n++) begin
+          if ((32'(tree_way) >> (WAY_W - l)) == n) tree_way[WAY_W-1-l] = tree[(1 << l) - 1 + n];
+        end
+      end
+    endfunction
+
+    assign plru_way    = tree_way(plru_q[refill_set]);
+    assign hit_node    = path_nodes(vl1d_hit_way);
+    assign hit_dir     = path_dirs(vl1d_hit_way);
+    assign refill_node = path_nodes(vl1d_install_way);
+    assign refill_dir  = path_dirs(vl1d_install_way);
+
+    // A hit and a refill can touch the same set in the same cycle. Every node is written on its own,
+    // so both updates survive: the result is that of the hit followed by the refill.
+    always_ff @(posedge clk_i) begin
+      if (!rst_ni) begin
+        plru_q <= '0;
+      end else begin
+        for (int unsigned n = 0; n < NODES; n++) begin
+          if (load_hit_fire && hit_node[n])      plru_q[req_set][n]          <= hit_dir[n];
+          if (vl1d_install_en && refill_node[n]) plru_q[vl1d_install_set][n] <= refill_dir[n];
+        end
+      end
+    end
+  end else begin : gen_no_plru
+    assign plru_way = '0;
+  end
+
+  // ---------------------------------------------------------------------------
   // 7B. Combinational vL1D Refill Install Decode + Dedicated SDP BRAM Process
   // ---------------------------------------------------------------------------
   always_comb begin
@@ -869,10 +911,9 @@ module vlsu_vl1d_axi_adapter
     automatic logic                      any_beat_err   = (nxt_err != '0);
     automatic logic                      has_inv        = 1'b0;
     automatic logic [WAY_W-1:0]          tgt_way        = '0;
-    automatic logic [SET_W-1:0]          iset           = mshr_q[rid].line_addr[SET_W-1:0];
 
     vl1d_install_en   = 1'b0;
-    vl1d_install_set  = iset;
+    vl1d_install_set  = refill_set;
     vl1d_install_way  = '0;
     vl1d_install_tag  = mshr_q[rid].line_addr[SET_W +: TAG_W];
     vl1d_install_line = '0;
@@ -882,16 +923,14 @@ module vlsu_vl1d_axi_adapter
           (WORD_OFF_W'(k) == beat) ? axi_rdata_i : mshr_data_q[rid][k];
     end
 
+    // Victim: the lowest invalid way (reset, snooped or stored-to line), else the tree-PLRU way
     for (int unsigned w = 0; w < VL1D_WAYS; w++) begin
-      if (!has_inv && !valid_q[iset][w]) begin
+      if (!has_inv && !valid_q[refill_set][w]) begin
         has_inv = 1'b1;
         tgt_way = WAY_W'(w);
       end
     end
-    if (!has_inv) begin
-      tgt_way = plru_victim(plru_q[iset], rr_way_q[iset]);
-    end
-    vl1d_install_way = tgt_way;
+    vl1d_install_way = has_inv ? tgt_way : plru_way;
 
     if (axi_rvalid_i && axi_rready_o && axi_rlast_i &&
         (axi_rid_i < AXI_ID_W'(MSHR_DEPTH)) &&
@@ -900,27 +939,32 @@ module vlsu_vl1d_axi_adapter
     end
   end
 
+  // {set, way}, or the set alone when the cache is direct-mapped
+  logic [DATA_ADDR_W-1:0] data_raddr, data_waddr;
+  if (VL1D_WAYS > 1) begin : gen_data_addr
+    assign data_raddr = {req_set, vl1d_hit_way};
+    assign data_waddr = {vl1d_install_set, vl1d_install_way};
+  end else begin : gen_data_addr_direct
+    assign data_raddr = req_set;
+    assign data_waddr = vl1d_install_set;
+  end
+
   // Reset-free Simple Dual-Port BRAM (READ_FIRST preserves exact Verilog NBA semantics)
   always_ff @(posedge clk_i) begin
     if (load_hit_fire) begin
-      hit_line_q <= data_ram[{req_set, vl1d_hit_way}];
+      hit_line_q <= data_ram[data_raddr];
     end
     if (vl1d_install_en) begin
-      data_ram[{vl1d_install_set, vl1d_install_way}] <= vl1d_install_line;
+      data_ram[data_waddr] <= vl1d_install_line;
     end
   end
 
-  // Synchronous-reset vL1D valid/replacement arrays (eliminates Vivado REQP-1839/1840
+  // Synchronous-reset vL1D valid array (eliminates Vivado REQP-1839/1840
   // async-control DRC warnings on RAMB36E1 address/enable pins)
   always_ff @(posedge clk_i) begin
     if (!rst_ni) begin
-      valid_q  <= '0;
-      plru_q   <= '0;
-      rr_way_q <= '0;
+      valid_q <= '0;
     end else begin
-      if (load_hit_fire) begin
-        plru_q[req_set] <= plru_update(plru_q[req_set], vl1d_hit_way);
-      end
       if ((store_wcb_fire || store_uc_fire) && vl1d_hit) begin
         valid_q[req_set][vl1d_hit_way] <= 1'b0;
       end
@@ -929,8 +973,6 @@ module vlsu_vl1d_axi_adapter
       end
       if (vl1d_install_en) begin
         valid_q[vl1d_install_set][vl1d_install_way] <= 1'b1;
-        plru_q[vl1d_install_set]   <= plru_update(plru_q[vl1d_install_set], vl1d_install_way);
-        rr_way_q[vl1d_install_set] <= rr_way_q[vl1d_install_set] + WAY_W'(1);
       end
     end
   end
