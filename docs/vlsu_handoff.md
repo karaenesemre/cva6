@@ -59,6 +59,20 @@ Seçilmiş sonuçlar (cycle, seri gecikme):
 - Bir 4A sonucuna göre %2'den fazla yavaşlama çıkarsa durulur ve kullanıcıya sorulur.
 - `MEM_BACKEND=0` ve `direct` backend çalışır kalmalıdır.
 
+### Test kuralı
+
+- **Varsayılan doğrulama (ara commit, küçük değişiklik): yalnızca hızlı testler.** `vlsu_stress` iki backend'de, `order-sync` ve SoC `L0` fonksiyonel testleri. Komutlar bölüm 7'de.
+- **Ağır testler kullanıcı açıkça istemedikçe başlatılmaz:** mutantlar, `L20`-`L80` sweep, benchmark'lar, rastgele seed'ler.
+- Bir değişiklik için ağır testlerden biri gerekli görülürse önce kullanıcıya sorulur. Soruda tahmini süre ve kısa gerekçe bulunur; test ancak onaydan sonra başlar.
+
+Süre tahmini için ölçülen değerler (30 Aralık 2026, 16 GB RAM, i7-12700H, aynı anda en fazla iki iş):
+
+| Ağır test | Süre |
+|---|---|
+| 32 birim mutant | 45 dakika |
+| SoC mutantları | 20-25 dakika |
+| SoC testleri (10 rastgele seed dahil) + benchmark'lar | backend ve gecikme başına 10-25 dakika |
+
 ## 5. Açık sorunlar
 
 1. **Zamanlama (en önemlisi).** Vivado 2023.2, `xc7a100tcsg324-1`, 20 ns, yalnızca sentez sonrası, `vlsu_subsys_ooc_top`:
@@ -105,12 +119,23 @@ git -C core/cache_subsystem/hpdcache apply "$PWD/verif/patches/hpdcache-bufferab
 
 **Git'te olmayanlar, elle taşınmalı:** `build/spike_install` (SoC simülatörü için gerekli), `build/p4a_result` (4A sentez raporları), `docs/diagrams/`, `docs/vlsu_master_dossier.md`.
 
-Testler:
+Hızlı testler (varsayılan doğrulama):
 
 ```bash
-# Stress (backend başına 84/84 beklenir)
+# Stress (backend başına 84/84 beklenir, yaklaşık 1'er dakika)
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend vl1d_axi
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend direct
+# Order-sync (yaklaşık 1 dakika, result=PASS beklenir)
+PYTHONPATH=verif/tb/vlsu_stress python3 -c 'import run_mutation_test as m; ok, exe, log = m.build_order_sync_tb(m.VLSU_SRC_DIR, m.REPO_DIR / "build/order_sync", 4); print(exe if ok else log)'
+build/order_sync/Vtb_vlsu_order_sync
+# SoC L0 fonksiyonel testleri (14 program, rastgele seed yok)
+verif/tb/vlsu_bench/build_sim.sh build/sim_quick
+python3 verif/tb/vlsu_bench/run_vlsu_bench.py --sim quick=build/sim_quick/Variane_testharness --out build/quick --lat 0 --set tests
+```
+
+Ağır testler (yalnızca kullanıcı isterse veya onaylarsa, bölüm 4):
+
+```bash
 # Coherence, replacement (1, 2, 4, 8 way), order-sync ve stress baseline'ı, ardından 32 mutant: M1-M29, M35, M36, M38 (4 çekirdekte yaklaşık 45 dakika, 5-6 GB disk)
 python3 verif/tb/vlsu_stress/run_mutation_test.py --workers 4
 # SoC düzeyi mutantlar M30-M34 ve M37
