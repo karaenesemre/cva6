@@ -6,7 +6,7 @@
 // You may obtain a copy of the License at https://solderpad.org/licenses/
 //
 // Description: Protocol bridge between the private vL1D and its surroundings: AXI4 towards memory, and
-//              16 B line invalidations towards the host data cache (HPDCache port 4).
+//              line invalidations towards the host data cache (HPDCache port 4, 16 B).
 //
 // Every signal of the cache side is protocol-neutral. Each read beat carries its position in the line, so the
 // cache accepts the beats of a line in any order; AXI4 always starts at beat 0. A write passes three points, reported one by one:
@@ -20,6 +20,7 @@
 
 module vl1d_axi4_bridge #(
     parameter int unsigned LINE_BYTES        = 64,
+    parameter int unsigned HOST_LINE_BYTES   = 16,  // line of the host data cache
     parameter int unsigned MSHR_DEPTH        = 8,
     parameter int unsigned WCB_DEPTH         = 4,
     parameter int unsigned ADDR_W            = 56,
@@ -29,7 +30,7 @@ module vl1d_axi4_bridge #(
     // Derived, do not override
     localparam int unsigned BEATS     = LINE_BYTES / (DATA_W / 8),
     localparam int unsigned BEAT_W    = $clog2(BEATS),
-    localparam int unsigned SECTORS   = LINE_BYTES / 16,       // host cache lines per vL1D line
+    localparam int unsigned SECTORS   = LINE_BYTES / HOST_LINE_BYTES,
     localparam int unsigned RD_ID_W   = (MSHR_DEPTH > 1) ? $clog2(MSHR_DEPTH) : 1,
     localparam int unsigned WR_ID_W   = $clog2(WCB_DEPTH + 1)  // WCB entries, then the uncached store
 ) (
@@ -78,7 +79,7 @@ module vl1d_axi4_bridge #(
     output logic                              wr_cmpl_err_o,
     output logic [WCB_DEPTH-1:0]              wr_release_o,
 
-    // Written 16 B sectors of every WCB entry, stable from wr_req to wr_release, and the address read port
+    // Written host cache lines of every WCB entry, stable from wr_req to wr_release, and the address read port
     // used while the invalidations are sent
     input  logic [WCB_DEPTH-1:0][SECTORS-1:0] wr_sectors_i,
     output logic [WR_ID_W-1:0]                wr_inval_id_o,
@@ -127,7 +128,7 @@ module vl1d_axi4_bridge #(
     input  logic [1:0]                        axi_bresp_i,
 
     // -------------------------------------------------------------------------
-    // 3. Host data cache: 16 B line invalidations after the write response
+    // 3. Host data cache: line invalidations after the write response
     // -------------------------------------------------------------------------
     output logic                              host_inval_req_valid_o,
     input  logic                              host_inval_req_ready_i,
@@ -137,6 +138,7 @@ module vl1d_axi4_bridge #(
 );
 
   localparam logic [WR_ID_W-1:0] UC_ID         = WR_ID_W'(WCB_DEPTH);
+  localparam int unsigned        HOST_OFF_W    = $clog2(HOST_LINE_BYTES);
   localparam int unsigned        INVAL_Q_DEPTH = 16;
   localparam int unsigned        INVAL_Q_PTR_W = $clog2(INVAL_Q_DEPTH);
 
@@ -239,11 +241,11 @@ module vl1d_axi4_bridge #(
   assign wr_cmpl_err_o = (axi_bresp_i != 2'b00);
 
   // ---------------------------------------------------------------------------
-  // 4. Post-B host invalidations, one per written 16 B sector
+  // 4. Post-B host invalidations, one per written host cache line
   // ---------------------------------------------------------------------------
   if (ENABLE_HOST_INVAL) begin : gen_host_inval
     logic [WCB_DEPTH-1:0][SECTORS-1:0]    pend_q;   // sectors of completed writes still to be queued
-    logic [INVAL_Q_DEPTH-1:0][ADDR_W-5:0] inval_q;  // 16 B-aligned address [ADDR_W-1:4]
+    logic [INVAL_Q_DEPTH-1:0][ADDR_W-1:HOST_OFF_W] inval_q;
     logic [INVAL_Q_PTR_W-1:0]             inval_wptr_q, inval_rptr_q;
     logic [INVAL_Q_PTR_W:0]               inval_cnt_q;
     logic [5:0]                           inval_inflight_cnt_q;
@@ -303,7 +305,7 @@ module vl1d_axi4_bridge #(
           else if (push && !push_uc && (push_idx == WR_ID_W'(i)))       pend_q[i] <= push_rest;
         end
         if (push) begin
-          inval_q[inval_wptr_q] <= push_uc ? wr_inval_addr_i[ADDR_W-1:4]
+          inval_q[inval_wptr_q] <= push_uc ? wr_inval_addr_i[ADDR_W-1:HOST_OFF_W]
                                            : {wr_inval_addr_i[ADDR_W-1:$clog2(LINE_BYTES)], push_sector};
           inval_wptr_q          <= inval_wptr_q + INVAL_Q_PTR_W'(1);
           cnt_host_inval_q      <= cnt_host_inval_q + 64'd1;
@@ -323,7 +325,7 @@ module vl1d_axi4_bridge #(
     end
 
     assign host_inval_req_valid_o = (inval_cnt_q != '0);
-    assign host_inval_req_addr_o  = {inval_q[inval_rptr_q], 4'b0000};
+    assign host_inval_req_addr_o  = {inval_q[inval_rptr_q], {HOST_OFF_W{1'b0}}};
     assign uc_wr_credit_o         = (inval_cnt_q < (INVAL_Q_PTR_W+1)'(INVAL_Q_DEPTH - 2));
     assign busy_o                 = (inval_cnt_q != '0) || (inval_inflight_cnt_q != '0);
     assign cnt_host_inval_o       = cnt_host_inval_q;

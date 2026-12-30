@@ -956,7 +956,7 @@ module ariane_testharness #(
 `ifndef VLSU_PRE_SKID_RTL  // define it to run this harness on RTL that predates the mem_req skid
       // host_drain_wcb_i and scalar loads rely on this: no store may hide in the mem_req skid
       a_skid_store_pending : assert property (@(posedge clk_i) disable iff (!ndmreset_n)
-          i_ariane.gen_cvxif.gen_COPRO_EXAMPLE.i_vlsu_top.gen_private_vl1d_axi_backend.i_vlsu_vl1d_axi_adapter.skid_has_store
+          i_ariane.gen_cvxif.gen_COPRO_EXAMPLE.i_vlsu_top.gen_private_vl1d_axi_backend.i_vlsu_vl1d_axi_adapter.i_core.skid_has_store
           |-> i_ariane.gen_cvxif.gen_COPRO_EXAMPLE.i_vlsu_top.vlsu_st_pending_o)
       else $error("[vl1d_skid] store in skid while vlsu_st_pending_o is low");
 `endif
@@ -968,8 +968,8 @@ module ariane_testharness #(
         wcb_line_hit = 1'b0;
         for (int unsigned i = 0; i < 4; i++) begin
           // 1..3: OPEN, DRAIN_AWW, WAIT_B
-          if ((i_ariane.gen_cvxif.gen_COPRO_EXAMPLE.i_vlsu_top.gen_private_vl1d_axi_backend.i_vlsu_vl1d_axi_adapter.wcb_q[i].state inside {3'd1, 3'd2, 3'd3}) &&
-              (i_ariane.gen_cvxif.gen_COPRO_EXAMPLE.i_vlsu_top.gen_private_vl1d_axi_backend.i_vlsu_vl1d_axi_adapter.wcb_q[i].line_addr == i_ariane.dcache_snoop_st_paddr[CVA6Cfg.PLEN-1:6]))
+          if ((i_ariane.gen_cvxif.gen_COPRO_EXAMPLE.i_vlsu_top.gen_private_vl1d_axi_backend.i_vlsu_vl1d_axi_adapter.i_core.wcb_q[i].state inside {3'd1, 3'd2, 3'd3}) &&
+              (i_ariane.gen_cvxif.gen_COPRO_EXAMPLE.i_vlsu_top.gen_private_vl1d_axi_backend.i_vlsu_vl1d_axi_adapter.i_core.wcb_q[i].line_addr == i_ariane.dcache_snoop_st_paddr[CVA6Cfg.PLEN-1:6]))
             wcb_line_hit = 1'b1;
         end
       end

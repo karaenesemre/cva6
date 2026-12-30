@@ -35,7 +35,7 @@ FAULT_BASE = MEM_BASE + 0x3800  # 0x80013800..0x80013BFF deterministic fault win
 FAULT_SIZE = 0x400
 
 # Sources of the private vL1D backend, in compile order
-VL1D_SRCS = ["vl1d_axi4_bridge.sv", "vlsu_vl1d_axi_adapter.sv"]
+VL1D_SRCS = ["vl1d_wcb_core.sv", "vl1d_axi4_bridge.sv", "vlsu_vl1d_axi_adapter.sv"]
 # Last commit in which the adapter was a single module: reference of the lockstep check
 LOCKSTEP_REF = "2ab40bc95"
 

@@ -5,30 +5,13 @@
 // SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
 // You may obtain a copy of the License at https://solderpad.org/licenses/
 //
-// Description: Standalone Parameterized Non-Blocking Read-Only Private vL1D +
-//              64 B Write-Combining Buffer (WCB) + AXI4 Master + Cross-Invalidation
-//              Backend behind vpu_portable_top's vlsu_mem_req_t / vlsu_mem_rsp_t.
+// Description: Private vL1D memory backend behind vpu_portable_top's vlsu_mem_req_t / vlsu_mem_rsp_t.
+//              Wires two blocks together; its only own logic is the OR of their busy flags:
+//                - vl1d_wcb_core:    RO-vL1D, MSHRs, WCB, tree-PLRU; no memory protocol, no host specifics
+//                - vl1d_axi4_bridge: AXI4 master, scalar store snoops in, 16 B host invalidations out
 //
 //              100% Host- & Cache-Agnostic: imports ONLY vlsu_if_pkg (zero
 //              vendor host or cache-subsystem package dependencies).
-//
-// Architecture:
-//   - Read-Only Private vL1D: 16 KiB default (64 sets x 4 ways x 64 B lines),
-//     tree-PLRU replacement (any power-of-two way count), 1-cycle hit path at 1 hit/cycle,
-//     no dirty bits / silent eviction.
-//   - Non-Blocking Refill MSHRs (MSHR_DEPTH=8): 8-beat 64 B AXI4 INCR refills,
-//     secondary-miss merging across load TIDs, per-beat RRESP error tracking
-//     (Fault-Only-First safe), and Refill-vs-Snoop poisoning.
-//   - Uncacheable / Non-Idempotent Bypass: single-beat ARLEN=0 / AWLEN=0 AXI4
-//     transactions with zero vL1D allocation and synchronous B-response wait.
-//   - 64 B Write-Combining Buffer (WCB_DEPTH=4): byte-granular write coalescing,
-//     self-invalidation of vL1D + MSHR poisoning, strict WCB-to-load RAW guard,
-//     8-beat 64 B AXI4 AW/W drain, and post-B deduplicated 16 B host invalidations.
-//   - 2-entry mem_req skid (REQ_SKID=1) with registered ready: cuts the vlsu_core ->
-//     WCB/tag CAM path. All hazard, tag and MSHR lookups happen at the skid output,
-//     so a waiting request always observes snoops and drains that preceded its lookup.
-//   - Non-stalling Scalar Snoop Invalidation Port: 1-cycle invalidation across
-//     all ways + in-flight MSHR poisoning.
 
 module vlsu_vl1d_axi_adapter
   import vlsu_if_pkg::*;
@@ -137,613 +120,111 @@ module vlsu_vl1d_axi_adapter
     output logic [63:0]              vl1d_host_inval_o
 );
 
-  // ---------------------------------------------------------------------------
-  // 0. mem_req Skid Buffer (FIFO order, 1 req/cycle, registered ready)
-  //    skid_* is the request seen by every lookup below. A store waiting here is
-  //    still tracked by vlsu_core's st_inflight_q, so vlsu_st_pending_o stays high.
-  // ---------------------------------------------------------------------------
-  logic     skid_valid;
-  logic     skid_ready;
-  mem_req_t skid_req;
-  /* verilator lint_off UNUSEDSIGNAL */
-  logic     skid_has_store; // probed by the testbench skid_store -> vlsu_st_pending assertion
-  /* verilator lint_on UNUSEDSIGNAL */
+  localparam int unsigned SECTOR_BYTES = 16;  // line size of the host data cache
+  localparam int unsigned RD_ID_W      = (MSHR_DEPTH > 1) ? $clog2(MSHR_DEPTH) : 1;
+  localparam int unsigned WR_ID_W      = $clog2(WCB_DEPTH + 1);
+  localparam int unsigned BEAT_W       = $clog2(VL1D_LINE_BYTES / (DATA_W / 8));
 
-  if (REQ_SKID) begin : gen_req_skid
-    logic     head_valid_q, spill_valid_q;
-    mem_req_t head_q, spill_q;
+  // Line and uncached reads
+  logic                                                   rd_req_valid, rd_req_ready, rd_req_uncached;
+  logic [RD_ID_W-1:0]                                     rd_req_id, rd_rsp_id;
+  logic [ADDR_W-1:0]                                      rd_req_addr;
+  logic [2:0]                                             rd_req_size;
+  logic                                                   rd_rsp_valid, rd_rsp_err, rd_rsp_last;
+  logic [BEAT_W-1:0]                                      rd_rsp_beat;
+  logic [DATA_W-1:0]                                      rd_rsp_data;
 
-    assign mem_req_ready_o = !spill_valid_q;
-    assign skid_valid      = head_valid_q;
-    assign skid_req        = head_q;
-    assign skid_has_store  = (head_valid_q  && (head_q.op  == VLSU_MEM_OP_STORE)) ||
-                             (spill_valid_q && (spill_q.op == VLSU_MEM_OP_STORE));
+  // Line and uncached writes
+  logic                                                   wr_req_valid, wr_req_ready;
+  logic [WR_ID_W-1:0]                                     wr_req_id, wr_rd_id, wr_inval_id;
+  logic [BEAT_W-1:0]                                      wr_rd_beat;
+  logic [ADDR_W-1:0]                                      wr_rd_addr, wr_inval_addr;
+  logic [2:0]                                             wr_rd_size;
+  logic [DATA_W-1:0]                                      wr_rd_data;
+  logic [DATA_W/8-1:0]                                    wr_rd_strb;
+  logic                                                   wr_data_done, wr_cmpl, wr_cmpl_err;
+  logic [WR_ID_W-1:0]                                     wr_data_done_id, wr_cmpl_id;
+  logic [WCB_DEPTH-1:0]                                   wr_release;
+  logic [WCB_DEPTH-1:0][VL1D_LINE_BYTES/SECTOR_BYTES-1:0] wr_sectors;
+  logic                                                   uc_wr_credit;
 
-    always_ff @(posedge clk_i) begin
-      if (!rst_ni) begin
-        head_valid_q  <= 1'b0;
-        spill_valid_q <= 1'b0;
-      end else if (!head_valid_q || skid_ready) begin
-        head_valid_q  <= spill_valid_q || mem_req_valid_i;
-        spill_valid_q <= 1'b0;
-      end else if (mem_req_valid_i) begin
-        spill_valid_q <= 1'b1;
-      end
-    end
+  // The core frees an entry on the clock edge on which the bridge takes over, so the OR has no gap
+  logic                                                   core_busy, bridge_busy;
+  assign vl1d_st_busy_o = core_busy || bridge_busy;
 
-    // Reset-free payload
-    always_ff @(posedge clk_i) begin
-      if (!head_valid_q || skid_ready) head_q <= spill_valid_q ? spill_q : mem_req_i;
-      if (!spill_valid_q) spill_q <= mem_req_i;
-    end
-
-`ifndef SYNTHESIS
-    // Reference FIFO: checks order, loss and duplication across the skid
-    mem_req_t ref_q[$];
-    always @(posedge clk_i) begin
-      if (!rst_ni) begin
-        ref_q.delete();
-      end else begin
-        if (skid_valid && skid_ready) begin
-          a_skid_fifo_order : assert (ref_q.size() != 0 && ref_q[0] == skid_req)
-          else $error("[vl1d_skid] FIFO order / payload mismatch at skid output");
-          if (ref_q.size() != 0) void'(ref_q.pop_front());
-        end
-        if (mem_req_valid_i && mem_req_ready_o) ref_q.push_back(mem_req_i);
-      end
-    end
-
-    // A stalled request must hold valid and payload until accepted
-    a_skid_stable : assert property (@(posedge clk_i) disable iff (!rst_ni)
-        (skid_valid && !skid_ready) |=> (skid_valid && $stable(skid_req)))
-    else $error("[vl1d_skid] stalled request changed");
-    a_skid_no_spill_without_head : assert property (@(posedge clk_i) disable iff (!rst_ni)
-        spill_valid_q |-> head_valid_q)
-    else $error("[vl1d_skid] spill occupied without head");
-`endif
-  end else begin : gen_no_req_skid
-    assign mem_req_ready_o = skid_ready;
-    assign skid_valid      = mem_req_valid_i;
-    assign skid_req        = mem_req_i;
-    assign skid_has_store  = 1'b0;
-  end
-
-  // ---------------------------------------------------------------------------
-  // Derived Geometry Constants
-  // ---------------------------------------------------------------------------
-  localparam int unsigned BE_W           = DATA_W / 8;                       // 8
-  localparam int unsigned WORD_BYTES_W   = $clog2(BE_W);                     // 3
-  localparam int unsigned WORDS_PER_LINE = VL1D_LINE_BYTES / BE_W;           // 8
-  localparam int unsigned WORD_OFF_W     = $clog2(WORDS_PER_LINE);           // 3
-  localparam int unsigned BYTE_OFF_W     = $clog2(VL1D_LINE_BYTES);          // 6
-  localparam int unsigned NUM_SETS       = VL1D_SIZE_BYTES / (VL1D_WAYS * VL1D_LINE_BYTES); // 64
-  localparam int unsigned SET_W          = (NUM_SETS > 1) ? $clog2(NUM_SETS) : 1;           // 6
-  localparam int unsigned WAY_W          = (VL1D_WAYS > 1) ? $clog2(VL1D_WAYS) : 1;         // 2
-  localparam int unsigned LINE_ADDR_W    = ADDR_W - BYTE_OFF_W;              // 50
-  localparam int unsigned TAG_W          = LINE_ADDR_W - SET_W;              // 44
-  localparam int unsigned MAX_TIDS       = (1 << TID_W);                     // 16
-  localparam int unsigned MSHR_IDX_W     = (MSHR_DEPTH > 1) ? $clog2(MSHR_DEPTH) : 1;
-  localparam int unsigned WCB_IDX_W      = (WCB_DEPTH > 1) ? $clog2(WCB_DEPTH) : 1;
-  localparam int unsigned SUBLINES_PER_L = VL1D_LINE_BYTES / 16;             // 4 (16 B HPDCache lines)
-  localparam int unsigned ST_RSP_DEPTH   = 8;
-  localparam int unsigned ST_RSP_PTR_W   = $clog2(ST_RSP_DEPTH);
-  localparam int unsigned WR_ID_W        = $clog2(WCB_DEPTH + 1);            // WCB entries, then the uncached store
-
-  localparam logic [WR_ID_W-1:0] UC_WR_ID = WR_ID_W'(WCB_DEPTH);
-
-  // ---------------------------------------------------------------------------
-  // 1. Read-Only Private vL1D Tag, Data & PLRU Arrays
-  //    Vivado OOC synthesis note:
-  //      - data_ram (16 KiB = 256 x 512b) uses a dedicated reset-free SDP BRAM
-  //        template (* ram_style = "block" *) -> infers 8 x RAMB36E1 instead of
-  //        131,072 FFs.
-  //      - tag_ram (64 x 44b per way) uses dedicated reset-free 1D distributed
-  //        RAM (* ram_style = "distributed" *) -> infers RAM64M instead of 11k FFs.
-  // ---------------------------------------------------------------------------
-  localparam int unsigned DATA_RAM_DEPTH = NUM_SETS * VL1D_WAYS;      // 256
-  localparam int unsigned DATA_RAM_W     = WORDS_PER_LINE * DATA_W;   // 512
-  localparam int unsigned DATA_ADDR_W    = $clog2(DATA_RAM_DEPTH);    // 8
-
-`ifndef SYNTHESIS
-  initial begin
-    a_ways_pow2 : assert ((VL1D_WAYS > 0) && ((VL1D_WAYS & (VL1D_WAYS - 1)) == 0))
-    else $fatal(1, "[vl1d] VL1D_WAYS must be a power of two");
-  end
-`endif
-
-  logic [NUM_SETS-1:0][VL1D_WAYS-1:0] valid_q;
-
-  // Combinational install controls (computed in section 6D, consumed by BRAM/LUTRAM)
-  logic                  vl1d_install_en;
-  logic [SET_W-1:0]      vl1d_install_set;
-  logic [WAY_W-1:0]      vl1d_install_way;
-  logic [TAG_W-1:0]      vl1d_install_tag;
-  logic [DATA_RAM_W-1:0] vl1d_install_line;
-
-  (* ram_style = "block" *)
-  logic [DATA_RAM_W-1:0] data_ram [0:DATA_RAM_DEPTH-1];
-  logic [DATA_RAM_W-1:0] hit_line_q;
-  logic [WORD_OFF_W-1:0] hit_woff_q;
-
-  // ---------------------------------------------------------------------------
-  // 2. Non-Blocking Refill MSHRs (Cacheable 64 B Bursts + Uncacheable Bypass)
-  // ---------------------------------------------------------------------------
-  typedef enum logic [1:0] {
-    MSHR_FREE      = 2'd0,
-    MSHR_SEND_REQ  = 2'd1,
-    MSHR_REFILL    = 2'd2,
-    MSHR_DRAIN_RSP = 2'd3
-  } mshr_state_e;
-
-  typedef struct packed {
-    mshr_state_e               state;
-    logic                      is_uncached;
-    logic                      poisoned;
-    logic [LINE_ADDR_W-1:0]    line_addr;
-    logic [ADDR_W-1:0]         exact_addr;
-    logic [2:0]                exact_size;
-    logic [WORDS_PER_LINE-1:0] err_mask;
-    logic [MAX_TIDS-1:0]       waiter_mask;
-  } mshr_entry_t;
-
-  mshr_entry_t                        mshr_q      [MSHR_DEPTH];
-  logic [DATA_W-1:0]                  mshr_data_q [MSHR_DEPTH][WORDS_PER_LINE];
-  logic [MAX_TIDS-1:0][WORD_OFF_W-1:0] tid_woff_q;
-
-  // Read request latch (holds the request until the bridge accepts it)
-  logic                  rd_active_q;
-  logic [MSHR_IDX_W-1:0] rd_idx_q;
-
-  // Read interface to the bridge
-  logic                  rd_req_ready;
-  logic [ADDR_W-1:0]     rd_req_addr;
-  logic                  rd_rsp_valid, rd_rsp_err, rd_rsp_last;
-  logic [MSHR_IDX_W-1:0] rd_rsp_id;
-  logic [WORD_OFF_W-1:0] rd_rsp_beat;
-  logic [DATA_W-1:0]     rd_rsp_data;
-
-  // ---------------------------------------------------------------------------
-  // 3. 64 B Write-Combining Buffer (WCB) + Uncacheable Store Bypass Tracker
-  // ---------------------------------------------------------------------------
-  typedef enum logic [2:0] {
-    WCB_FREE       = 3'd0,
-    WCB_OPEN       = 3'd1,
-    WCB_DRAIN_AWW  = 3'd2,
-    WCB_WAIT_B     = 3'd3,
-    WCB_RELEASE    = 3'd4   // complete; the bridge still needs line_addr
-  } wcb_state_e;
-
-  typedef struct packed {
-    wcb_state_e                  state;
-    logic [LINE_ADDR_W-1:0]      line_addr;
-    logic [SUBLINES_PER_L-1:0]   sectors;       // written 16 B sectors
-    logic [7:0]                  idle_cnt;
-    logic                        force_drain;
-    logic [WORDS_PER_LINE-1:0]   word_touched;
-  } wcb_entry_t;
-
-  wcb_entry_t      wcb_q      [WCB_DEPTH];
-  logic [DATA_W-1:0] wcb_data_q [WCB_DEPTH][WORDS_PER_LINE];
-  logic [BE_W-1:0]   wcb_strb_q [WCB_DEPTH][WORDS_PER_LINE];
-  logic [WCB_IDX_W-1:0] wcb_rr_q;
-
-  // Uncacheable / ordered single-beat store tracker
-  typedef enum logic [1:0] {
-    UC_ST_IDLE     = 2'd0,
-    UC_ST_SEND_AWW = 2'd1,
-    UC_ST_WAIT_B   = 2'd2,
-    UC_ST_RSP      = 2'd3
-  } uc_st_state_e;
-
-  uc_st_state_e        uc_st_state_q;
-  logic [ADDR_W-1:0]   uc_st_addr_q;
-  logic [2:0]          uc_st_size_q;
-  logic [BE_W-1:0]     uc_st_be_q;
-  logic [DATA_W-1:0]   uc_st_wdata_q;
-  logic [TID_W-1:0]    uc_st_tid_q;
-  logic                uc_st_err_q;
-
-  // Write interface to the bridge
-  logic                                     wr_req_valid, wr_req_ready;
-  logic [WR_ID_W-1:0]                       wr_req_id;
-  logic [WR_ID_W-1:0]                       wr_rd_id, wr_inval_id;
-  logic [WORD_OFF_W-1:0]                    wr_rd_beat;
-  logic [ADDR_W-1:0]                        wr_rd_addr, wr_inval_addr;
-  logic [DATA_W-1:0]                        wr_rd_data;
-  logic [BE_W-1:0]                          wr_rd_strb;
-  logic                                     wr_data_done, wr_cmpl, wr_cmpl_err;
-  logic [WR_ID_W-1:0]                       wr_data_done_id, wr_cmpl_id;
-  logic [WCB_DEPTH-1:0]                     wr_release;
-  logic [WCB_DEPTH-1:0][SUBLINES_PER_L-1:0] wr_sectors;
-  logic                                     uc_wr_credit;
-  logic                                     bridge_busy;
-
-  // ---------------------------------------------------------------------------
-  // 4. Response FIFOs
-  // ---------------------------------------------------------------------------
-  // 1-cycle cacheable load hit response metadata (rdata comes from BRAM hit_line_q)
-  logic             hit_rsp_valid_q;
-  logic [TID_W-1:0] hit_rsp_tid_q;
-
-  // Posted cacheable store response FIFO (returns TID immediately on WCB accept)
-  logic [ST_RSP_DEPTH-1:0][TID_W-1:0] st_rsp_fifo_q;
-  logic [ST_RSP_PTR_W-1:0] st_rsp_wptr_q;
-  logic [ST_RSP_PTR_W-1:0] st_rsp_rptr_q;
-  logic [ST_RSP_PTR_W:0]   st_rsp_cnt_q;
-
-  // Performance counters
-  logic [63:0] cnt_rd_hit_q;
-  logic [63:0] cnt_rd_miss_q;
-  logic [63:0] cnt_rd_merge_q;
-  logic [63:0] cnt_snoop_inval_q;
-  logic [63:0] cnt_mshr_poison_q;
-  logic [63:0] cnt_wcb_flush_q;
-
-  assign vl1d_rd_hit_o      = cnt_rd_hit_q;
-  assign vl1d_rd_miss_o     = cnt_rd_miss_q;
-  assign vl1d_rd_merge_o    = cnt_rd_merge_q;
-  assign vl1d_snoop_inval_o = cnt_snoop_inval_q;
-  assign vl1d_mshr_poison_o = cnt_mshr_poison_q;
-  assign vl1d_wcb_flush_o   = cnt_wcb_flush_q;
-
-  // ---------------------------------------------------------------------------
-  // 5. Combinational Request Decode, Tag Lookup & Hazard Checks
-  // ---------------------------------------------------------------------------
-  logic                   req_is_load;
-  logic                   req_is_store;
-  logic                   req_is_cacheable;
-  logic [ADDR_W-1:0]      req_addr;
-  logic [LINE_ADDR_W-1:0] req_line;
-  logic [SET_W-1:0]       req_set;
-  logic [TAG_W-1:0]       req_tag;
-  logic [WORD_OFF_W-1:0]  req_woff;
-  logic [TID_W-1:0]       req_tid;
-
-  assign req_is_load      = skid_valid && (skid_req.op == VLSU_MEM_OP_LOAD);
-  assign req_is_store     = skid_valid && (skid_req.op == VLSU_MEM_OP_STORE);
-  assign req_is_cacheable = skid_req.cacheable && skid_req.idempotent;
-  assign req_addr         = skid_req.addr[ADDR_W-1:0];
-  assign req_line         = req_addr[ADDR_W-1:BYTE_OFF_W];
-  assign req_set          = req_addr[BYTE_OFF_W +: SET_W];
-  assign req_tag          = req_addr[BYTE_OFF_W + SET_W +: TAG_W];
-  assign req_woff         = req_addr[WORD_BYTES_W +: WORD_OFF_W];
-  assign req_tid          = skid_req.tid[TID_W-1:0];
-
-  // Snoop address decomposition (sub-line offset bits intentionally ignored for 64 B invalidation)
-  logic [LINE_ADDR_W-1:0] snoop_line;
-  logic [SET_W-1:0]       snoop_set;
-  logic [TAG_W-1:0]       snoop_tag;
-  assign snoop_line = snoop_inval_addr_i[ADDR_W-1:BYTE_OFF_W];
-  assign snoop_set  = snoop_inval_addr_i[BYTE_OFF_W +: SET_W];
-  assign snoop_tag  = snoop_inval_addr_i[BYTE_OFF_W + SET_W +: TAG_W];
-
-  /* verilator lint_off UNUSEDSIGNAL */
-  logic unused_subline_bits;
-  assign unused_subline_bits = &{1'b0, snoop_inval_addr_i[BYTE_OFF_W-1:0],
-                                 host_st_addr_i[BYTE_OFF_W-1:0], skid_req.bufferable};
-  /* verilator lint_on UNUSEDSIGNAL */
-
-  // Per-way 1D distributed tag RAM (2 async read ports, 1 reset-free sync write port)
-  logic [TAG_W-1:0] req_way_tag   [VL1D_WAYS];
-  logic [TAG_W-1:0] snoop_way_tag [VL1D_WAYS];
-  for (genvar w = 0; w < VL1D_WAYS; w++) begin : gen_tag_way
-    (* ram_style = "distributed" *)
-    logic [TAG_W-1:0] tag_ram [0:NUM_SETS-1];
-    always_ff @(posedge clk_i) begin
-      if (vl1d_install_en && (vl1d_install_way == WAY_W'(w))) begin
-        tag_ram[vl1d_install_set] <= vl1d_install_tag;
-      end
-    end
-    assign req_way_tag[w]   = tag_ram[req_set];
-    assign snoop_way_tag[w] = tag_ram[snoop_set];
-  end
-
-  // vL1D tag lookup for incoming request
-  logic               vl1d_hit;
-  logic [WAY_W-1:0]   vl1d_hit_way;
-  always_comb begin
-    vl1d_hit     = 1'b0;
-    vl1d_hit_way = '0;
-    for (int unsigned w = 0; w < VL1D_WAYS; w++) begin
-      if (valid_q[req_set][w] && (req_way_tag[w] == req_tag)) begin
-        vl1d_hit     = 1'b1;
-        vl1d_hit_way = WAY_W'(w);
-      end
-    end
-  end
-
-  // vL1D tag lookup for scalar snoop invalidation
-  logic               snoop_vl1d_hit;
-  logic [WAY_W-1:0]   snoop_vl1d_way;
-  always_comb begin
-    snoop_vl1d_hit = 1'b0;
-    snoop_vl1d_way = '0;
-    for (int unsigned w = 0; w < VL1D_WAYS; w++) begin
-      if (valid_q[snoop_set][w] && (snoop_way_tag[w] == snoop_tag)) begin
-        snoop_vl1d_hit = 1'b1;
-        snoop_vl1d_way = WAY_W'(w);
-      end
-    end
-  end
-
-  // MSHR lookup for incoming load
-  logic                  mshr_has_free;
-  logic [MSHR_IDX_W-1:0] mshr_free_idx;
-  logic                  mshr_merge_hit;
-  logic [MSHR_IDX_W-1:0] mshr_merge_idx;
-  logic                  mshr_line_hazard; // poisoned or draining or uncached MSHR on same line
-  always_comb begin
-    mshr_has_free    = 1'b0;
-    mshr_free_idx    = '0;
-    mshr_merge_hit   = 1'b0;
-    mshr_merge_idx   = '0;
-    mshr_line_hazard = 1'b0;
-    for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin
-      if (mshr_q[m].state == MSHR_FREE) begin
-        if (!mshr_has_free) begin
-          mshr_has_free = 1'b1;
-          mshr_free_idx = MSHR_IDX_W'(m);
-        end
-      end else if (!mshr_q[m].is_uncached && (mshr_q[m].line_addr == req_line)) begin
-        if (((mshr_q[m].state == MSHR_SEND_REQ) || (mshr_q[m].state == MSHR_REFILL)) &&
-            !mshr_q[m].poisoned &&
-            !(snoop_inval_valid_i && (snoop_line == req_line))) begin
-          mshr_merge_hit = 1'b1;
-          mshr_merge_idx = MSHR_IDX_W'(m);
-        end else begin
-          mshr_line_hazard = 1'b1;
-        end
-      end
-    end
-  end
-
-  // WCB lookup for incoming load / store
-  logic                 wcb_has_free;
-  logic [WCB_IDX_W-1:0] wcb_free_idx;
-  logic                 wcb_open_hit;
-  logic [WCB_IDX_W-1:0] wcb_open_idx;
-  logic                 wcb_any_hit;      // any WCB entry before B completion matches req_line
-  logic                 wcb_draining_hit; // WCB_DRAIN_AWW or WCB_WAIT_B matches req_line
-  logic                 wcb_any_active;   // any WCB entry before B completion (for UC load ordering)
-  logic                 wcb_has_open;
-  logic [WCB_IDX_W-1:0] wcb_evict_idx;
-  always_comb begin
-    wcb_has_free     = 1'b0;
-    wcb_free_idx     = '0;
-    wcb_open_hit     = 1'b0;
-    wcb_open_idx     = '0;
-    wcb_any_hit      = 1'b0;
-    wcb_draining_hit = 1'b0;
-    wcb_any_active   = 1'b0;
-    wcb_has_open     = 1'b0;
-    wcb_evict_idx    = '0;
-    for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
-      automatic logic [WCB_IDX_W-1:0] idx = wcb_rr_q + WCB_IDX_W'(i);
-      if (wcb_q[idx].state == WCB_FREE) begin
-        if (!wcb_has_free) begin
-          wcb_has_free = 1'b1;
-          wcb_free_idx = idx;
-        end
-      end else begin
-        if (wcb_q[idx].state != WCB_RELEASE) begin
-          wcb_any_active = 1'b1;
-          if (wcb_q[idx].line_addr == req_line) begin
-            wcb_any_hit = 1'b1;
-            if (wcb_q[idx].state == WCB_OPEN) begin
-              wcb_open_hit = 1'b1;
-              wcb_open_idx = idx;
-            end else begin
-              wcb_draining_hit = 1'b1;
-            end
-          end
-        end
-        if (wcb_q[idx].state == WCB_OPEN && !wcb_has_open) begin
-          wcb_has_open  = 1'b1;
-          wcb_evict_idx = idx;
-        end
-      end
-    end
-  end
-
-  // Retired scalar store / AMO against vector data that has no write response yet
-  logic [WCB_DEPTH-1:0]   host_st_wcb_match;
-  logic [LINE_ADDR_W-1:0] host_st_line;
-  assign host_st_line = host_st_addr_i[ADDR_W-1:BYTE_OFF_W];
-  for (genvar i = 0; i < WCB_DEPTH; i++) begin : gen_host_st_match
-    assign host_st_wcb_match[i] = (wcb_q[i].state inside {WCB_OPEN, WCB_DRAIN_AWW, WCB_WAIT_B}) &&
-                                  (wcb_q[i].line_addr == host_st_line);
-  end
-  assign host_st_conflict_o = (|host_st_wcb_match) ||
-                              ((uc_st_state_q inside {UC_ST_SEND_AWW, UC_ST_WAIT_B}) &&
-                               (uc_st_addr_q[ADDR_W-1:BYTE_OFF_W] == host_st_line));
-
-  // Same-line UC store hazard check
-  logic uc_st_line_hit;
-  logic uc_st_busy;
-  assign uc_st_busy     = (uc_st_state_q != UC_ST_IDLE);
-  assign uc_st_line_hit = ((uc_st_state_q == UC_ST_SEND_AWW) || (uc_st_state_q == UC_ST_WAIT_B)) &&
-                          (uc_st_addr_q[ADDR_W-1:BYTE_OFF_W] == req_line);
-
-  // Same-cycle snoop collision with incoming request
-  logic snoop_req_same_line;
-  assign snoop_req_same_line = snoop_inval_valid_i && (snoop_line == req_line);
-
-  // Response channel readiness & acceptance decisions
-  logic st_rsp_full;
-  assign st_rsp_full = (st_rsp_cnt_q == (ST_RSP_PTR_W+1)'(ST_RSP_DEPTH));
-
-  // The hit register is free, or its response leaves this cycle. Lookup and acceptance stay in
-  // one cycle, so back-to-back hits open no window in which a snoop or store could be missed.
-  logic hit_slot_ready;
-
-  logic load_hit_fire;
-  logic load_merge_fire;
-  logic load_miss_fire;
-  logic load_uc_fire;
-  logic store_wcb_fire;
-  logic store_uc_fire;
-
-  always_comb begin
-    skid_ready = 1'b0;
-    load_hit_fire   = 1'b0;
-    load_merge_fire = 1'b0;
-    load_miss_fire  = 1'b0;
-    load_uc_fire    = 1'b0;
-    store_wcb_fire  = 1'b0;
-    store_uc_fire   = 1'b0;
-
-    if (req_is_load) begin
-      if (req_is_cacheable) begin
-        // Block on WCB/UC-store RAW hazard, same-cycle snoop on same line, or poisoned/draining MSHR
-        if (!wcb_any_hit && !uc_st_line_hit && !snoop_req_same_line && !mshr_line_hazard) begin
-          if (vl1d_hit) begin
-            // 1-cycle cache hit (only stall if the previous hit response cannot leave this cycle)
-            if (hit_slot_ready) begin
-              skid_ready = 1'b1;
-              load_hit_fire   = 1'b1;
-            end
-          end else if (mshr_merge_hit) begin
-            skid_ready = 1'b1;
-            load_merge_fire = 1'b1;
-          end else if (mshr_has_free) begin
-            skid_ready = 1'b1;
-            load_miss_fire  = 1'b1;
-          end
-        end
-      end else begin
-        // Uncacheable / ordered load bypass: drain prior writes first, then allocate dedicated MSHR
-        if (!wcb_any_active && !uc_st_busy && mshr_has_free) begin
-          skid_ready = 1'b1;
-          load_uc_fire    = 1'b1;
-        end
-      end
-    end else if (req_is_store) begin
-      if (req_is_cacheable) begin
-        // Cacheable store into WCB (stall if same line currently draining, UC store on same line, or WCB/rsp full)
-        if (!wcb_draining_hit && !uc_st_line_hit && !st_rsp_full && (wcb_open_hit || wcb_has_free)) begin
-          skid_ready = 1'b1;
-          store_wcb_fire  = 1'b1;
-        end
-      end else begin
-        // Uncacheable / ordered store bypass: drain matching WCB line first, ensure the bridge can take its side effects
-        if (!wcb_any_hit && !uc_st_busy && uc_wr_credit) begin
-          skid_ready = 1'b1;
-          store_uc_fire   = 1'b1;
-        end
-      end
-    end
-  end
-
-  // ---------------------------------------------------------------------------
-  // 6. Response Channel Arbitration (mem_rsp_o)
-  //    Priority: uc_st_rsp > mshr_drain_rsp > st_rsp_fifo > hit_rsp_valid_q
-  // ---------------------------------------------------------------------------
-  logic                  mshr_drain_found;
-  logic [MSHR_IDX_W-1:0] mshr_drain_idx;
-  logic                  mshr_waiter_found;
-  logic [TID_W-1:0]      mshr_waiter_tid;
-
-  always_comb begin
-    mshr_drain_found  = 1'b0;
-    mshr_drain_idx    = '0;
-    mshr_waiter_found = 1'b0;
-    mshr_waiter_tid   = '0;
-    for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin
-      if (!mshr_drain_found && (mshr_q[m].state == MSHR_DRAIN_RSP)) begin
-        mshr_drain_found = 1'b1;
-        mshr_drain_idx   = MSHR_IDX_W'(m);
-      end
-    end
-    if (mshr_drain_found) begin
-      for (int unsigned t = 0; t < MAX_TIDS; t++) begin
-        if (!mshr_waiter_found && mshr_q[mshr_drain_idx].waiter_mask[t]) begin
-          mshr_waiter_found = 1'b1;
-          mshr_waiter_tid   = TID_W'(t);
-        end
-      end
-    end
-  end
-
-  logic st_rsp_nonempty;
-  assign st_rsp_nonempty = (st_rsp_cnt_q != '0);
-
-  logic rsp_sel_uc_st;
-  logic rsp_sel_mshr;
-  logic rsp_sel_st_fifo;
-  logic rsp_sel_hit;
-
-  assign rsp_sel_uc_st   = (uc_st_state_q == UC_ST_RSP);
-  assign rsp_sel_mshr    = !rsp_sel_uc_st && mshr_drain_found && mshr_waiter_found;
-  assign rsp_sel_st_fifo = !rsp_sel_uc_st && !rsp_sel_mshr && st_rsp_nonempty;
-  assign rsp_sel_hit     = !rsp_sel_uc_st && !rsp_sel_mshr && !rsp_sel_st_fifo && hit_rsp_valid_q;
-
-  assign mem_rsp_valid_o = rsp_sel_uc_st || rsp_sel_mshr || rsp_sel_st_fifo || rsp_sel_hit;
-
-  always_comb begin
-    automatic logic [WORD_OFF_W-1:0] woff_sel = '0;
-    mem_rsp_o = '0;
-    if (rsp_sel_uc_st) begin
-      mem_rsp_o.tid     = VLSU_TID_W'(uc_st_tid_q);
-      mem_rsp_o.rdata   = '0;
-      mem_rsp_o.error   = uc_st_err_q;
-      mem_rsp_o.aborted = 1'b0;
-    end else if (rsp_sel_mshr) begin
-      woff_sel          = mshr_q[mshr_drain_idx].is_uncached ? '0 : tid_woff_q[mshr_waiter_tid];
-      mem_rsp_o.tid     = VLSU_TID_W'(mshr_waiter_tid);
-      mem_rsp_o.rdata   = VLSU_DATA_W'(mshr_data_q[mshr_drain_idx][woff_sel]);
-      mem_rsp_o.error   = mshr_q[mshr_drain_idx].err_mask[woff_sel];
-      mem_rsp_o.aborted = 1'b0;
-    end else if (rsp_sel_st_fifo) begin
-      mem_rsp_o.tid     = VLSU_TID_W'(st_rsp_fifo_q[st_rsp_rptr_q]);
-      mem_rsp_o.rdata   = '0;
-      mem_rsp_o.error   = 1'b0;
-      mem_rsp_o.aborted = 1'b0;
-    end else if (rsp_sel_hit) begin
-      mem_rsp_o.tid     = VLSU_TID_W'(hit_rsp_tid_q);
-      mem_rsp_o.rdata   = VLSU_DATA_W'(hit_line_q[hit_woff_q * DATA_W +: DATA_W]);
-      mem_rsp_o.error   = 1'b0;
-      mem_rsp_o.aborted = 1'b0;
-    end
-  end
-
-  logic mem_rsp_hs;
-  assign mem_rsp_hs     = mem_rsp_valid_o && mem_rsp_ready_i;
-  assign hit_slot_ready = !hit_rsp_valid_q || (rsp_sel_hit && mem_rsp_ready_i);
-
-`ifndef SYNTHESIS
-  // A hit that lost arbitration (or met a stalled consumer) keeps its TID, word and BRAM line
-  a_hit_rsp_hold : assert property (@(posedge clk_i) disable iff (!rst_ni)
-      (hit_rsp_valid_q && !(rsp_sel_hit && mem_rsp_ready_i)) |=>
-      (hit_rsp_valid_q && $stable(hit_rsp_tid_q) && $stable(hit_woff_q) && $stable(hit_line_q)))
-  else $error("[vl1d_hit] pending hit response overwritten");
-  // No lookup may hit on a line that is being invalidated in the same cycle
-  a_hit_no_snoop : assert property (@(posedge clk_i) disable iff (!rst_ni)
-      load_hit_fire |-> !(snoop_inval_valid_i && (snoop_line == req_line)))
-  else $error("[vl1d_hit] hit accepted during a snoop of the same line");
-`endif
-
-  // ---------------------------------------------------------------------------
-  // 7. Memory Requests and the Protocol Bridge
-  // ---------------------------------------------------------------------------
-  assign rd_req_addr = mshr_q[rd_idx_q].is_uncached ? mshr_q[rd_idx_q].exact_addr
-                                                    : {mshr_q[rd_idx_q].line_addr, {BYTE_OFF_W{1'b0}}};
-
-  // Writes: offer the uncached store first, then the next WCB entry. The bridge reads the accepted one by its ID.
-  assign wr_req_valid = (uc_st_state_q == UC_ST_SEND_AWW) || wcb_drain_cand_valid;
-  assign wr_req_id    = (uc_st_state_q == UC_ST_SEND_AWW) ? UC_WR_ID : WR_ID_W'(wcb_drain_cand_idx);
-
-  assign wr_rd_addr    = (wr_rd_id == UC_WR_ID) ? uc_st_addr_q
-                       : {wcb_q[wr_rd_id[WCB_IDX_W-1:0]].line_addr, {BYTE_OFF_W{1'b0}}};
-  assign wr_rd_data    = (wr_rd_id == UC_WR_ID) ? uc_st_wdata_q : wcb_data_q[wr_rd_id[WCB_IDX_W-1:0]][wr_rd_beat];
-  assign wr_rd_strb    = (wr_rd_id == UC_WR_ID) ? uc_st_be_q    : wcb_strb_q[wr_rd_id[WCB_IDX_W-1:0]][wr_rd_beat];
-  assign wr_inval_addr = (wr_inval_id == UC_WR_ID) ? uc_st_addr_q
-                       : {wcb_q[wr_inval_id[WCB_IDX_W-1:0]].line_addr, {BYTE_OFF_W{1'b0}}};
-  for (genvar i = 0; i < WCB_DEPTH; i++) begin : gen_wr_sectors
-    assign wr_sectors[i] = wcb_q[i].sectors;
-  end
+  vl1d_wcb_core #(
+      .VL1D_SIZE_BYTES    (VL1D_SIZE_BYTES),
+      .VL1D_WAYS          (VL1D_WAYS),
+      .VL1D_LINE_BYTES    (VL1D_LINE_BYTES),
+      .SECTOR_BYTES       (SECTOR_BYTES),
+      .MSHR_DEPTH         (MSHR_DEPTH),
+      .WCB_DEPTH          (WCB_DEPTH),
+      .WCB_IDLE_FLUSH_CYC (WCB_IDLE_FLUSH_CYC),
+      .WCB_FULL_FLUSH_CYC (WCB_FULL_FLUSH_CYC),
+      .ADDR_W             (ADDR_W),
+      .DATA_W             (DATA_W),
+      .TID_W              (TID_W),
+      .REQ_SKID           (REQ_SKID),
+      .mem_req_t          (mem_req_t),
+      .mem_rsp_t          (mem_rsp_t)
+  ) i_core (
+      .clk_i,
+      .rst_ni,
+      .mem_req_valid_i,
+      .mem_req_ready_o,
+      .mem_req_i,
+      .mem_rsp_valid_o,
+      .mem_rsp_ready_i,
+      .mem_rsp_o,
+      .rd_req_valid_o      (rd_req_valid),
+      .rd_req_ready_i      (rd_req_ready),
+      .rd_req_id_o         (rd_req_id),
+      .rd_req_addr_o       (rd_req_addr),
+      .rd_req_uncached_o   (rd_req_uncached),
+      .rd_req_size_o       (rd_req_size),
+      .rd_rsp_valid_i      (rd_rsp_valid),
+      .rd_rsp_id_i         (rd_rsp_id),
+      .rd_rsp_beat_i       (rd_rsp_beat),
+      .rd_rsp_data_i       (rd_rsp_data),
+      .rd_rsp_err_i        (rd_rsp_err),
+      .rd_rsp_last_i       (rd_rsp_last),
+      .wr_req_valid_o      (wr_req_valid),
+      .wr_req_ready_i      (wr_req_ready),
+      .wr_req_id_o         (wr_req_id),
+      .wr_rd_id_i          (wr_rd_id),
+      .wr_rd_beat_i        (wr_rd_beat),
+      .wr_rd_addr_o        (wr_rd_addr),
+      .wr_rd_size_o        (wr_rd_size),
+      .wr_rd_data_o        (wr_rd_data),
+      .wr_rd_strb_o        (wr_rd_strb),
+      .wr_data_done_i      (wr_data_done),
+      .wr_data_done_id_i   (wr_data_done_id),
+      .wr_cmpl_i           (wr_cmpl),
+      .wr_cmpl_id_i        (wr_cmpl_id),
+      .wr_cmpl_err_i       (wr_cmpl_err),
+      .wr_release_i        (wr_release),
+      .wr_sectors_o        (wr_sectors),
+      .wr_inval_id_i       (wr_inval_id),
+      .wr_inval_addr_o     (wr_inval_addr),
+      .uc_wr_credit_i      (uc_wr_credit),
+      .snoop_inval_valid_i,
+      .snoop_inval_addr_i,
+      .drain_i             (host_drain_wcb_i),
+      .ext_st_valid_i      (host_st_valid_i),
+      .ext_st_addr_i       (host_st_addr_i),
+      .ext_st_conflict_o   (host_st_conflict_o),
+      .busy_o              (core_busy),
+      .cnt_rd_hit_o        (vl1d_rd_hit_o),
+      .cnt_rd_miss_o       (vl1d_rd_miss_o),
+      .cnt_rd_merge_o      (vl1d_rd_merge_o),
+      .cnt_snoop_inval_o   (vl1d_snoop_inval_o),
+      .cnt_no_install_o    (vl1d_mshr_poison_o),
+      .cnt_wcb_flush_o     (vl1d_wcb_flush_o)
+  );
 
   vl1d_axi4_bridge #(
       .LINE_BYTES        (VL1D_LINE_BYTES),
+      .HOST_LINE_BYTES   (SECTOR_BYTES),
       .MSHR_DEPTH        (MSHR_DEPTH),
       .WCB_DEPTH         (WCB_DEPTH),
       .ADDR_W            (ADDR_W),
@@ -753,12 +234,12 @@ module vlsu_vl1d_axi_adapter
   ) i_bridge (
       .clk_i,
       .rst_ni,
-      .rd_req_valid_i    (rd_active_q),
+      .rd_req_valid_i    (rd_req_valid),
       .rd_req_ready_o    (rd_req_ready),
-      .rd_req_id_i       (rd_idx_q),
+      .rd_req_id_i       (rd_req_id),
       .rd_req_addr_i     (rd_req_addr),
-      .rd_req_uncached_i (mshr_q[rd_idx_q].is_uncached),
-      .rd_req_size_i     (mshr_q[rd_idx_q].exact_size),
+      .rd_req_uncached_i (rd_req_uncached),
+      .rd_req_size_i     (rd_req_size),
       .rd_rsp_valid_o    (rd_rsp_valid),
       .rd_rsp_id_o       (rd_rsp_id),
       .rd_rsp_beat_o     (rd_rsp_beat),
@@ -771,7 +252,7 @@ module vlsu_vl1d_axi_adapter
       .wr_rd_id_o        (wr_rd_id),
       .wr_rd_beat_o      (wr_rd_beat),
       .wr_rd_addr_i      (wr_rd_addr),
-      .wr_rd_size_i      (uc_st_size_q),
+      .wr_rd_size_i      (wr_rd_size),
       .wr_rd_data_i      (wr_rd_data),
       .wr_rd_strb_i      (wr_rd_strb),
       .wr_data_done_o    (wr_data_done),
@@ -822,442 +303,5 @@ module vlsu_vl1d_axi_adapter
       .host_inval_rsp_valid_i,
       .cnt_host_inval_o  (vl1d_host_inval_o)
   );
-
-  // Busy / ordering status output (high until all WCB, AXI writes, and enabled host invals complete)
-  logic any_wcb_nonfree;
-  always_comb begin
-    any_wcb_nonfree = 1'b0;
-    for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
-      if (wcb_q[i].state != WCB_FREE) any_wcb_nonfree = 1'b1;
-    end
-  end
-  assign vl1d_st_busy_o = any_wcb_nonfree
-                       || (uc_st_state_q != UC_ST_IDLE)
-                       || bridge_busy;
-
-  // Next WCB entry eligible to start draining to AXI AW/W
-  logic                 wcb_drain_cand_valid;
-  logic [WCB_IDX_W-1:0] wcb_drain_cand_idx;
-  always_comb begin
-    wcb_drain_cand_valid = 1'b0;
-    wcb_drain_cand_idx   = '0;
-    for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
-      automatic logic [WCB_IDX_W-1:0] idx = wcb_rr_q + WCB_IDX_W'(i);
-      automatic logic full_line  = &wcb_q[idx].word_touched;
-      // Two thresholds: a partial line may wait long for the rest of its bytes (e.g. the next misaligned
-      // store, still waiting for its load data), but not while it keeps a new line from being opened.
-      automatic logic idle_hit   = (wcb_q[idx].idle_cnt >= 8'(WCB_IDLE_FLUSH_CYC)) ||
-                                   (!wcb_has_free && (wcb_q[idx].idle_cnt >= 8'(WCB_FULL_FLUSH_CYC)));
-      if (!wcb_drain_cand_valid && (wcb_q[idx].state == WCB_OPEN) &&
-          (wcb_q[idx].force_drain || full_line || idle_hit || host_drain_wcb_i)) begin
-        wcb_drain_cand_valid = 1'b1;
-        wcb_drain_cand_idx   = idx;
-      end
-    end
-  end
-
-  // Next MSHR waiting to send its read request
-  logic                  rd_cand_valid;
-  logic [MSHR_IDX_W-1:0] rd_cand_idx;
-  always_comb begin
-    rd_cand_valid = 1'b0;
-    rd_cand_idx   = '0;
-    for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin
-      if (!rd_cand_valid && (mshr_q[m].state == MSHR_SEND_REQ)) begin
-        rd_cand_valid = 1'b1;
-        rd_cand_idx   = MSHR_IDX_W'(m);
-      end
-    end
-  end
-
-  // ---------------------------------------------------------------------------
-  // 7A. Tree-PLRU Replacement State (VL1D_WAYS - 1 bits per set)
-  //     Heap order: node 0 is the root and node n has the children 2n+1 and 2n+2, so level l starts
-  //     at node 2^l - 1. A node bit names the half to replace next (0 = lower ways, 1 = upper ways).
-  // ---------------------------------------------------------------------------
-  logic [SET_W-1:0] refill_set;
-  logic [WAY_W-1:0] plru_way; // way the tree gives up in refill_set
-  assign refill_set = mshr_q[rd_rsp_id].line_addr[SET_W-1:0];
-
-  if (VL1D_WAYS > 1) begin : gen_plru
-    localparam int unsigned NODES = VL1D_WAYS - 1;
-
-    logic [NUM_SETS-1:0][NODES-1:0] plru_q;
-    logic [NODES-1:0]               hit_node, hit_dir, refill_node, refill_dir;
-
-    // The nodes on the path to a way ...
-    function automatic logic [NODES-1:0] path_nodes(input logic [WAY_W-1:0] way);
-      for (int unsigned l = 0; l < WAY_W; l++) begin
-        for (int unsigned n = 0; n < (1 << l); n++) begin
-          path_nodes[(1 << l) - 1 + n] = ((32'(way) >> (WAY_W - l)) == n);
-        end
-      end
-    endfunction
-
-    // ... and the direction that points each of them away from it
-    function automatic logic [NODES-1:0] path_dirs(input logic [WAY_W-1:0] way);
-      for (int unsigned l = 0; l < WAY_W; l++) begin
-        for (int unsigned n = 0; n < (1 << l); n++) begin
-          path_dirs[(1 << l) - 1 + n] = !way[WAY_W-1-l];
-        end
-      end
-    endfunction
-
-    // Follow the node bits from the root down to a way
-    function automatic logic [WAY_W-1:0] tree_way(input logic [NODES-1:0] tree);
-      tree_way = '0;
-      for (int unsigned l = 0; l < WAY_W; l++) begin
-        for (int unsigned n = 0; n < (1 << l); n++) begin
-          if ((32'(tree_way) >> (WAY_W - l)) == n) tree_way[WAY_W-1-l] = tree[(1 << l) - 1 + n];
-        end
-      end
-    endfunction
-
-    assign plru_way    = tree_way(plru_q[refill_set]);
-    assign hit_node    = path_nodes(vl1d_hit_way);
-    assign hit_dir     = path_dirs(vl1d_hit_way);
-    assign refill_node = path_nodes(vl1d_install_way);
-    assign refill_dir  = path_dirs(vl1d_install_way);
-
-    // A hit and a refill can touch the same set in the same cycle. Every node is written on its own,
-    // so both updates survive: the result is that of the hit followed by the refill.
-    always_ff @(posedge clk_i) begin
-      if (!rst_ni) begin
-        plru_q <= '0;
-      end else begin
-        for (int unsigned n = 0; n < NODES; n++) begin
-          if (load_hit_fire && hit_node[n])      plru_q[req_set][n]          <= hit_dir[n];
-          if (vl1d_install_en && refill_node[n]) plru_q[vl1d_install_set][n] <= refill_dir[n];
-        end
-      end
-    end
-  end else begin : gen_no_plru
-    assign plru_way = '0;
-  end
-
-  // ---------------------------------------------------------------------------
-  // 7B. Combinational vL1D Refill Install Decode + Dedicated SDP BRAM Process
-  // ---------------------------------------------------------------------------
-  always_comb begin
-    automatic logic [MSHR_IDX_W-1:0]     rid            = rd_rsp_id;
-    automatic logic [WORDS_PER_LINE-1:0] nxt_err        = mshr_q[rid].err_mask |
-                                                          (rd_rsp_err ? (WORDS_PER_LINE'(1) << rd_rsp_beat) : '0);
-    automatic logic                      same_cyc_snoop = snoop_inval_valid_i && (snoop_line == mshr_q[rid].line_addr);
-    automatic logic                      same_cyc_store = (store_wcb_fire || store_uc_fire) && (req_line == mshr_q[rid].line_addr);
-    automatic logic                      eff_poisoned   = mshr_q[rid].poisoned || same_cyc_snoop || same_cyc_store;
-    automatic logic                      any_beat_err   = (nxt_err != '0);
-    automatic logic                      has_inv        = 1'b0;
-    automatic logic [WAY_W-1:0]          tgt_way        = '0;
-
-    vl1d_install_en   = 1'b0;
-    vl1d_install_set  = refill_set;
-    vl1d_install_way  = '0;
-    vl1d_install_tag  = mshr_q[rid].line_addr[SET_W +: TAG_W];
-    vl1d_install_line = '0;
-
-    for (int unsigned k = 0; k < WORDS_PER_LINE; k++) begin
-      vl1d_install_line[k * DATA_W +: DATA_W] =
-          (WORD_OFF_W'(k) == rd_rsp_beat) ? rd_rsp_data : mshr_data_q[rid][k];
-    end
-
-    // Victim: the lowest invalid way (reset, snooped or stored-to line), else the tree-PLRU way
-    for (int unsigned w = 0; w < VL1D_WAYS; w++) begin
-      if (!has_inv && !valid_q[refill_set][w]) begin
-        has_inv = 1'b1;
-        tgt_way = WAY_W'(w);
-      end
-    end
-    vl1d_install_way = has_inv ? tgt_way : plru_way;
-
-    if (rd_rsp_valid && rd_rsp_last &&
-        !mshr_q[rid].is_uncached && !eff_poisoned && !any_beat_err) begin
-      vl1d_install_en = 1'b1;
-    end
-  end
-
-  // {set, way}, or the set alone when the cache is direct-mapped
-  logic [DATA_ADDR_W-1:0] data_raddr, data_waddr;
-  if (VL1D_WAYS > 1) begin : gen_data_addr
-    assign data_raddr = {req_set, vl1d_hit_way};
-    assign data_waddr = {vl1d_install_set, vl1d_install_way};
-  end else begin : gen_data_addr_direct
-    assign data_raddr = req_set;
-    assign data_waddr = vl1d_install_set;
-  end
-
-  // Reset-free Simple Dual-Port BRAM (READ_FIRST preserves exact Verilog NBA semantics)
-  always_ff @(posedge clk_i) begin
-    if (load_hit_fire) begin
-      hit_line_q <= data_ram[data_raddr];
-    end
-    if (vl1d_install_en) begin
-      data_ram[data_waddr] <= vl1d_install_line;
-    end
-  end
-
-  // Synchronous-reset vL1D valid array (eliminates Vivado REQP-1839/1840
-  // async-control DRC warnings on RAMB36E1 address/enable pins)
-  always_ff @(posedge clk_i) begin
-    if (!rst_ni) begin
-      valid_q <= '0;
-    end else begin
-      if ((store_wcb_fire || store_uc_fire) && vl1d_hit) begin
-        valid_q[req_set][vl1d_hit_way] <= 1'b0;
-      end
-      if (snoop_inval_valid_i && snoop_vl1d_hit) begin
-        valid_q[snoop_set][snoop_vl1d_way] <= 1'b0;
-      end
-      if (vl1d_install_en) begin
-        valid_q[vl1d_install_set][vl1d_install_way] <= 1'b1;
-      end
-    end
-  end
-
-  // ---------------------------------------------------------------------------
-  // 8. Main Sequential State Updates (synchronous reset for Vivado BRAM DRC cleanliness)
-  // ---------------------------------------------------------------------------
-  always_ff @(posedge clk_i) begin
-    if (!rst_ni) begin
-      for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin
-        mshr_q[m] <= '0;
-      end
-      tid_woff_q           <= '0;
-      rd_active_q          <= 1'b0;
-      rd_idx_q             <= '0;
-      for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
-        wcb_q[i] <= '0;
-      end
-      wcb_rr_q             <= '0;
-      uc_st_state_q        <= UC_ST_IDLE;
-      uc_st_addr_q         <= '0;
-      uc_st_size_q         <= '0;
-      uc_st_be_q           <= '0;
-      uc_st_wdata_q        <= '0;
-      uc_st_tid_q          <= '0;
-      uc_st_err_q          <= 1'b0;
-      hit_rsp_valid_q      <= 1'b0;
-      hit_rsp_tid_q        <= '0;
-      hit_woff_q           <= '0;
-      st_rsp_wptr_q        <= '0;
-      st_rsp_rptr_q        <= '0;
-      st_rsp_cnt_q         <= '0;
-      st_rsp_fifo_q        <= '0;
-      cnt_rd_hit_q         <= 64'd0;
-      cnt_rd_miss_q        <= 64'd0;
-      cnt_rd_merge_q       <= 64'd0;
-      cnt_snoop_inval_q    <= 64'd0;
-      cnt_mshr_poison_q    <= 64'd0;
-      cnt_wcb_flush_q      <= 64'd0;
-    end else begin
-      automatic logic st_rsp_push = store_wcb_fire;
-      automatic logic st_rsp_pop  = rsp_sel_st_fifo && mem_rsp_hs;
-
-      // -----------------------------------------------------------------------
-      // A. Response consumption on mem_rsp_o
-      // -----------------------------------------------------------------------
-      if (mem_rsp_hs) begin
-        if (rsp_sel_hit) begin
-          hit_rsp_valid_q <= 1'b0;
-        end else if (rsp_sel_uc_st) begin
-          uc_st_state_q <= UC_ST_IDLE;
-        end else if (rsp_sel_mshr) begin
-          automatic logic [MAX_TIDS-1:0] rem_mask =
-              mshr_q[mshr_drain_idx].waiter_mask & ~(MAX_TIDS'(1) << mshr_waiter_tid);
-          mshr_q[mshr_drain_idx].waiter_mask <= rem_mask;
-          if (rem_mask == '0) begin
-            mshr_q[mshr_drain_idx].state       <= MSHR_FREE;
-            mshr_q[mshr_drain_idx].poisoned    <= 1'b0;
-            mshr_q[mshr_drain_idx].is_uncached <= 1'b0;
-          end
-        end
-      end
-
-      // Posted store response FIFO update
-      if (st_rsp_push) begin
-        st_rsp_fifo_q[st_rsp_wptr_q] <= req_tid;
-        st_rsp_wptr_q                <= st_rsp_wptr_q + ST_RSP_PTR_W'(1);
-      end
-      if (st_rsp_pop) begin
-        st_rsp_rptr_q <= st_rsp_rptr_q + ST_RSP_PTR_W'(1);
-      end
-      unique case ({st_rsp_push, st_rsp_pop})
-        2'b10:   st_rsp_cnt_q <= st_rsp_cnt_q + (ST_RSP_PTR_W+1)'(1);
-        2'b01:   st_rsp_cnt_q <= st_rsp_cnt_q - (ST_RSP_PTR_W+1)'(1);
-        default: ;
-      endcase
-
-      // -----------------------------------------------------------------------
-      // B. Incoming VLSU Load / Store Acceptance
-      // -----------------------------------------------------------------------
-      if (load_hit_fire) begin
-        hit_rsp_valid_q   <= 1'b1;
-        hit_rsp_tid_q     <= req_tid;
-        hit_woff_q        <= req_woff;
-        cnt_rd_hit_q      <= cnt_rd_hit_q + 64'd1;
-      end else if (load_merge_fire) begin
-        mshr_q[mshr_merge_idx].waiter_mask[req_tid] <= 1'b1;
-        tid_woff_q[req_tid]                         <= req_woff;
-        cnt_rd_merge_q                              <= cnt_rd_merge_q + 64'd1;
-      end else if (load_miss_fire || load_uc_fire) begin
-        mshr_q[mshr_free_idx].state       <= MSHR_SEND_REQ;
-        mshr_q[mshr_free_idx].is_uncached <= load_uc_fire;
-        mshr_q[mshr_free_idx].poisoned    <= 1'b0;
-        mshr_q[mshr_free_idx].line_addr   <= req_line;
-        mshr_q[mshr_free_idx].exact_addr  <= req_addr;
-        mshr_q[mshr_free_idx].exact_size  <= skid_req.size;
-        mshr_q[mshr_free_idx].err_mask    <= '0;
-        mshr_q[mshr_free_idx].waiter_mask <= (MAX_TIDS'(1) << req_tid);
-        tid_woff_q[req_tid]               <= req_woff;
-        cnt_rd_miss_q                     <= cnt_rd_miss_q + 64'd1;
-      end
-
-      // Trigger immediate WCB drain if a load stalls on a WCB RAW hazard
-      if (req_is_load && wcb_any_hit && wcb_open_hit) begin
-        wcb_q[wcb_open_idx].force_drain <= 1'b1;
-      end
-      if (req_is_load && !req_is_cacheable && wcb_any_active) begin
-        for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
-          if (wcb_q[i].state == WCB_OPEN) wcb_q[i].force_drain <= 1'b1;
-        end
-      end
-
-      // A retired scalar store / AMO waits for this line: write it out now
-      for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
-        if (host_st_valid_i && host_st_wcb_match[i]) wcb_q[i].force_drain <= 1'b1;
-      end
-
-      // Store acceptance: poison matching in-flight MSHR (vL1D self-inval in sync-reset block)
-      if (store_wcb_fire || store_uc_fire) begin
-        for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin
-          if (((mshr_q[m].state == MSHR_SEND_REQ) || (mshr_q[m].state == MSHR_REFILL)) &&
-              !mshr_q[m].is_uncached && (mshr_q[m].line_addr == req_line) && !mshr_q[m].poisoned) begin
-            mshr_q[m].poisoned <= 1'b1;
-            cnt_mshr_poison_q  <= cnt_mshr_poison_q + 64'd1;
-          end
-        end
-      end
-
-      // Cacheable store WCB write / allocate
-      if (store_wcb_fire) begin
-        automatic logic [WCB_IDX_W-1:0] widx = wcb_open_hit ? wcb_open_idx : wcb_free_idx;
-        if (!wcb_open_hit) begin
-          wcb_q[widx].state         <= WCB_OPEN;
-          wcb_q[widx].line_addr     <= req_line;
-          wcb_q[widx].sectors <= (SUBLINES_PER_L'(1) << req_woff[WORD_OFF_W-1:1]);
-          wcb_q[widx].idle_cnt      <= 8'd0;
-          wcb_q[widx].force_drain   <= 1'b0;
-          wcb_q[widx].word_touched  <= (&skid_req.be[BE_W-1:0])
-                                       ? (WORDS_PER_LINE'(1) << req_woff) : '0;
-          for (int unsigned k = 0; k < WORDS_PER_LINE; k++) begin
-            wcb_data_q[widx][k] <= '0;
-            wcb_strb_q[widx][k] <= '0;
-          end
-          wcb_data_q[widx][req_woff] <= skid_req.wdata[DATA_W-1:0];
-          wcb_strb_q[widx][req_woff] <= skid_req.be[BE_W-1:0];
-        end else begin
-          wcb_q[widx].sectors[req_woff[WORD_OFF_W-1:1]] <= 1'b1;
-          wcb_q[widx].idle_cnt                                <= 8'd0;
-          wcb_q[widx].word_touched[req_woff]                  <=
-              &(wcb_strb_q[widx][req_woff] | skid_req.be[BE_W-1:0]);
-          for (int unsigned b = 0; b < BE_W; b++) begin
-            if (skid_req.be[b]) begin
-              wcb_data_q[widx][req_woff][b*8 +: 8] <= skid_req.wdata[b*8 +: 8];
-              wcb_strb_q[widx][req_woff][b]        <= 1'b1;
-            end
-          end
-        end
-      end else if (req_is_store && req_is_cacheable && !wcb_open_hit && !wcb_has_free && wcb_has_open) begin
-        // WCB full on new line -> force drain oldest open entry
-        wcb_q[wcb_evict_idx].force_drain <= 1'b1;
-      end else if (req_is_store && !req_is_cacheable && wcb_open_hit) begin
-        // UC store hits open WCB line -> force drain it first
-        wcb_q[wcb_open_idx].force_drain <= 1'b1;
-      end
-
-      // Uncacheable store acceptance
-      if (store_uc_fire) begin
-        uc_st_state_q <= UC_ST_SEND_AWW;
-        uc_st_addr_q  <= req_addr;
-        uc_st_size_q  <= skid_req.size;
-        uc_st_be_q    <= skid_req.be[BE_W-1:0];
-        uc_st_wdata_q <= skid_req.wdata[DATA_W-1:0];
-        uc_st_tid_q   <= req_tid;
-        uc_st_err_q   <= 1'b0;
-      end
-
-      // Increment idle counters on open WCB entries not written this cycle
-      for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
-        if (wcb_q[i].state == WCB_OPEN) begin
-          if (!(store_wcb_fire && ((wcb_open_hit && (WCB_IDX_W'(i) == wcb_open_idx)) ||
-                                   (!wcb_open_hit && (WCB_IDX_W'(i) == wcb_free_idx))))) begin
-            if (wcb_q[i].idle_cnt < 8'hFF) begin
-              wcb_q[i].idle_cnt <= wcb_q[i].idle_cnt + 8'd1;
-            end
-          end
-        end
-      end
-
-      // -----------------------------------------------------------------------
-      // C. Scalar Snoop Invalidation (Non-Stalling: Poisons MSHR; vL1D clear in sync-reset block)
-      // -----------------------------------------------------------------------
-      if (snoop_inval_valid_i) begin
-        if (snoop_vl1d_hit) begin
-          cnt_snoop_inval_q <= cnt_snoop_inval_q + 64'd1;
-        end
-        for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin
-          if (((mshr_q[m].state == MSHR_SEND_REQ) || (mshr_q[m].state == MSHR_REFILL)) &&
-              !mshr_q[m].is_uncached && (mshr_q[m].line_addr == snoop_line) && !mshr_q[m].poisoned) begin
-            mshr_q[m].poisoned <= 1'b1;
-            cnt_mshr_poison_q  <= cnt_mshr_poison_q + 64'd1;
-          end
-        end
-      end
-
-      // -----------------------------------------------------------------------
-      // D. Read Request Handshake & Refill Beat Collection (install: section 7B)
-      // -----------------------------------------------------------------------
-      if (rd_active_q) begin
-        if (rd_req_ready) begin
-          rd_active_q             <= 1'b0;
-          mshr_q[rd_idx_q].state  <= MSHR_REFILL;
-        end
-      end else if (rd_cand_valid) begin
-        rd_active_q <= 1'b1;
-        rd_idx_q    <= rd_cand_idx;
-      end
-
-      if (rd_rsp_valid) begin
-        mshr_data_q[rd_rsp_id][rd_rsp_beat] <= rd_rsp_data;
-        if (rd_rsp_err)  mshr_q[rd_rsp_id].err_mask[rd_rsp_beat] <= 1'b1;
-        if (rd_rsp_last) mshr_q[rd_rsp_id].state                 <= MSHR_DRAIN_RSP;
-      end
-
-      // -----------------------------------------------------------------------
-      // E. Writes: acceptance by the bridge, data taken, completion, release
-      // -----------------------------------------------------------------------
-      if (wr_req_valid && wr_req_ready && (wr_req_id != UC_WR_ID)) begin
-        wcb_q[wcb_drain_cand_idx].state <= WCB_DRAIN_AWW;
-        wcb_rr_q                        <= wcb_drain_cand_idx + WCB_IDX_W'(1);
-        cnt_wcb_flush_q                 <= cnt_wcb_flush_q + 64'd1;
-      end
-
-      if (wr_data_done) begin
-        if (wr_data_done_id == UC_WR_ID) uc_st_state_q <= UC_ST_WAIT_B;
-        else wcb_q[wr_data_done_id[WCB_IDX_W-1:0]].state <= WCB_WAIT_B;
-      end
-
-      if (wr_cmpl && (wr_cmpl_id == UC_WR_ID)) begin
-        uc_st_err_q   <= wr_cmpl_err;
-        uc_st_state_q <= UC_ST_RSP;
-      end
-      for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
-        if (wr_release[i]) begin
-          wcb_q[i].state <= WCB_FREE;
-        end else if (wr_cmpl && (wr_cmpl_id == WR_ID_W'(i)) && (wcb_q[i].state == WCB_WAIT_B)) begin
-          wcb_q[i].state <= WCB_RELEASE;
-        end
-      end
-    end
-  end
 
 endmodule

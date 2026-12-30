@@ -313,8 +313,8 @@ MUTANT_CATALOG: List[MutantSpec] = [
     ),
     MutantSpec(
         mutant_id="M15_skid_spill_drop",
-        target_file="vlsu_vl1d_axi_adapter.sv",
-        target_line_hint="vlsu_vl1d_axi_adapter.sv:gen_req_skid",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:gen_req_skid",
         suite="coherence",
         description="Skid advertises ready while the spill entry is occupied, dropping a request",
         edits=(
@@ -326,8 +326,8 @@ MUTANT_CATALOG: List[MutantSpec] = [
     ),
     MutantSpec(
         mutant_id="M16_skid_reorder",
-        target_file="vlsu_vl1d_axi_adapter.sv",
-        target_line_hint="vlsu_vl1d_axi_adapter.sv:gen_req_skid",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:gen_req_skid",
         suite="coherence",
         description="Skid refills its head from the input instead of the older spill entry",
         edits=(
@@ -352,8 +352,8 @@ MUTANT_CATALOG: List[MutantSpec] = [
     ),
     MutantSpec(
         mutant_id="M18_hit_overwrite_while_stalled",
-        target_file="vlsu_vl1d_axi_adapter.sv",
-        target_line_hint="vlsu_vl1d_axi_adapter.sv:hit_slot_ready",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:hit_slot_ready",
         suite="coherence",
         description="Accept a new hit although the pending hit response lost arbitration",
         edits=(
@@ -365,8 +365,8 @@ MUTANT_CATALOG: List[MutantSpec] = [
     ),
     MutantSpec(
         mutant_id="M19_hit_snoop_check_drop",
-        target_file="vlsu_vl1d_axi_adapter.sv",
-        target_line_hint="vlsu_vl1d_axi_adapter.sv:load acceptance",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:load acceptance",
         suite="coherence",
         description="Allow a hit on a line that is being snooped in the same cycle",
         edits=(
@@ -495,8 +495,8 @@ MUTANT_CATALOG: List[MutantSpec] = [
     ),
     MutantSpec(
         mutant_id="M29_wcb_full_flush_drop",
-        target_file="vlsu_vl1d_axi_adapter.sv",
-        target_line_hint="vlsu_vl1d_axi_adapter.sv:idle_hit",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:idle_hit",
         suite="coherence",
         description="Ignore the short idle threshold when no WCB entry is free",
         edits=(
@@ -522,21 +522,21 @@ MUTANT_CATALOG: List[MutantSpec] = [
     ),
     MutantSpec(
         mutant_id="M36_wcb_conflict_released_early",
-        target_file="vlsu_vl1d_axi_adapter.sv",
-        target_line_hint="vlsu_vl1d_axi_adapter.sv:host_st_wcb_match",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:ext_st_wcb_match",
         suite="coherence",
         description="A scalar store to a WCB line is released before the B response of the line",
         edits=(
             EditSpec(
-                old="(wcb_q[i].state inside {WCB_OPEN, WCB_DRAIN_AWW, WCB_WAIT_B})",
-                new="(wcb_q[i].state inside {WCB_OPEN, WCB_DRAIN_AWW})",
+                old="(wcb_q[i].state inside {WCB_OPEN, WCB_DRAIN, WCB_WAIT_CMPL})",
+                new="(wcb_q[i].state inside {WCB_OPEN, WCB_DRAIN})",
             ),
         ),
     ),
     MutantSpec(
         mutant_id="M38_plru_hit_update_drop",
-        target_file="vlsu_vl1d_axi_adapter.sv",
-        target_line_hint="vlsu_vl1d_axi_adapter.sv:gen_plru",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:gen_plru",
         suite="plru",
         description="A read hit does not update the replacement tree",
         edits=(

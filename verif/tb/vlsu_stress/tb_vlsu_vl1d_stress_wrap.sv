@@ -284,7 +284,7 @@ module tb_vlsu_vl1d_stress_wrap
 
 `ifndef SYNTHESIS
   a_skid_store_pending : assert property (@(posedge clk_i) disable iff (!rst_ni)
-      i_vlsu_vl1d_axi_adapter.skid_has_store |-> vlsu_st_pending)
+      i_vlsu_vl1d_axi_adapter.i_core.skid_has_store |-> vlsu_st_pending)
   else $error("[vl1d_skid] store in skid while vlsu_st_pending_o is low");
 `endif
 
