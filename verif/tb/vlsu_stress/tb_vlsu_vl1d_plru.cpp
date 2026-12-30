@@ -82,7 +82,7 @@ struct Tb {
     Outcome  last = MISS;
     uint64_t n_out[3] = {}, n_snoop = 0, n_collide = 0;
 
-    ~Tb() { delete dut; }
+    ~Tb() { dut->final(); delete dut; }
 
     void fail(const std::string& msg) {
         if (ok) std::printf("FAIL [vl1d_plru] ways=%u cycle=%llu: %s\n", WAYS, (unsigned long long)cyc, msg.c_str());

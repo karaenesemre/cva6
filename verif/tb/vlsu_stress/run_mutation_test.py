@@ -700,20 +700,22 @@ def build_order_sync_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, 
 
 
 def build_coherence_tb(rtl_dir: Path, obj_dir: Path, jobs: int, cpp: str = "tb_vlsu_vl1d_coherence.cpp",
-                       ways: int = 4) -> Tuple[bool, Optional[Path], str]:
+                       ways: int = 4, extra: List[Path] = (), opt: str = "-O2") -> Tuple[bool, Optional[Path], str]:
     """Bench on vpu_portable_top + vlsu_vl1d_axi_adapter, with the skid assertions enabled."""
     if obj_dir.exists():
         shutil.rmtree(obj_dir)
     top = "tb_vlsu_vl1d_coherence_wrap"
     names = ["vpu_pkg", "vlsu_if_pkg", "vpu_vrf", "vpu_valu_behav", "vlsu_core", "vpu_sequencer",
-             "vpu_portable_top", "vlsu_vl1d_axi_adapter"]
+             "vpu_portable_top"]
     cmd = (
         ["verilator", "--cc", "--exe", "--build", "--assert", "-j", str(jobs), "--Mdir", str(obj_dir), "--top-module", top,
          f"-GVL1D_WAYS={ways}"]
+        + (["-DTB_NO_VPU"] if cpp == "tb_vlsu_vl1d_plru.cpp" else [])
         + VERILATOR_COMMON_FLAGS
-        + ["-CFLAGS", f"-O2 -std=c++17 -DVL1D_WAYS={ways}"]
+        + ["-CFLAGS", f"{opt} -std=c++17 -DVL1D_WAYS={ways}"]
         + [str(rtl_dir / f"{n}.sv") for n in names]
-        + [str(SCRIPT_DIR / f"{top}.sv"), str(SCRIPT_DIR / cpp)]
+        + [str(rtl_dir / f) for f in stress.VL1D_SRCS]
+        + [str(SCRIPT_DIR / f"{top}.sv"), *map(str, extra), str(SCRIPT_DIR / cpp)]
     )
     res = subprocess.run(cmd, cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     exe = obj_dir / f"V{top}"

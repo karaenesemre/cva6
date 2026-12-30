@@ -220,6 +220,7 @@ module tb_vlsu_vl1d_coherence_wrap
   assign tb_rsp_rdata_o = adp_rsp.rdata;
   assign tb_rsp_error_o = adp_rsp.error;
 
+`ifndef TB_NO_VPU
   vpu_portable_top #(
       .ENABLE_VLSU_COALESCE   (ENABLE_VLSU_COALESCE),
       .VLSU_COALESCE_WAIT     (VLSU_COALESCE_WAIT),
@@ -252,6 +253,19 @@ module tb_vlsu_vl1d_coherence_wrap
       .vlsu_busy_o          (dbg_vlsu_busy_o),
       .valu_busy_o          (dbg_valu_busy_o)
   );
+`else
+  // Direct port only: the VPU takes nearly all of the build time, and the replacement bench never uses it
+  assign host_issue_ready_o = 1'b0;
+  assign host_issue_resp    = '0;
+  assign host_result_valid_o = 1'b0;
+  assign host_result        = '0;
+  assign vpu_req_valid      = 1'b0;
+  assign vpu_req            = '0;
+  assign vpu_rsp_ready      = 1'b1;
+  assign vlsu_st_pending_o  = 1'b0;
+  assign dbg_vlsu_busy_o    = 1'b0;
+  assign dbg_valu_busy_o    = 1'b0;
+`endif
 
   vlsu_vl1d_axi_adapter #(
       .VL1D_SIZE_BYTES    (VL1D_SIZE_BYTES),
@@ -335,7 +349,11 @@ module tb_vlsu_vl1d_coherence_wrap
 
   // Read-only VRF word probe
   logic [511:0] dbg_vreg_flat;
+`ifndef TB_NO_VPU
   assign dbg_vreg_flat  = i_vpu_portable_top.i_vpu_vrf.vrf_q[dbg_vrf_vreg_i];
+`else
+  assign dbg_vreg_flat  = '0;
+`endif
   assign dbg_vrf_data_o = dbg_vreg_flat[{dbg_vrf_word_i, 6'd0} +: 64];
 
 endmodule

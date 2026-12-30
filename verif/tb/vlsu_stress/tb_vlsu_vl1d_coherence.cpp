@@ -202,7 +202,7 @@ struct CoherenceTB {
     CoherenceTB() : dram(MEM_SIZE, 0) {
         dut = new Vtb_vlsu_vl1d_coherence_wrap();
     }
-    ~CoherenceTB() { delete dut; }
+    ~CoherenceTB() { dut->final(); delete dut; }
 
     void clear_dut_inputs() {
         dut->clk_i                  = 0;

@@ -34,6 +34,11 @@ MEM_SIZE = 0x4000  # 16 KiB
 FAULT_BASE = MEM_BASE + 0x3800  # 0x80013800..0x80013BFF deterministic fault window for S11
 FAULT_SIZE = 0x400
 
+# Sources of the private vL1D backend, in compile order
+VL1D_SRCS = ["vlsu_vl1d_axi_adapter.sv"]
+# Last commit in which the adapter was a single module: reference of the lockstep check
+LOCKSTEP_REF = "2ab40bc95"
+
 # Memory layout: 64-byte guard bands immediately before and after every data buffer
 DATA_BUFFERS = [
     ("Buf_A", 0x0040, 0x0140),  # 256 B (Pre-guard: 0x0000..0x003F, Post-guard: 0x0140..0x017F)
@@ -115,6 +120,19 @@ def assemble_and_disasm(asm_path: Path, out_dir: Path) -> Tuple[Path, Dict[int, 
     return elf_path, disasm_map
 
 
+def lockstep_files(out_dir: Path, ref: str = LOCKSTEP_REF) -> List[Path]:
+    """Write the adapter of commit `ref`, renamed, and return it with the checker that binds it to every adapter."""
+    name = "vlsu_vl1d_axi_adapter"
+    src = subprocess.run(["git", "show", f"{ref}:core/vlsu/{name}.sv"], cwd=REPO_DIR,
+                         stdout=subprocess.PIPE, text=True, check=True).stdout
+    if src.count(f"module {name}\n") != 1 or src.count("\nmodule ") != 1:
+        sys.exit(f"{name}.sv of {ref} is not a single module, so it cannot serve as the lockstep reference")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ref_path = out_dir / f"{name}_ref.sv"
+    ref_path.write_text(src.replace(f"module {name}\n", f"module {name}_ref\n"), encoding="utf-8")
+    return [ref_path, SCRIPT_DIR / "vl1d_lockstep.sv"]
+
+
 def build_verilator(build_dir: Path, rebuild: bool = False, st_tids: int = 2) -> Path:
     obj_dir = build_dir / ("obj_dir" + (f"_st{st_tids}" if st_tids != 2 else ""))
     exe = obj_dir / "Vtb_vlsu_stress_wrap"
@@ -136,7 +154,7 @@ def build_verilator(build_dir: Path, rebuild: bool = False, st_tids: int = 2) ->
         REPO_DIR / "core" / "vlsu" / "vpu_portable_top.sv",
         REPO_DIR / "core" / "vlsu" / "vlsu_cvxif_adapter.sv",
         REPO_DIR / "core" / "vlsu" / "vlsu_hpdcache_adapter.sv",
-        REPO_DIR / "core" / "vlsu" / "vlsu_vl1d_axi_adapter.sv",
+        *[REPO_DIR / "core" / "vlsu" / f for f in VL1D_SRCS],
         REPO_DIR / "core" / "vlsu" / "vlsu_top.sv",
         SCRIPT_DIR / "tb_vlsu_stress_wrap.sv",
     ]
@@ -175,8 +193,8 @@ def build_verilator(build_dir: Path, rebuild: bool = False, st_tids: int = 2) ->
     return exe
 
 
-def build_verilator_vl1d(build_dir: Path, rebuild: bool = False, st_tids: int = 2) -> Path:
-    obj_dir = build_dir / ("obj_vl1d" + (f"_st{st_tids}" if st_tids != 2 else ""))
+def build_verilator_vl1d(build_dir: Path, rebuild: bool = False, st_tids: int = 2, lockstep: str = "") -> Path:
+    obj_dir = build_dir / ("obj_vl1d" + (f"_st{st_tids}" if st_tids != 2 else "") + ("_lockstep" if lockstep else ""))
     exe = obj_dir / "Vtb_vlsu_vl1d_stress_wrap"
     if exe.exists() and not rebuild:
         return exe
@@ -189,8 +207,9 @@ def build_verilator_vl1d(build_dir: Path, rebuild: bool = False, st_tids: int = 
         REPO_DIR / "core" / "vlsu" / "vlsu_core.sv",
         REPO_DIR / "core" / "vlsu" / "vpu_sequencer.sv",
         REPO_DIR / "core" / "vlsu" / "vpu_portable_top.sv",
-        REPO_DIR / "core" / "vlsu" / "vlsu_vl1d_axi_adapter.sv",
+        *[REPO_DIR / "core" / "vlsu" / f for f in VL1D_SRCS],
         SCRIPT_DIR / "tb_vlsu_vl1d_stress_wrap.sv",
+        *(lockstep_files(build_dir, lockstep) if lockstep else []),
     ]
     cpp_file = SCRIPT_DIR / "tb_vlsu_vl1d_stress.cpp"
 
@@ -307,11 +326,15 @@ def main() -> int:
         help="Memory backend under test (direct = vlsu_top direct mem; vl1d_axi = vpu_portable_top + vlsu_vl1d_axi_adapter)",
     )
     parser.add_argument("--st-tids", type=int, default=2, choices=[2, 3, 4], help="In-flight store TIDs (VLSU_ST_TIDS)")
+    parser.add_argument("--lockstep", nargs="?", const=LOCKSTEP_REF, default="", metavar="COMMIT",
+                        help="vl1d_axi only: compare the adapter in every cycle with the one of COMMIT (default %(const)s)")
     args = parser.parse_args()
+    if args.lockstep and args.backend != "vl1d_axi":
+        parser.error("--lockstep needs --backend vl1d_axi")
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     if args.backend == "vl1d_axi":
-        exe = build_verilator_vl1d(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids)
+        exe = build_verilator_vl1d(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids, lockstep=args.lockstep)
     else:
         exe = build_verilator(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids)
     init_mem = make_initial_memory()
