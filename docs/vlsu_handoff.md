@@ -10,10 +10,10 @@ Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içi
 - **Skaler ve vektör erişimler arasındaki sıralama hataları düzeltildi** (`1c775b920` ile `94cf1f398` arası). Ayrıntılar ve kabul edilen `s2v` yavaşlaması sıralama raporunda.
 - **RO-vL1D yer değiştirme politikası her way sayısında Tree-PLRU** (1, 2, 4, 8 test edildi). 4-way zaten Tree-PLRU'ydu; diğerleri round-robin'di. Aynı cycle'da aynı set'e gelen hit ve refill'de hit'in güncellemesi artık kaybolmuyor. Benchmark'larda (L0 ve L80) hiçbir cycle değişmedi.
 - **Fonksiyonel testlerin hepsi geçti.** Ara `rv64uv` testlerinde kalan kontroller 512 bitten uzun vektör istiyor (bir tanesi test hatası); Spike 512 bitte aynı sonucu veriyor.
-- **50 MHz henüz tutmuyor.** Alt sistem yaklaşık 45,5 MHz'de (WNS -1,960 ns, yalnızca sentez sonrası).
+- **50 MHz henüz tutmuyor.** Alt sistem yaklaşık 45,5 MHz'de (WNS -1,987 ns, yalnızca sentez sonrası).
 - **Store kapısı yeniden yazıldı, davranış aynı.** Sıralama düzeltmeleriyle gelen `sel_store_req = req_store_valid && !host_order_stall` satırı alt sistemi 45,8'den 39,9 MHz'e düşürmüştü. Aynı koşul artık `req_store_valid` içinde.
-- **vL1D adaptörü ikiye ayrıldı, davranış aynı.** Dış portları ve parametreleri değişmedi; hızlı testlerin her cycle'ında `2ab40bc95` ile bütün çıkışları aynı. Ayrıntılar aşağıda.
-- **Sıradaki iş:** ayrımın ağır doğrulaması (bölüm 6, madde 1), ardından pipeline kesimleri.
+- **vL1D adaptörü ikiye ayrıldı, davranış aynı.** Dış portları ve parametreleri değişmedi; hızlı testlerin her cycle'ında `2ab40bc95` ile bütün çıkışları aynı. Adaptörün 7 mutantı yakalandı; L0 ve L80 benchmark'larında 742 değerin hepsi aynı. Ayrıntılar aşağıda, sentez bölüm 5, madde 1'de.
+- **Sıradaki iş:** pipeline kesimleri (bölüm 6).
 
 ### vL1D modülleri
 
@@ -94,14 +94,16 @@ Süre tahmini için ölçülen değerler (30 Aralık 2026, 16 GB RAM, i7-12700H,
 
 1. **Zamanlama (en önemlisi).** Vivado 2023.2, `xc7a100tcsg324-1`, 20 ns, yalnızca sentez sonrası, `vlsu_subsys_ooc_top`:
 
-   | | 4A | 4B | Sıralama + Tree-PLRU | Yeni store kapısı |
-   |---|---:|---:|---:|---:|
-   | WNS (ns) | -2,216 | -1,845 | -5,078 | **-1,960** |
-   | Tahmini Fmax (MHz) | 45,0 | 45,8 | 39,9 | **45,5** |
-   | Hatalı endpoint | 4.522 | 4.626 | 6.021 | **5.272** |
-   | LUT | 20.105 | 21.818 | 23.432 | **23.240** |
+   | | 4A | 4B | Sıralama + Tree-PLRU | Yeni store kapısı | vL1D ayrımı |
+   |---|---:|---:|---:|---:|---:|
+   | WNS (ns) | -2,216 | -1,845 | -5,078 | -1,960 | **-1,987** |
+   | Tahmini Fmax (MHz) | 45,0 | 45,8 | 39,9 | 45,5 | **45,5** |
+   | Hatalı endpoint | 4.522 | 4.626 | 6.021 | 5.272 | **5.637** |
+   | LUT | 20.105 | 21.818 | 23.432 | 23.240 | **23.266** |
+   | Flip-flop | 16.570 | 17.102 | 17.093 | 17.106 | **17.126** |
 
-   - En kötü iç yol: `iq_q` -> `cq_q[waiters]`, -1,960 ns. `vlsu_core` -> skid +2,367 ns.
+   - En kötü iç yol: `iq_q` -> `cq_q[waiters]`, -1,987 ns. `vlsu_core` -> skid +2,367 ns, bellek yanıtı -> skid +6,718 ns, skid -> cache/WCB +9,803 ns.
+   - vL1D ayrımı en kötü yolu değiştirmedi: yol değişmeyen `vlsu_core` içinde, mantık gecikmesi aynı, 0,027 ns fark tahmini kablo gecikmesinden. TNS -6.514'ten -6.380 ns'ye iyileşti. Hatalı endpoint'lerdeki 365 artışın yeri incelenmedi; kullanıcı farkı kabul etti.
    - Kapının eski yazımında Vivado `st_war_blocked` hesabını seri bir LUT zinciri olarak kuruyor. Kapı kaldırılınca WNS 4B ile birebir aynı oluyor, yani neden kesin.
    - Kazanç Vivado'nun sentez kararına bağlı. `vlsu_core` tek başına sentezlenirken kapı kapalı olduğu için sorunu göstermiyor; her RTL değişikliğinden sonra `vlsu_subsys_ooc_top` sonucuna da bakılmalı.
    - `MEM_BACKEND=0` için skid yok. VRF'ten geçen yollar bu sentezde görünmüyor.
@@ -119,15 +121,14 @@ Süre tahmini için ölçülen değerler (30 Aralık 2026, 16 GB RAM, i7-12700H,
 
 ## 6. Sıradaki adımlar
 
-1. **Modül ayrımının ağır doğrulaması (onay bekliyor):** adaptördeki 7 mutant (M15, M16, M18, M19, M29, M36, M38), `vl1d` L0 ve L80 benchmark'ları, `vlsu_subsys_ooc_top` sentezi. Bölüm 5, madde 1'deki sayılar ayrımdan önceki RTL'e ait.
-2. **RTL değişince Vivado sentezini yenile.** `verif/synth_vivado_ooc/` son RTL ile senkron ve tek başına yeterli:
+1. **RTL değişince Vivado sentezini yenile.** `verif/synth_vivado_ooc/` son RTL ile senkron ve tek başına yeterli:
    ```powershell
    vivado -mode batch -nojournal -nolog -source synth_ooc.tcl
    ```
    Önce `reports/summary.txt`, sonra `reports/vlsu_subsys_ooc_top/timing_skid_paths.rpt` ve `reports/vlsu_core/timing_summary.rpt` dosyalarına bak.
-3. **Sonucu bölüm 5, madde 1'deki tabloyla karşılaştır.**
-4. **Pipeline register (öneri, henüz onaylanmadı).** Load ve store için adres hesabı ile sıralama kontrolleri arasına. Cycle kaybettirebilir; ayrı bir adım olarak planlanıp doğrulanmalı. Yalnızca mask yolu kaçarsa mask penceresini bir beat önceden register'lamak yeterli olabilir.
-5. **Phase 6:** cache, WCB ve MSHR boyutlarının profillere göre ayarlanması.
+2. **Sonucu bölüm 5, madde 1'deki tabloyla karşılaştır.**
+3. **Pipeline register (öneri, henüz onaylanmadı).** Load ve store için adres hesabı ile sıralama kontrolleri arasına. Cycle kaybettirebilir; ayrı bir adım olarak planlanıp doğrulanmalı. Yalnızca mask yolu kaçarsa mask penceresini bir beat önceden register'lamak yeterli olabilir.
+4. **Phase 6:** cache, WCB ve MSHR boyutlarının profillere göre ayarlanması.
 
 ## 7. Başka bilgisayarda kurulum
 
