@@ -215,10 +215,10 @@ MUTANT_CATALOG: List[MutantSpec] = [
         edits=(
             EditSpec(
                 old=(
-                    "    req_store_valid = st_head_active && st_has_free_tid && !st_war_blocked && !st_waw_inflight\n"
+                    "                   && st_has_free_tid && !st_war_blocked && !st_waw_inflight\n"
                     "                   && (!sc.is_ordered || (sc.inflight_cnt == '0));"
                 ),
-                new="    req_store_valid = st_head_active && st_has_free_tid && !st_war_blocked && !st_waw_inflight;",
+                new="                   && st_has_free_tid && !st_war_blocked && !st_waw_inflight;",
                 count=1,
             ),
         ),
@@ -248,6 +248,10 @@ MUTANT_CATALOG: List[MutantSpec] = [
                 old="  assign host_order_stall = ENABLE_HOST_ORDER_SYNC && !host_stbuf_empty_i;",
                 new="  assign host_order_stall = 1'b0;",
                 count=1,
+            ),
+            EditSpec(
+                old="st_head_active && (!ENABLE_HOST_ORDER_SYNC || host_stbuf_empty_i)\n",
+                new="st_head_active\n",
             ),
         ),
     ),
@@ -506,13 +510,13 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M35_store_ignores_host_stbuf",
         target_file="vlsu_core.sv",
-        target_line_hint="vlsu_core.sv:sel_store_req",
+        target_line_hint="vlsu_core.sv:req_store_valid",
         suite="order_sync",
         description="Vector stores do not wait for older scalar stores to leave the store buffer",
         edits=(
             EditSpec(
-                old="  assign sel_store_req = req_store_valid && !host_order_stall;",
-                new="  assign sel_store_req = req_store_valid;",
+                old="st_head_active && (!ENABLE_HOST_ORDER_SYNC || host_stbuf_empty_i)\n",
+                new="st_head_active\n",
             ),
         ),
     ),

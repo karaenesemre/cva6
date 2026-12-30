@@ -896,7 +896,10 @@ module vlsu_core
     end
 
     // Ordered indexed stores (vsoxei*) issue strictly one element/piece at a time to preserve program order
-    req_store_valid = st_head_active && st_has_free_tid && !st_war_blocked && !st_waw_inflight
+    // The host store-buffer gate (see host_order_stall below) is part of this term on purpose: ANDed in after it,
+    // Vivado built the WAR check as a serial LUT chain, which cost 3 ns on the store address path.
+    req_store_valid = st_head_active && (!ENABLE_HOST_ORDER_SYNC || host_stbuf_empty_i)
+                   && st_has_free_tid && !st_war_blocked && !st_waw_inflight
                    && (!sc.is_ordered || (sc.inflight_cnt == '0));
   end
 
@@ -969,9 +972,10 @@ module vlsu_core
   // No vector access, load or store, leaves while a retired scalar store is still on its way to memory:
   // a vector store that overtakes it would be overwritten by the older data. Every store the host reports
   // here is older than the waiting instruction, which gets its commit only after all of them have retired.
+  // req_store_valid already contains the same condition.
   assign host_order_stall = ENABLE_HOST_ORDER_SYNC && !host_stbuf_empty_i;
 
-  assign sel_store_req = req_store_valid && !host_order_stall;
+  assign sel_store_req = req_store_valid;
   assign sel_load_req  = !req_store_valid && req_load_valid && !host_order_stall;
 
   // Line-level / address store visibility for external host coherence monitoring
