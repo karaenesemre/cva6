@@ -270,7 +270,7 @@ module vlsu_vl1d_axi_adapter
   // ---------------------------------------------------------------------------
   typedef enum logic [1:0] {
     MSHR_FREE      = 2'd0,
-    MSHR_SEND_AR   = 2'd1,
+    MSHR_SEND_REQ  = 2'd1,
     MSHR_REFILL    = 2'd2,
     MSHR_DRAIN_RSP = 2'd3
   } mshr_state_e;
@@ -282,7 +282,6 @@ module vlsu_vl1d_axi_adapter
     logic [LINE_ADDR_W-1:0]    line_addr;
     logic [ADDR_W-1:0]         exact_addr;
     logic [2:0]                exact_size;
-    logic [WORD_OFF_W-1:0]     beat_cnt;
     logic [WORDS_PER_LINE-1:0] err_mask;
     logic [MAX_TIDS-1:0]       waiter_mask;
   } mshr_entry_t;
@@ -291,9 +290,17 @@ module vlsu_vl1d_axi_adapter
   logic [DATA_W-1:0]                  mshr_data_q [MSHR_DEPTH][WORDS_PER_LINE];
   logic [MAX_TIDS-1:0][WORD_OFF_W-1:0] tid_woff_q;
 
-  // AXI AR stability latch (holds ARVALID/ARADDR/ARID/ARLEN constant until ARREADY)
-  logic                  ar_active_q;
-  logic [MSHR_IDX_W-1:0] ar_idx_q;
+  // Read request latch (holds the request until the bridge accepts it)
+  logic                  rd_active_q;
+  logic [MSHR_IDX_W-1:0] rd_idx_q;
+
+  // Read interface to the bridge
+  logic                  rd_req_ready;
+  logic [ADDR_W-1:0]     rd_req_addr;
+  logic                  rd_rsp_valid, rd_rsp_err, rd_rsp_last;
+  logic [MSHR_IDX_W-1:0] rd_rsp_id;
+  logic [WORD_OFF_W-1:0] rd_rsp_beat;
+  logic [DATA_W-1:0]     rd_rsp_data;
 
   // ---------------------------------------------------------------------------
   // 3. 64 B Write-Combining Buffer (WCB) + Uncacheable Store Bypass Tracker
@@ -478,7 +485,7 @@ module vlsu_vl1d_axi_adapter
           mshr_free_idx = MSHR_IDX_W'(m);
         end
       end else if (!mshr_q[m].is_uncached && (mshr_q[m].line_addr == req_line)) begin
-        if (((mshr_q[m].state == MSHR_SEND_AR) || (mshr_q[m].state == MSHR_REFILL)) &&
+        if (((mshr_q[m].state == MSHR_SEND_REQ) || (mshr_q[m].state == MSHR_REFILL)) &&
             !mshr_q[m].poisoned &&
             !(snoop_inval_valid_i && (snoop_line == req_line))) begin
           mshr_merge_hit = 1'b1;
@@ -716,21 +723,10 @@ module vlsu_vl1d_axi_adapter
 `endif
 
   // ---------------------------------------------------------------------------
-  // 7. AXI4 AR / R Channel Drivers and the Write Bridge
+  // 7. Memory Requests and the Protocol Bridge
   // ---------------------------------------------------------------------------
-  // AR channel (driven strictly from latched ar_active_q / ar_idx_q for AXI stability)
-  assign axi_arvalid_o = ar_active_q;
-  assign axi_arid_o    = AXI_ID_W'(ar_idx_q);
-  assign axi_araddr_o  = mshr_q[ar_idx_q].is_uncached
-                       ? mshr_q[ar_idx_q].exact_addr
-                       : {mshr_q[ar_idx_q].line_addr, {BYTE_OFF_W{1'b0}}};
-  assign axi_arlen_o   = mshr_q[ar_idx_q].is_uncached ? 8'd0 : 8'(WORDS_PER_LINE - 1);
-  assign axi_arsize_o  = mshr_q[ar_idx_q].is_uncached ? mshr_q[ar_idx_q].exact_size : 3'(WORD_BYTES_W);
-  assign axi_arburst_o = 2'b01; // INCR
-  assign axi_arcache_o = mshr_q[ar_idx_q].is_uncached ? 4'b0000 : 4'b1111;
-
-  // R channel: always ready (MSHR slots buffer full bursts before draining responses)
-  assign axi_rready_o = 1'b1;
+  assign rd_req_addr = mshr_q[rd_idx_q].is_uncached ? mshr_q[rd_idx_q].exact_addr
+                                                    : {mshr_q[rd_idx_q].line_addr, {BYTE_OFF_W{1'b0}}};
 
   // Writes: offer the uncached store first, then the next WCB entry. The bridge reads the accepted one by its ID.
   assign wr_req_valid = (uc_st_state_q == UC_ST_SEND_AWW) || wcb_drain_cand_valid;
@@ -748,6 +744,7 @@ module vlsu_vl1d_axi_adapter
 
   vl1d_axi4_bridge #(
       .LINE_BYTES        (VL1D_LINE_BYTES),
+      .MSHR_DEPTH        (MSHR_DEPTH),
       .WCB_DEPTH         (WCB_DEPTH),
       .ADDR_W            (ADDR_W),
       .DATA_W            (DATA_W),
@@ -756,6 +753,18 @@ module vlsu_vl1d_axi_adapter
   ) i_bridge (
       .clk_i,
       .rst_ni,
+      .rd_req_valid_i    (rd_active_q),
+      .rd_req_ready_o    (rd_req_ready),
+      .rd_req_id_i       (rd_idx_q),
+      .rd_req_addr_i     (rd_req_addr),
+      .rd_req_uncached_i (mshr_q[rd_idx_q].is_uncached),
+      .rd_req_size_i     (mshr_q[rd_idx_q].exact_size),
+      .rd_rsp_valid_o    (rd_rsp_valid),
+      .rd_rsp_id_o       (rd_rsp_id),
+      .rd_rsp_beat_o     (rd_rsp_beat),
+      .rd_rsp_data_o     (rd_rsp_data),
+      .rd_rsp_err_o      (rd_rsp_err),
+      .rd_rsp_last_o     (rd_rsp_last),
       .wr_req_valid_i    (wr_req_valid),
       .wr_req_ready_o    (wr_req_ready),
       .wr_req_id_i       (wr_req_id),
@@ -776,6 +785,20 @@ module vlsu_vl1d_axi_adapter
       .wr_inval_addr_i   (wr_inval_addr),
       .uc_wr_credit_o    (uc_wr_credit),
       .busy_o            (bridge_busy),
+      .axi_arvalid_o,
+      .axi_arready_i,
+      .axi_arid_o,
+      .axi_araddr_o,
+      .axi_arlen_o,
+      .axi_arsize_o,
+      .axi_arburst_o,
+      .axi_arcache_o,
+      .axi_rvalid_i,
+      .axi_rready_o,
+      .axi_rid_i,
+      .axi_rdata_i,
+      .axi_rresp_i,
+      .axi_rlast_i,
       .axi_awvalid_o,
       .axi_awready_i,
       .axi_awid_o,
@@ -833,16 +856,16 @@ module vlsu_vl1d_axi_adapter
     end
   end
 
-  // Next MSHR waiting to send AR
-  logic                  ar_cand_valid;
-  logic [MSHR_IDX_W-1:0] ar_cand_idx;
+  // Next MSHR waiting to send its read request
+  logic                  rd_cand_valid;
+  logic [MSHR_IDX_W-1:0] rd_cand_idx;
   always_comb begin
-    ar_cand_valid = 1'b0;
-    ar_cand_idx   = '0;
+    rd_cand_valid = 1'b0;
+    rd_cand_idx   = '0;
     for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin
-      if (!ar_cand_valid && (mshr_q[m].state == MSHR_SEND_AR)) begin
-        ar_cand_valid = 1'b1;
-        ar_cand_idx   = MSHR_IDX_W'(m);
+      if (!rd_cand_valid && (mshr_q[m].state == MSHR_SEND_REQ)) begin
+        rd_cand_valid = 1'b1;
+        rd_cand_idx   = MSHR_IDX_W'(m);
       end
     end
   end
@@ -854,7 +877,7 @@ module vlsu_vl1d_axi_adapter
   // ---------------------------------------------------------------------------
   logic [SET_W-1:0] refill_set;
   logic [WAY_W-1:0] plru_way; // way the tree gives up in refill_set
-  assign refill_set = mshr_q[axi_rid_i[MSHR_IDX_W-1:0]].line_addr[SET_W-1:0];
+  assign refill_set = mshr_q[rd_rsp_id].line_addr[SET_W-1:0];
 
   if (VL1D_WAYS > 1) begin : gen_plru
     localparam int unsigned NODES = VL1D_WAYS - 1;
@@ -916,10 +939,9 @@ module vlsu_vl1d_axi_adapter
   // 7B. Combinational vL1D Refill Install Decode + Dedicated SDP BRAM Process
   // ---------------------------------------------------------------------------
   always_comb begin
-    automatic logic [MSHR_IDX_W-1:0]     rid            = axi_rid_i[MSHR_IDX_W-1:0];
-    automatic logic [WORD_OFF_W-1:0]     beat           = mshr_q[rid].beat_cnt;
-    automatic logic                      berr           = (axi_rresp_i != 2'b00);
-    automatic logic [WORDS_PER_LINE-1:0] nxt_err        = mshr_q[rid].err_mask | (berr ? (WORDS_PER_LINE'(1) << beat) : '0);
+    automatic logic [MSHR_IDX_W-1:0]     rid            = rd_rsp_id;
+    automatic logic [WORDS_PER_LINE-1:0] nxt_err        = mshr_q[rid].err_mask |
+                                                          (rd_rsp_err ? (WORDS_PER_LINE'(1) << rd_rsp_beat) : '0);
     automatic logic                      same_cyc_snoop = snoop_inval_valid_i && (snoop_line == mshr_q[rid].line_addr);
     automatic logic                      same_cyc_store = (store_wcb_fire || store_uc_fire) && (req_line == mshr_q[rid].line_addr);
     automatic logic                      eff_poisoned   = mshr_q[rid].poisoned || same_cyc_snoop || same_cyc_store;
@@ -935,7 +957,7 @@ module vlsu_vl1d_axi_adapter
 
     for (int unsigned k = 0; k < WORDS_PER_LINE; k++) begin
       vl1d_install_line[k * DATA_W +: DATA_W] =
-          (WORD_OFF_W'(k) == beat) ? axi_rdata_i : mshr_data_q[rid][k];
+          (WORD_OFF_W'(k) == rd_rsp_beat) ? rd_rsp_data : mshr_data_q[rid][k];
     end
 
     // Victim: the lowest invalid way (reset, snooped or stored-to line), else the tree-PLRU way
@@ -947,8 +969,7 @@ module vlsu_vl1d_axi_adapter
     end
     vl1d_install_way = has_inv ? tgt_way : plru_way;
 
-    if (axi_rvalid_i && axi_rready_o && axi_rlast_i &&
-        (axi_rid_i < AXI_ID_W'(MSHR_DEPTH)) &&
+    if (rd_rsp_valid && rd_rsp_last &&
         !mshr_q[rid].is_uncached && !eff_poisoned && !any_beat_err) begin
       vl1d_install_en = 1'b1;
     end
@@ -1001,8 +1022,8 @@ module vlsu_vl1d_axi_adapter
         mshr_q[m] <= '0;
       end
       tid_woff_q           <= '0;
-      ar_active_q          <= 1'b0;
-      ar_idx_q             <= '0;
+      rd_active_q          <= 1'b0;
+      rd_idx_q             <= '0;
       for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
         wcb_q[i] <= '0;
       end
@@ -1078,13 +1099,12 @@ module vlsu_vl1d_axi_adapter
         tid_woff_q[req_tid]                         <= req_woff;
         cnt_rd_merge_q                              <= cnt_rd_merge_q + 64'd1;
       end else if (load_miss_fire || load_uc_fire) begin
-        mshr_q[mshr_free_idx].state       <= MSHR_SEND_AR;
+        mshr_q[mshr_free_idx].state       <= MSHR_SEND_REQ;
         mshr_q[mshr_free_idx].is_uncached <= load_uc_fire;
         mshr_q[mshr_free_idx].poisoned    <= 1'b0;
         mshr_q[mshr_free_idx].line_addr   <= req_line;
         mshr_q[mshr_free_idx].exact_addr  <= req_addr;
         mshr_q[mshr_free_idx].exact_size  <= skid_req.size;
-        mshr_q[mshr_free_idx].beat_cnt    <= '0;
         mshr_q[mshr_free_idx].err_mask    <= '0;
         mshr_q[mshr_free_idx].waiter_mask <= (MAX_TIDS'(1) << req_tid);
         tid_woff_q[req_tid]               <= req_woff;
@@ -1109,7 +1129,7 @@ module vlsu_vl1d_axi_adapter
       // Store acceptance: poison matching in-flight MSHR (vL1D self-inval in sync-reset block)
       if (store_wcb_fire || store_uc_fire) begin
         for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin
-          if (((mshr_q[m].state == MSHR_SEND_AR) || (mshr_q[m].state == MSHR_REFILL)) &&
+          if (((mshr_q[m].state == MSHR_SEND_REQ) || (mshr_q[m].state == MSHR_REFILL)) &&
               !mshr_q[m].is_uncached && (mshr_q[m].line_addr == req_line) && !mshr_q[m].poisoned) begin
             mshr_q[m].poisoned <= 1'b1;
             cnt_mshr_poison_q  <= cnt_mshr_poison_q + 64'd1;
@@ -1185,7 +1205,7 @@ module vlsu_vl1d_axi_adapter
           cnt_snoop_inval_q <= cnt_snoop_inval_q + 64'd1;
         end
         for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin
-          if (((mshr_q[m].state == MSHR_SEND_AR) || (mshr_q[m].state == MSHR_REFILL)) &&
+          if (((mshr_q[m].state == MSHR_SEND_REQ) || (mshr_q[m].state == MSHR_REFILL)) &&
               !mshr_q[m].is_uncached && (mshr_q[m].line_addr == snoop_line) && !mshr_q[m].poisoned) begin
             mshr_q[m].poisoned <= 1'b1;
             cnt_mshr_poison_q  <= cnt_mshr_poison_q + 64'd1;
@@ -1194,32 +1214,22 @@ module vlsu_vl1d_axi_adapter
       end
 
       // -----------------------------------------------------------------------
-      // D. AXI4 AR Handshake & Refill R-Beat Collection + Atomic vL1D Install
+      // D. Read Request Handshake & Refill Beat Collection (install: section 7B)
       // -----------------------------------------------------------------------
-      if (ar_active_q) begin
-        if (axi_arready_i) begin
-          ar_active_q             <= 1'b0;
-          mshr_q[ar_idx_q].state  <= MSHR_REFILL;
+      if (rd_active_q) begin
+        if (rd_req_ready) begin
+          rd_active_q             <= 1'b0;
+          mshr_q[rd_idx_q].state  <= MSHR_REFILL;
         end
-      end else if (ar_cand_valid) begin
-        ar_active_q <= 1'b1;
-        ar_idx_q    <= ar_cand_idx;
+      end else if (rd_cand_valid) begin
+        rd_active_q <= 1'b1;
+        rd_idx_q    <= rd_cand_idx;
       end
 
-      if (axi_rvalid_i && axi_rready_o && (axi_rid_i < AXI_ID_W'(MSHR_DEPTH))) begin
-        automatic logic [MSHR_IDX_W-1:0] rid  = axi_rid_i[MSHR_IDX_W-1:0];
-        automatic logic [WORD_OFF_W-1:0] beat = mshr_q[rid].beat_cnt;
-        automatic logic                  berr = (axi_rresp_i != 2'b00);
-        automatic logic [WORDS_PER_LINE-1:0] nxt_err =
-            mshr_q[rid].err_mask | (berr ? (WORDS_PER_LINE'(1) << beat) : '0);
-
-        mshr_data_q[rid][beat] <= axi_rdata_i;
-        mshr_q[rid].err_mask   <= nxt_err;
-        mshr_q[rid].beat_cnt   <= beat + WORD_OFF_W'(1);
-
-        if (axi_rlast_i) begin
-          mshr_q[rid].state <= MSHR_DRAIN_RSP;
-        end
+      if (rd_rsp_valid) begin
+        mshr_data_q[rd_rsp_id][rd_rsp_beat] <= rd_rsp_data;
+        if (rd_rsp_err)  mshr_q[rd_rsp_id].err_mask[rd_rsp_beat] <= 1'b1;
+        if (rd_rsp_last) mshr_q[rd_rsp_id].state                 <= MSHR_DRAIN_RSP;
       end
 
       // -----------------------------------------------------------------------
