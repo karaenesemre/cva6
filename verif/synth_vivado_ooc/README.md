@@ -1,12 +1,12 @@
 # Vivado Out-of-Context (OOC) Synthesis Sandbox (`vlsu_ooc_top`)
 
-Self-contained Vivado OOC synthesis package for the host- and cache-agnostic RVV 1.0 VPU/VLSU core (`vpu_portable_top`) coupled to the 16 KiB Private Read-Only vL1D + 64 B WCB + AXI4 backend (`vlsu_vl1d_axi_adapter`).
+Self-contained Vivado OOC synthesis package for the host- and cache-agnostic RVV 1.0 VPU/VLSU core (`vpu_portable_top`) coupled to the 16 KiB Private Read-Only vL1D + 64 B WCB + AXI4 backend (`vlsu_vl1d_axi_adapter`, which wires `vl1d_wcb_core` to `vl1d_axi4_bridge`).
 
 No external CVA6, HPDCache, or CV-X-IF files are required—you can copy the entire `verif/synth_vivado_ooc/` folder anywhere on Windows or Linux and run Vivado directly.
 
 ## Contents
 
-- `rtl/` — Standalone portable VLSU + Private RO-vL1D RTL + flattened `vlsu_ooc_top.sv` wrapper (with Vivado BRAM/LUTRAM templates applied to `vlsu_vl1d_axi_adapter.sv` only inside this sandbox copy)
+- `rtl/` — Standalone portable VLSU + Private RO-vL1D RTL + flattened `vlsu_ooc_top.sv` wrapper; every file except the two `*_ooc_top.sv` wrappers is an identical copy of the one in `core/vlsu/`
 - `constraints/vlsu_ooc.xdc` — 50 MHz (`20.000 ns`) OOC clock and I/O boundary constraints
 - `synth_ooc.tcl` — Relocatable in-memory Vivado OOC synthesis & signoff report script
 - `reports/<top>/` — Auto-created on run (`timing_skid_paths.rpt`, `utilization.rpt`, `utilization_hier.rpt`, `timing_summary.rpt`, `latches.rpt`, `drc_methodology.rpt`)

@@ -53,6 +53,8 @@ set sv_files [list \
     [file join $rtl_dir vlsu_core.sv] \
     [file join $rtl_dir vpu_sequencer.sv] \
     [file join $rtl_dir vpu_portable_top.sv] \
+    [file join $rtl_dir vl1d_wcb_core.sv] \
+    [file join $rtl_dir vl1d_axi4_bridge.sv] \
     [file join $rtl_dir vlsu_vl1d_axi_adapter.sv] \
     [file join $rtl_dir vlsu_subsys_ooc_top.sv] \
     [file join $rtl_dir vlsu_ooc_top.sv] \

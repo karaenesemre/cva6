@@ -1,6 +1,6 @@
 # VLSU Devir Notu (Phase 4B ve bellek sıralama düzeltmeleri sonu)
 
-**Tarih:** 30 Aralık 2026. **Branch:** `exp/vlsu-portable-vl1d`. **Son RTL değişikliği:** `bc9cedbe1` (Tree-PLRU) üzerine store kapısının yeniden yazımı.
+**Tarih:** 30 Aralık 2026. **Branch:** `exp/vlsu-portable-vl1d`. **Son RTL değişikliği:** vL1D adaptörünün çekirdek ve AXI4 köprüsü olarak ayrılması (`b9b32de5c` ve sonrası).
 
 Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içindir. Sayıların tamamı [`vlsu_phase4b_report.md`](vlsu_phase4b_report.md) dosyasında, sıralama düzeltmeleri [`vlsu_memory_ordering_report.md`](vlsu_memory_ordering_report.md) dosyasında, önceki fazın sonuçları [`vlsu_phase4a_baseline.md`](vlsu_phase4a_baseline.md) dosyasındadır.
 
@@ -12,7 +12,24 @@ Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içi
 - **Fonksiyonel testlerin hepsi geçti.** Ara `rv64uv` testlerinde kalan kontroller 512 bitten uzun vektör istiyor (bir tanesi test hatası); Spike 512 bitte aynı sonucu veriyor.
 - **50 MHz henüz tutmuyor.** Alt sistem yaklaşık 45,5 MHz'de (WNS -1,960 ns, yalnızca sentez sonrası).
 - **Store kapısı yeniden yazıldı, davranış aynı.** Sıralama düzeltmeleriyle gelen `sel_store_req = req_store_valid && !host_order_stall` satırı alt sistemi 45,8'den 39,9 MHz'e düşürmüştü. Aynı koşul artık `req_store_valid` içinde.
-- **Sıradaki iş:** pipeline kesimleri (bölüm 6).
+- **vL1D adaptörü ikiye ayrıldı, davranış aynı.** Dış portları ve parametreleri değişmedi; hızlı testlerin her cycle'ında `2ab40bc95` ile bütün çıkışları aynı. Ayrıntılar aşağıda.
+- **Sıradaki iş:** ayrımın ağır doğrulaması (bölüm 6, madde 1), ardından pipeline kesimleri.
+
+### vL1D modülleri
+
+| Dosya (`core/vlsu/`) | İçerik |
+|---|---|
+| `vl1d_wcb_core.sv` | Skid, tag/data, Tree-PLRU, MSHR, WCB, uncached store, cevap sıralaması. AXI4'ü ve host'u bilmez |
+| `vl1d_axi4_bridge.sv` | AXI4 kanalları, beat sayaçları, port 4'e giden 16 byte'lık invalidation'lar, skaler store snoop'larının girişi |
+| `vlsu_vl1d_axi_adapter.sv` | İkisini bağlayan sarmalayıcı |
+
+Çekirdek ile köprü arasındaki kurallar:
+
+- **Araya register eklenmedi, skid'in önünde mantık yok.** Köprü, kabul ettiği yazmanın adres ve verisini numarasıyla çekirdekten okur.
+- **Okuma:** her beat satırdaki yerini (`rd_rsp_beat`) taşır, sıra serbesttir. AXI4 köprüsü hep 0'dan sayar.
+- **Yazma üç ayrı olayla biter:** `wr_data_done` (adres ve veri alındı), `wr_cmpl` (herkes görüyor; load'lar ve skaler store'lar ilerleyebilir), `wr_release` (WCB girişi boşaldı).
+- **Snoop:** `snp_req` ve `snp_rsp` valid/ready ile çalışır. CVA6 snoop'u tekrarlayamaz, bu yüzden köprü cevabı hep kabul eder ve `ready` hep 1 kalır. `ready` düşerse köprüdeki `a_snoop_lost` assertion'ı simülasyonu durdurur.
+- **`no_install`** (eski adı `poisoned`): refill sürerken satır değişti; bekleyen load'lar cevaplanır ama satır cache'e yazılmaz. Sayaç portunun adı (`vl1d_mshr_poison_o`) aynı kaldı.
 
 ## 2. Yapılanlar
 
@@ -61,7 +78,7 @@ Seçilmiş sonuçlar (cycle, seri gecikme):
 
 ### Test kuralı
 
-- **Varsayılan doğrulama (ara commit, küçük değişiklik): yalnızca hızlı testler.** `vlsu_stress` iki backend'de, `order-sync` ve SoC `L0` fonksiyonel testleri. Komutlar bölüm 7'de.
+- **Varsayılan doğrulama (ara commit, küçük değişiklik): yalnızca hızlı testler.** `vlsu_stress` iki backend'de, `order-sync`, SoC `L0` fonksiyonel testleri ve vL1D seti (`run_vl1d_quick.py`: coherence C1-C12, replacement P1-P4, tek başına `vl1d_wcb_core`, rastgele trafik; mutant yok). Komutlar bölüm 7'de.
 - **Ağır testler kullanıcı açıkça istemedikçe başlatılmaz:** mutantlar, `L20`-`L80` sweep, benchmark'lar, rastgele seed'ler.
 - Bir değişiklik için ağır testlerden biri gerekli görülürse önce kullanıcıya sorulur. Soruda tahmini süre ve kısa gerekçe bulunur; test ancak onaydan sonra başlar.
 
@@ -95,16 +112,22 @@ Süre tahmini için ölçülen değerler (30 Aralık 2026, 16 GB RAM, i7-12700H,
 6. **`shared` arka uçta bölge monitörü yok.** Mikro testlerin gecikmeli ölçümü `--full-latency` ister, yoksa araç hata verir.
 7. **`vlsu_elem_req_cnt` eski raporlarla karşılaştırılamaz.** Hızlı yolda artık element değil, 8 byte'a kadar beat sayıyor. Karşılaştırma için `vlsu_l1d_req_cnt` kullanılmalı.
 
+8. **Uncached store'un port 4 invalidation'ı kaybolabilir.** `B` cevabı geldiği cycle'da köprünün invalidation kuyruğu doluysa istek düşer ve HPDCache'te eski satır kalır. Bugün oluşmuyor, çünkü `vlsu_core` her isteği cacheable ve idempotent gönderiyor. Uncached vektör store'lar açılmadan önce düzeltilmeli (`vl1d_axi4_bridge.sv`, "Known gap").
+9. **WCB yazmalarının `BRESP` hatası yok sayılıyor.** Store'lar satır yazılmadan önce emekli olduğu için hata bir instruction'a bağlanamıyor ve hiçbir yere bildirilmiyor. Uncached store'lar hatayı cevapta taşıyor.
+
+8 ve 9 modül ayrımından önce de vardı; davranış değişmesin diye düzeltilmedi.
+
 ## 6. Sıradaki adımlar
 
-1. **RTL değişince Vivado sentezini yenile.** `verif/synth_vivado_ooc/` son RTL ile senkron ve tek başına yeterli:
+1. **Modül ayrımının ağır doğrulaması (onay bekliyor):** adaptördeki 7 mutant (M15, M16, M18, M19, M29, M36, M38), `vl1d` L0 ve L80 benchmark'ları, `vlsu_subsys_ooc_top` sentezi. Bölüm 5, madde 1'deki sayılar ayrımdan önceki RTL'e ait.
+2. **RTL değişince Vivado sentezini yenile.** `verif/synth_vivado_ooc/` son RTL ile senkron ve tek başına yeterli:
    ```powershell
    vivado -mode batch -nojournal -nolog -source synth_ooc.tcl
    ```
    Önce `reports/summary.txt`, sonra `reports/vlsu_subsys_ooc_top/timing_skid_paths.rpt` ve `reports/vlsu_core/timing_summary.rpt` dosyalarına bak.
-2. **Sonucu bölüm 5, madde 1'deki tabloyla karşılaştır.**
-3. **Pipeline register (öneri, henüz onaylanmadı).** Load ve store için adres hesabı ile sıralama kontrolleri arasına. Cycle kaybettirebilir; ayrı bir adım olarak planlanıp doğrulanmalı. Yalnızca mask yolu kaçarsa mask penceresini bir beat önceden register'lamak yeterli olabilir.
-4. **Phase 6:** cache, WCB ve MSHR boyutlarının profillere göre ayarlanması.
+3. **Sonucu bölüm 5, madde 1'deki tabloyla karşılaştır.**
+4. **Pipeline register (öneri, henüz onaylanmadı).** Load ve store için adres hesabı ile sıralama kontrolleri arasına. Cycle kaybettirebilir; ayrı bir adım olarak planlanıp doğrulanmalı. Yalnızca mask yolu kaçarsa mask penceresini bir beat önceden register'lamak yeterli olabilir.
+5. **Phase 6:** cache, WCB ve MSHR boyutlarının profillere göre ayarlanması.
 
 ## 7. Başka bilgisayarda kurulum
 
@@ -125,12 +148,18 @@ Hızlı testler (varsayılan doğrulama):
 # Stress (backend başına 84/84 beklenir, yaklaşık 1'er dakika)
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend vl1d_axi
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend direct
+# vL1D seti (yaklaşık 1 dakika). Adaptörü her cycle'da LOCKSTEP_REF (2ab40bc95) ile karşılaştırır; ref commit'i git geçmişinde olmalı.
+# Zamanlama bilerek değiştirildiğinde: --no-lockstep, ya da --ref <yeni commit>
+python3 verif/tb/vlsu_stress/run_vl1d_quick.py
+# Aynı karşılaştırma stress içinde: run_vlsu_stress.py --rebuild --backend vl1d_axi --lockstep
 # Order-sync (yaklaşık 1 dakika, result=PASS beklenir)
 PYTHONPATH=verif/tb/vlsu_stress python3 -c 'import run_mutation_test as m; ok, exe, log = m.build_order_sync_tb(m.VLSU_SRC_DIR, m.REPO_DIR / "build/order_sync", 4); print(exe if ok else log)'
 build/order_sync/Vtb_vlsu_order_sync
 # SoC L0 fonksiyonel testleri (14 program, rastgele seed yok)
 verif/tb/vlsu_bench/build_sim.sh build/sim_quick
 python3 verif/tb/vlsu_bench/run_vlsu_bench.py --sim quick=build/sim_quick/Variane_testharness --out build/quick --lat 0 --set tests
+# Aynı testler SoC içinde lockstep ile: build_sim.sh'tan önce
+export VFLAGS=$(python3 -c "import sys; sys.path.insert(0,'verif/tb/vlsu_stress'); import run_vlsu_stress as s; print(*s.lockstep_files(s.REPO_DIR / 'build/soc_lockstep'))")
 ```
 
 Ağır testler (yalnızca kullanıcı isterse veya onaylarsa, bölüm 4):
