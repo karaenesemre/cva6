@@ -89,6 +89,15 @@ module vl1d_axi4_bridge #(
     output logic                              busy_o,          // completed writes the host cannot see yet
 
     // -------------------------------------------------------------------------
+    // 1c. Cache side: snoops
+    // -------------------------------------------------------------------------
+    output logic                              snp_req_valid_o,
+    input  logic                              snp_req_ready_i,
+    output logic [ADDR_W-1:0]                 snp_req_addr_o,
+    input  logic                              snp_rsp_valid_i,
+    output logic                              snp_rsp_ready_o,
+
+    // -------------------------------------------------------------------------
     // 2. AXI4
     // -------------------------------------------------------------------------
     output logic                              axi_arvalid_o,
@@ -128,8 +137,12 @@ module vl1d_axi4_bridge #(
     input  logic [1:0]                        axi_bresp_i,
 
     // -------------------------------------------------------------------------
-    // 3. Host data cache: line invalidations after the write response
+    // 3. Host data cache: scalar store snoops in, line invalidations out after the write response
     // -------------------------------------------------------------------------
+    // A pulse in the cycle in which the host cache accepts a store or AMO. It cannot be held back.
+    input  logic                              snoop_inval_valid_i,
+    input  logic [ADDR_W-1:0]                 snoop_inval_addr_i,
+
     output logic                              host_inval_req_valid_o,
     input  logic                              host_inval_req_ready_i,
     output logic [ADDR_W-1:0]                 host_inval_req_addr_o,
@@ -348,7 +361,23 @@ module vl1d_axi4_bridge #(
     /* verilator lint_on UNUSEDSIGNAL */
   end
 
+  // ---------------------------------------------------------------------------
+  // 5. Scalar store snoops, passed on in the same cycle. The host waits for no answer, so the response is always
+  //    taken; this keeps the cache ready for a snoop in every cycle.
+  // ---------------------------------------------------------------------------
+  assign snp_req_valid_o = snoop_inval_valid_i;
+  assign snp_req_addr_o  = snoop_inval_addr_i;
+  assign snp_rsp_ready_o = 1'b1;
+
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic unused_snp_rsp;
+  assign unused_snp_rsp = &{1'b0, snp_req_ready_i, snp_rsp_valid_i};
+  /* verilator lint_on UNUSEDSIGNAL */
+
 `ifndef SYNTHESIS
+  // The host cannot repeat a snoop: one that is not taken at once is lost, and with it coherence
+  a_snoop_lost : assert property (@(posedge clk_i) disable iff (!rst_ni) !(snp_req_valid_o && !snp_req_ready_i))
+  else $fatal(1, "[vl1d_axi4_bridge] snoop not accepted in its only cycle");
   initial begin
     a_rd_ids_fit : assert (MSHR_DEPTH <= (1 << AXI_ID_W))
     else $fatal(1, "[vl1d_axi4_bridge] AXI_ID_W too small for the MSHRs");

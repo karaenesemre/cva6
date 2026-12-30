@@ -728,6 +728,24 @@ def build_plru_tb(rtl_dir: Path, obj_dir: Path, jobs: int, ways: int = 4) -> Tup
     return build_coherence_tb(rtl_dir, obj_dir, jobs, "tb_vlsu_vl1d_plru.cpp", ways)
 
 
+def build_core_tb(rtl_dir: Path, obj_dir: Path, jobs: int, opt: str = "-O2") -> Tuple[bool, Optional[Path], str]:
+    """vl1d_wcb_core alone at its own interface."""
+    if obj_dir.exists():
+        shutil.rmtree(obj_dir)
+    top = "tb_vl1d_wcb_core_wrap"
+    cmd = (
+        ["verilator", "--cc", "--exe", "--build", "--assert", "-j", str(jobs), "--Mdir", str(obj_dir), "--top-module", top]
+        + VERILATOR_COMMON_FLAGS
+        + ["-CFLAGS", f"{opt} -std=c++17"]
+        + [str(rtl_dir / "vlsu_if_pkg.sv"), str(rtl_dir / "vl1d_wcb_core.sv")]
+        + [str(SCRIPT_DIR / f"{top}.sv"), str(SCRIPT_DIR / "tb_vl1d_wcb_core.cpp")]
+    )
+    res = subprocess.run(cmd, cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    exe = obj_dir / f"V{top}"
+    ok = (res.returncode == 0) and exe.exists()
+    return ok, (exe if ok else None), res.stdout
+
+
 def run_coherence_check(exe: Path, timeout_s: int, name: str = "coherence C1-C12") -> Tuple[bool, Optional[dict], str]:
     timed_out = False
     try:

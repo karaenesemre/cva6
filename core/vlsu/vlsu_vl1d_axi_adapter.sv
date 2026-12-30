@@ -148,6 +148,10 @@ module vlsu_vl1d_axi_adapter
   logic [WCB_DEPTH-1:0][VL1D_LINE_BYTES/SECTOR_BYTES-1:0] wr_sectors;
   logic                                                   uc_wr_credit;
 
+  // Snoops
+  logic                                                   snp_req_valid, snp_req_ready, snp_rsp_valid, snp_rsp_ready;
+  logic [ADDR_W-1:0]                                      snp_req_addr;
+
   // The core frees an entry on the clock edge on which the bridge takes over, so the OR has no gap
   logic                                                   core_busy, bridge_busy;
   assign vl1d_st_busy_o = core_busy || bridge_busy;
@@ -207,8 +211,11 @@ module vlsu_vl1d_axi_adapter
       .wr_inval_id_i       (wr_inval_id),
       .wr_inval_addr_o     (wr_inval_addr),
       .uc_wr_credit_i      (uc_wr_credit),
-      .snoop_inval_valid_i,
-      .snoop_inval_addr_i,
+      .snp_req_valid_i     (snp_req_valid),
+      .snp_req_ready_o     (snp_req_ready),
+      .snp_req_addr_i      (snp_req_addr),
+      .snp_rsp_valid_o     (snp_rsp_valid),
+      .snp_rsp_ready_i     (snp_rsp_ready),
       .drain_i             (host_drain_wcb_i),
       .ext_st_valid_i      (host_st_valid_i),
       .ext_st_addr_i       (host_st_addr_i),
@@ -266,6 +273,13 @@ module vlsu_vl1d_axi_adapter
       .wr_inval_addr_i   (wr_inval_addr),
       .uc_wr_credit_o    (uc_wr_credit),
       .busy_o            (bridge_busy),
+      .snp_req_valid_o   (snp_req_valid),
+      .snp_req_ready_i   (snp_req_ready),
+      .snp_req_addr_o    (snp_req_addr),
+      .snp_rsp_valid_i   (snp_rsp_valid),
+      .snp_rsp_ready_o   (snp_rsp_ready),
+      .snoop_inval_valid_i,
+      .snoop_inval_addr_i,
       .axi_arvalid_o,
       .axi_arready_i,
       .axi_arid_o,

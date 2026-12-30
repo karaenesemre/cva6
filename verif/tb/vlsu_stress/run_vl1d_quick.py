@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Quick checks of the private vL1D: coherence C1-C12, replacement P1-P4 (1, 2, 4 and 8 ways) and, in lockstep
-only, random traffic with a fixed seed. No mutants.
+Quick checks of the private vL1D: coherence C1-C12, replacement P1-P4 (1, 2, 4 and 8 ways), vl1d_wcb_core
+alone and, in lockstep only, random traffic with a fixed seed. No mutants.
 
-By default every bench also runs in lockstep with the adapter of LOCKSTEP_REF: one output bit that differs
+By default every bench but the standalone one also runs in lockstep with the adapter of LOCKSTEP_REF: one output bit that differs
 in one cycle fails the run. After an intended change of the adapter's timing use --no-lockstep, or --ref
 with a newer commit.
 """
@@ -37,7 +37,10 @@ def main() -> int:
     def bench(item):
         name, cpp, ways = item
         t0 = time.time()
-        ok, exe, log = mut.build_coherence_tb(mut.VLSU_SRC_DIR, out / f"obj_{name}", 4, cpp, ways, extra, "-O1")
+        if name == "core":
+            ok, exe, log = mut.build_core_tb(mut.VLSU_SRC_DIR, out / "obj_core", 4, "-O1")
+        else:
+            ok, exe, log = mut.build_coherence_tb(mut.VLSU_SRC_DIR, out / f"obj_{name}", 4, cpp, ways, extra, "-O1")
         (out / f"{name}.build.log").write_text(log, encoding="utf-8")
         if not ok:
             errors = [ln for ln in log.splitlines() if "%Error" in ln or "error:" in ln]
@@ -45,11 +48,15 @@ def main() -> int:
         ok, fail, log = mut.run_coherence_check(exe, a.timeout, name)
         (out / f"{name}.log").write_text(log, encoding="utf-8")
         steps = [ln for ln in log.splitlines() if "[vl1d_lockstep] 0 differences" in ln]
-        if ok and extra and not steps:
+        if name == "core":
+            steps = [ln for ln in log.splitlines() if "result=PASS" in ln]
+            ok = ok and bool(steps)
+        elif ok and extra and not steps:
             return name, False, "the lockstep checker did not report", time.time() - t0
         return name, ok, (steps[-1] if steps else "") if ok else fail["signature"], time.time() - t0
 
     items = [("coherence", "tb_vlsu_vl1d_coherence.cpp", 4)]
+    items.append(("core", "tb_vl1d_wcb_core.cpp", 4))
     items += [(f"plru_w{w}", "tb_vlsu_vl1d_plru.cpp", w) for w in mut.PLRU_WAYS]
     if extra:
         items.append(("fuzz", "tb_vlsu_vl1d_fuzz.cpp", 4))

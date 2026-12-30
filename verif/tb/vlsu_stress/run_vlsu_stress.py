@@ -122,14 +122,17 @@ def assemble_and_disasm(asm_path: Path, out_dir: Path) -> Tuple[Path, Dict[int, 
 
 def lockstep_files(out_dir: Path, ref: str = LOCKSTEP_REF) -> List[Path]:
     """Write the adapter of commit `ref`, renamed, and return it with the checker that binds it to every adapter."""
-    name = "vlsu_vl1d_axi_adapter"
-    src = subprocess.run(["git", "show", f"{ref}:core/vlsu/{name}.sv"], cwd=REPO_DIR,
-                         stdout=subprocess.PIPE, text=True, check=True).stdout
-    if src.count(f"module {name}\n") != 1 or src.count("\nmodule ") != 1:
-        sys.exit(f"{name}.sv of {ref} is not a single module, so it cannot serve as the lockstep reference")
+    top = "vlsu_vl1d_axi_adapter"
+    show = [subprocess.run(["git", "show", f"{ref}:core/vlsu/{f}"], cwd=REPO_DIR, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True) for f in VL1D_SRCS]
+    src = "\n".join(r.stdout for r in show if r.returncode == 0)  # older commits have fewer files
+    modules = re.findall(r"^module (\w+)", src, re.M)
+    if top not in modules:
+        sys.exit(f"{top}.sv not found in {ref}, so it cannot serve as the lockstep reference")
+    src = re.sub(r"\b(" + "|".join(modules) + r")\b", r"\1_ref", src)
     out_dir.mkdir(parents=True, exist_ok=True)
-    ref_path = out_dir / f"{name}_ref.sv"
-    ref_path.write_text(src.replace(f"module {name}\n", f"module {name}_ref\n"), encoding="utf-8")
+    ref_path = out_dir / f"{top}_ref.sv"
+    ref_path.write_text(src, encoding="utf-8")
     return [ref_path, SCRIPT_DIR / "vl1d_lockstep.sv"]
 
 

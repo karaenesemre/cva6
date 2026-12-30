@@ -116,8 +116,14 @@ module vl1d_wcb_core
     // -------------------------------------------------------------------------
     // 4. Coherence & ordering
     // -------------------------------------------------------------------------
-    input  logic                              snoop_inval_valid_i,
-    input  logic [ADDR_W-1:0]                 snoop_inval_addr_i,
+    // Another agent has written this line. The response comes once no later lookup can return the old data; there
+    // is nothing else to report, because the vL1D holds only clean lines. Ready depends on the response channel
+    // alone, never on the progress of own requests, so a snoop cannot deadlock against a refill or a write.
+    input  logic                              snp_req_valid_i,
+    output logic                              snp_req_ready_o,
+    input  logic [ADDR_W-1:0]                 snp_req_addr_i,
+    output logic                              snp_rsp_valid_o,
+    input  logic                              snp_rsp_ready_i,
 
     input  logic                              drain_i,            // write out all WCB lines now
 
@@ -319,11 +325,12 @@ module vl1d_wcb_core
   logic [WCB_IDX_W-1:0] wcb_rr_q;
 
   // Uncacheable / ordered single-beat store tracker
-  typedef enum logic [1:0] {
-    UC_ST_IDLE     = 2'd0,
-    UC_ST_SEND = 2'd1,
-    UC_ST_WAIT_CMPL   = 2'd2,
-    UC_ST_RSP      = 2'd3
+  typedef enum logic [2:0] {
+    UC_ST_IDLE      = 3'd0,
+    UC_ST_SEND      = 3'd1,  // offered to the bridge
+    UC_ST_ISSUED    = 3'd2,  // accepted, address or data not taken yet
+    UC_ST_WAIT_CMPL = 3'd3,
+    UC_ST_RSP       = 3'd4
   } uc_st_state_e;
 
   uc_st_state_e        uc_st_state_q;
@@ -385,17 +392,28 @@ module vl1d_wcb_core
   assign req_woff         = req_addr[WORD_BYTES_W +: WORD_OFF_W];
   assign req_tid          = skid_req.tid[TID_W-1:0];
 
+  // Snoop handshake: the lookup takes one cycle, the response follows in the next
+  logic snoop_fire;
+  logic snp_rsp_valid_q;
+  assign snp_req_ready_o = !snp_rsp_valid_q || snp_rsp_ready_i;
+  assign snp_rsp_valid_o = snp_rsp_valid_q;
+  assign snoop_fire      = snp_req_valid_i && snp_req_ready_o;
+  always_ff @(posedge clk_i) begin
+    if (!rst_ni)              snp_rsp_valid_q <= 1'b0;
+    else if (snp_req_ready_o) snp_rsp_valid_q <= snp_req_valid_i;
+  end
+
   // Snoop address decomposition (sub-line offset bits intentionally ignored for 64 B invalidation)
   logic [LINE_ADDR_W-1:0] snoop_line;
   logic [SET_W-1:0]       snoop_set;
   logic [TAG_W-1:0]       snoop_tag;
-  assign snoop_line = snoop_inval_addr_i[ADDR_W-1:BYTE_OFF_W];
-  assign snoop_set  = snoop_inval_addr_i[BYTE_OFF_W +: SET_W];
-  assign snoop_tag  = snoop_inval_addr_i[BYTE_OFF_W + SET_W +: TAG_W];
+  assign snoop_line = snp_req_addr_i[ADDR_W-1:BYTE_OFF_W];
+  assign snoop_set  = snp_req_addr_i[BYTE_OFF_W +: SET_W];
+  assign snoop_tag  = snp_req_addr_i[BYTE_OFF_W + SET_W +: TAG_W];
 
   /* verilator lint_off UNUSEDSIGNAL */
   logic unused_subline_bits;
-  assign unused_subline_bits = &{1'b0, snoop_inval_addr_i[BYTE_OFF_W-1:0],
+  assign unused_subline_bits = &{1'b0, snp_req_addr_i[BYTE_OFF_W-1:0],
                                  ext_st_addr_i[BYTE_OFF_W-1:0], skid_req.bufferable};
   /* verilator lint_on UNUSEDSIGNAL */
 
@@ -463,7 +481,7 @@ module vl1d_wcb_core
       end else if (!mshr_q[m].is_uncached && (mshr_q[m].line_addr == req_line)) begin
         if (((mshr_q[m].state == MSHR_SEND_REQ) || (mshr_q[m].state == MSHR_REFILL)) &&
             !mshr_q[m].no_install &&
-            !(snoop_inval_valid_i && (snoop_line == req_line))) begin
+            !(snoop_fire && (snoop_line == req_line))) begin
           mshr_merge_hit = 1'b1;
           mshr_merge_idx = MSHR_IDX_W'(m);
         end else begin
@@ -530,19 +548,19 @@ module vl1d_wcb_core
                                   (wcb_q[i].line_addr == ext_st_line);
   end
   assign ext_st_conflict_o = (|ext_st_wcb_match) ||
-                              ((uc_st_state_q inside {UC_ST_SEND, UC_ST_WAIT_CMPL}) &&
+                              ((uc_st_state_q inside {UC_ST_SEND, UC_ST_ISSUED, UC_ST_WAIT_CMPL}) &&
                                (uc_st_addr_q[ADDR_W-1:BYTE_OFF_W] == ext_st_line));
 
   // Same-line UC store hazard check
   logic uc_st_line_hit;
   logic uc_st_busy;
   assign uc_st_busy     = (uc_st_state_q != UC_ST_IDLE);
-  assign uc_st_line_hit = ((uc_st_state_q == UC_ST_SEND) || (uc_st_state_q == UC_ST_WAIT_CMPL)) &&
+  assign uc_st_line_hit = (uc_st_state_q inside {UC_ST_SEND, UC_ST_ISSUED, UC_ST_WAIT_CMPL}) &&
                           (uc_st_addr_q[ADDR_W-1:BYTE_OFF_W] == req_line);
 
   // Same-cycle snoop collision with incoming request
   logic snoop_req_same_line;
-  assign snoop_req_same_line = snoop_inval_valid_i && (snoop_line == req_line);
+  assign snoop_req_same_line = snoop_fire && (snoop_line == req_line);
 
   // Response channel readiness & acceptance decisions
   logic st_rsp_full;
@@ -694,7 +712,7 @@ module vl1d_wcb_core
   else $error("[vl1d_hit] pending hit response overwritten");
   // No lookup may hit on a line that is being invalidated in the same cycle
   a_hit_no_snoop : assert property (@(posedge clk_i) disable iff (!rst_ni)
-      load_hit_fire |-> !(snoop_inval_valid_i && (snoop_line == req_line)))
+      load_hit_fire |-> !(snoop_fire && (snoop_line == req_line)))
   else $error("[vl1d_hit] hit accepted during a snoop of the same line");
 `endif
 
@@ -841,7 +859,7 @@ module vl1d_wcb_core
     automatic logic [MSHR_IDX_W-1:0]     rid            = rd_rsp_id_i;
     automatic logic [WORDS_PER_LINE-1:0] nxt_err        = mshr_q[rid].err_mask |
                                                           (rd_rsp_err_i ? (WORDS_PER_LINE'(1) << rd_rsp_beat_i) : '0);
-    automatic logic                      same_cyc_snoop = snoop_inval_valid_i && (snoop_line == mshr_q[rid].line_addr);
+    automatic logic                      same_cyc_snoop = snoop_fire && (snoop_line == mshr_q[rid].line_addr);
     automatic logic                      same_cyc_store = (store_wcb_fire || store_uc_fire) && (req_line == mshr_q[rid].line_addr);
     automatic logic                      eff_no_install   = mshr_q[rid].no_install || same_cyc_snoop || same_cyc_store;
     automatic logic                      any_beat_err   = (nxt_err != '0);
@@ -903,7 +921,7 @@ module vl1d_wcb_core
       if ((store_wcb_fire || store_uc_fire) && vl1d_hit) begin
         valid_q[req_set][vl1d_hit_way] <= 1'b0;
       end
-      if (snoop_inval_valid_i && snoop_vl1d_hit) begin
+      if (snoop_fire && snoop_vl1d_hit) begin
         valid_q[snoop_set][snoop_vl1d_way] <= 1'b0;
       end
       if (vl1d_install_en) begin
@@ -1099,7 +1117,7 @@ module vl1d_wcb_core
       // -----------------------------------------------------------------------
       // C. Snoop Invalidation (Non-Stalling: refills under way are not installed; vL1D clear in sync-reset block)
       // -----------------------------------------------------------------------
-      if (snoop_inval_valid_i) begin
+      if (snoop_fire) begin
         if (snoop_vl1d_hit) begin
           cnt_snoop_inval_q <= cnt_snoop_inval_q + 64'd1;
         end
@@ -1134,7 +1152,9 @@ module vl1d_wcb_core
       // -----------------------------------------------------------------------
       // E. Writes: acceptance by the bridge, data taken, completion, release
       // -----------------------------------------------------------------------
-      if (wr_req_valid_o && wr_req_ready_i && (wr_req_id_o != UC_WR_ID)) begin
+      if (wr_req_valid_o && wr_req_ready_i && (wr_req_id_o == UC_WR_ID)) begin
+        uc_st_state_q <= UC_ST_ISSUED;
+      end else if (wr_req_valid_o && wr_req_ready_i) begin
         wcb_q[wcb_drain_cand_idx].state <= WCB_DRAIN;
         wcb_rr_q                        <= wcb_drain_cand_idx + WCB_IDX_W'(1);
         cnt_wcb_flush_q                 <= cnt_wcb_flush_q + 64'd1;
