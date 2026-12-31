@@ -212,6 +212,7 @@ def build_verilator_vl1d(build_dir: Path, rebuild: bool = False, st_tids: int = 
         REPO_DIR / "core" / "vlsu" / "vpu_portable_top.sv",
         *[REPO_DIR / "core" / "vlsu" / f for f in VL1D_SRCS],
         SCRIPT_DIR / "tb_vlsu_vl1d_stress_wrap.sv",
+        SCRIPT_DIR / "vl1d_sva.sv",
         *(lockstep_files(build_dir, lockstep) if lockstep else []),
     ]
     cpp_file = SCRIPT_DIR / "tb_vlsu_vl1d_stress.cpp"

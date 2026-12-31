@@ -13,6 +13,7 @@ Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içi
 - **50 MHz henüz tutmuyor.** Alt sistem yaklaşık 45,5 MHz'de (WNS -1,987 ns, yalnızca sentez sonrası).
 - **Store kapısı yeniden yazıldı, davranış aynı.** Sıralama düzeltmeleriyle gelen `sel_store_req = req_store_valid && !host_order_stall` satırı alt sistemi 45,8'den 39,9 MHz'e düşürmüştü. Aynı koşul artık `req_store_valid` içinde.
 - **vL1D adaptörü ikiye ayrıldı, davranış aynı.** Dış portları ve parametreleri değişmedi; hızlı testlerin her cycle'ında `2ab40bc95` ile bütün çıkışları aynı. Adaptörün 7 mutantı yakalandı; L0 ve L80 benchmark'larında 742 değerin hepsi aynı. Ayrıntılar aşağıda, sentez bölüm 5, madde 1'de.
+- **vL1D denetimi lockstep'ten bağımsız.** Rastgele trafik her load'u kelimenin geçmişiyle, her AXI4 yazmasını kabul edilen store'larla karşılaştırıyor. `vl1d_sva.sv` AXI4, MSHR, WCB ve skaler store kurallarını denetliyor. Adaptörün zamanlaması bilerek değişince de geçerli kalıyorlar: repo dışındaki erken cevap ve next-line prefetch prototipleri bu denetimlerden geçti, bozuk veri orada da yakalandı. Prefetch eklenirse bench'in "her okumayı bekleyen bir load var" şartı gevşetilmeli.
 - **Sıradaki iş:** pipeline kesimleri (bölüm 6).
 
 ### vL1D modülleri
@@ -78,7 +79,7 @@ Seçilmiş sonuçlar (cycle, seri gecikme):
 
 ### Test kuralı
 
-- **Varsayılan doğrulama (ara commit, küçük değişiklik): yalnızca hızlı testler.** `vlsu_stress` iki backend'de, `order-sync`, SoC `L0` fonksiyonel testleri ve vL1D seti (`run_vl1d_quick.py`: coherence C1-C12, replacement P1-P4, tek başına `vl1d_wcb_core`, rastgele trafik; mutant yok). Komutlar bölüm 7'de.
+- **Varsayılan doğrulama (ara commit, küçük değişiklik): yalnızca hızlı testler.** `vlsu_stress` iki backend'de, `order-sync`, SoC `L0` fonksiyonel testleri ve vL1D seti (`run_vl1d_quick.py`: coherence C1-C12, replacement P1-P4, tek başına `vl1d_wcb_core`, rastgele trafik; mutant yok). `vl1d_sva.sv` vL1D setinde ve stress'te kendiliğinden, SoC'de `VFLAGS` ile bağlanıyor. Komutlar bölüm 7'de.
 - **Ağır testler kullanıcı açıkça istemedikçe başlatılmaz:** mutantlar, `L20`-`L80` sweep, benchmark'lar, rastgele seed'ler.
 - Bir değişiklik için ağır testlerden biri gerekli görülürse önce kullanıcıya sorulur. Soruda tahmini süre ve kısa gerekçe bulunur; test ancak onaydan sonra başlar.
 
@@ -114,7 +115,7 @@ Süre tahmini için ölçülen değerler (30 Aralık 2026, 16 GB RAM, i7-12700H,
 6. **`shared` arka uçta bölge monitörü yok.** Mikro testlerin gecikmeli ölçümü `--full-latency` ister, yoksa araç hata verir.
 7. **`vlsu_elem_req_cnt` eski raporlarla karşılaştırılamaz.** Hızlı yolda artık element değil, 8 byte'a kadar beat sayıyor. Karşılaştırma için `vlsu_l1d_req_cnt` kullanılmalı.
 
-8. **Uncached store'un port 4 invalidation'ı kaybolabilir.** `B` cevabı geldiği cycle'da köprünün invalidation kuyruğu doluysa istek düşer ve HPDCache'te eski satır kalır. Bugün oluşmuyor, çünkü `vlsu_core` her isteği cacheable ve idempotent gönderiyor. Uncached vektör store'lar açılmadan önce düzeltilmeli (`vl1d_axi4_bridge.sv`, "Known gap").
+8. **Uncached store'un port 4 invalidation'ı kaybolabilir.** `B` cevabı geldiği cycle'da köprünün invalidation kuyruğu doluysa istek düşer ve HPDCache'te eski satır kalır. Bugün oluşmuyor, çünkü `vlsu_core` her isteği cacheable ve idempotent gönderiyor. Uncached vektör store'lar açılmadan önce düzeltilmeli (`vl1d_axi4_bridge.sv`, "Known gap"). Rastgele trafik bu durumu oluşturuyor; hata vermiyor, sayıyor (`uncached_invals_lost`, 1 milyon cycle'da 16). Köprü düzeltilince `tb_vlsu_vl1d_fuzz.cpp` içindeki istisna kalkmalı, `vl1d_sva.sv` içindeki sayaç da assertion olmalı.
 9. **WCB yazmalarının `BRESP` hatası yok sayılıyor.** Store'lar satır yazılmadan önce emekli olduğu için hata bir instruction'a bağlanamıyor ve hiçbir yere bildirilmiyor. Uncached store'lar hatayı cevapta taşıyor.
 
 8 ve 9 modül ayrımından önce de vardı; davranış değişmesin diye düzeltilmedi.
@@ -149,15 +150,16 @@ Hızlı testler (varsayılan doğrulama):
 # Stress (backend başına 84/84 beklenir, yaklaşık 1'er dakika)
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend vl1d_axi
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend direct
-# vL1D seti (yaklaşık 1 dakika). Adaptörü her cycle'da LOCKSTEP_REF (2ab40bc95) ile karşılaştırır; ref commit'i git geçmişinde olmalı.
-# Zamanlama bilerek değiştirildiğinde: --no-lockstep, ya da --ref <yeni commit>
+# vL1D seti (yaklaşık yarım dakika). Adaptörü her cycle'da LOCKSTEP_REF (2ab40bc95) ile karşılaştırır; ref commit'i git geçmişinde olmalı.
+# Zamanlama bilerek değiştirildiğinde: --no-lockstep, ya da --ref <yeni commit>. Diğer bütün denetimler açık kalır.
+# Rastgele trafik ayrıca bozuk okuma verisi, bozuk yazma verisi ve atlanan snoop ile koşulur; bu üç koşunun hata vermesi beklenir.
 python3 verif/tb/vlsu_stress/run_vl1d_quick.py
 # Aynı karşılaştırma stress içinde: run_vlsu_stress.py --rebuild --backend vl1d_axi --lockstep
 # Order-sync (yaklaşık 1 dakika, result=PASS beklenir)
 PYTHONPATH=verif/tb/vlsu_stress python3 -c 'import run_mutation_test as m; ok, exe, log = m.build_order_sync_tb(m.VLSU_SRC_DIR, m.REPO_DIR / "build/order_sync", 4); print(exe if ok else log)'
 build/order_sync/Vtb_vlsu_order_sync
-# SoC L0 fonksiyonel testleri (14 program, rastgele seed yok)
-verif/tb/vlsu_bench/build_sim.sh build/sim_quick
+# SoC L0 fonksiyonel testleri (14 program, rastgele seed yok; vL1D kuralları bağlı)
+VFLAGS="$PWD/verif/tb/vlsu_stress/vl1d_sva.sv" verif/tb/vlsu_bench/build_sim.sh build/sim_quick
 python3 verif/tb/vlsu_bench/run_vlsu_bench.py --sim quick=build/sim_quick/Variane_testharness --out build/quick --lat 0 --set tests
 # Aynı testler SoC içinde lockstep ile: build_sim.sh'tan önce
 export VFLAGS=$(python3 -c "import sys; sys.path.insert(0,'verif/tb/vlsu_stress'); import run_vlsu_stress as s; print(*s.lockstep_files(s.REPO_DIR / 'build/soc_lockstep'))")

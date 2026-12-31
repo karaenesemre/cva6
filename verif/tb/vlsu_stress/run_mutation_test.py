@@ -728,7 +728,8 @@ def build_plru_tb(rtl_dir: Path, obj_dir: Path, jobs: int, ways: int = 4) -> Tup
     return build_coherence_tb(rtl_dir, obj_dir, jobs, "tb_vlsu_vl1d_plru.cpp", ways)
 
 
-def build_core_tb(rtl_dir: Path, obj_dir: Path, jobs: int, opt: str = "-O2") -> Tuple[bool, Optional[Path], str]:
+def build_core_tb(rtl_dir: Path, obj_dir: Path, jobs: int, opt: str = "-O2",
+                  extra: List[Path] = ()) -> Tuple[bool, Optional[Path], str]:
     """vl1d_wcb_core alone at its own interface."""
     if obj_dir.exists():
         shutil.rmtree(obj_dir)
@@ -738,7 +739,7 @@ def build_core_tb(rtl_dir: Path, obj_dir: Path, jobs: int, opt: str = "-O2") -> 
         + VERILATOR_COMMON_FLAGS
         + ["-CFLAGS", f"{opt} -std=c++17"]
         + [str(rtl_dir / "vlsu_if_pkg.sv"), str(rtl_dir / "vl1d_wcb_core.sv")]
-        + [str(SCRIPT_DIR / f"{top}.sv"), str(SCRIPT_DIR / "tb_vl1d_wcb_core.cpp")]
+        + [str(SCRIPT_DIR / f"{top}.sv"), *map(str, extra), str(SCRIPT_DIR / "tb_vl1d_wcb_core.cpp")]
     )
     res = subprocess.run(cmd, cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     exe = obj_dir / f"V{top}"
@@ -746,10 +747,11 @@ def build_core_tb(rtl_dir: Path, obj_dir: Path, jobs: int, opt: str = "-O2") -> 
     return ok, (exe if ok else None), res.stdout
 
 
-def run_coherence_check(exe: Path, timeout_s: int, name: str = "coherence C1-C12") -> Tuple[bool, Optional[dict], str]:
+def run_coherence_check(exe: Path, timeout_s: int, name: str = "coherence C1-C12",
+                        args: List[str] = ()) -> Tuple[bool, Optional[dict], str]:
     timed_out = False
     try:
-        res = subprocess.run([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout_s)
+        res = subprocess.run([str(exe), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout_s)
         out, rc = res.stdout, res.returncode
     except subprocess.TimeoutExpired as e:
         out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")

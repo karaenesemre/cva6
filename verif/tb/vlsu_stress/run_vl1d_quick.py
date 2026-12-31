@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
 Quick checks of the private vL1D: coherence C1-C12, replacement P1-P4 (1, 2, 4 and 8 ways), vl1d_wcb_core
-alone and, in lockstep only, random traffic with a fixed seed. No mutants.
+alone, and random traffic at the AXI4 port with a fixed seed. No mutants.
 
-By default every bench but the standalone one also runs in lockstep with the adapter of LOCKSTEP_REF: one output bit that differs
-in one cycle fails the run. After an intended change of the adapter's timing use --no-lockstep, or --ref
-with a newer commit.
+The rules in vl1d_sva.sv are bound in every bench. The random traffic is repeated with spoiled read data, write
+data and snoops; each of these runs has to fail, which shows that its checks work.
+
+By default every bench but the standalone one also runs in lockstep with the adapter of LOCKSTEP_REF: one output
+bit that differs in one cycle fails the run. After an intended change of the adapter's timing use --no-lockstep,
+or --ref with a newer commit; all other checks stay on.
 """
 
 from __future__ import annotations
@@ -17,6 +20,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+SVA = SCRIPT_DIR / "vl1d_sva.sv"
+# What the random traffic can be told to spoil, and the message that must follow
+SPOILED = {"rdata": "returned stale or wrong data", "wdata": "is not the merge of the accepted stores",
+           "snoop": "returned stale or wrong data"}
 sys.path.insert(0, str(SCRIPT_DIR))
 import run_mutation_test as mut  # noqa: E402
 import run_vlsu_stress as stress  # noqa: E402
@@ -32,34 +39,41 @@ def main() -> int:
 
     out = stress.REPO_DIR / "build" / "vl1d_quick"
     out.mkdir(parents=True, exist_ok=True)
-    extra = [] if a.no_lockstep else stress.lockstep_files(out, a.ref)
+    lockstep = [] if a.no_lockstep else stress.lockstep_files(out, a.ref)
 
     def bench(item):
         name, cpp, ways = item
         t0 = time.time()
         if name == "core":
-            ok, exe, log = mut.build_core_tb(mut.VLSU_SRC_DIR, out / "obj_core", 4, "-O1")
+            ok, exe, log = mut.build_core_tb(mut.VLSU_SRC_DIR, out / "obj_core", 4, "-O1", [SVA])
         else:
-            ok, exe, log = mut.build_coherence_tb(mut.VLSU_SRC_DIR, out / f"obj_{name}", 4, cpp, ways, extra, "-O1")
+            ok, exe, log = mut.build_coherence_tb(mut.VLSU_SRC_DIR, out / f"obj_{name}", 4, cpp, ways, [SVA, *lockstep], "-O1")
         (out / f"{name}.build.log").write_text(log, encoding="utf-8")
         if not ok:
             errors = [ln for ln in log.splitlines() if "%Error" in ln or "error:" in ln]
             return name, False, "build failed: " + " | ".join(errors[:4]), 0.0
         ok, fail, log = mut.run_coherence_check(exe, a.timeout, name)
         (out / f"{name}.log").write_text(log, encoding="utf-8")
-        steps = [ln for ln in log.splitlines() if "[vl1d_lockstep] 0 differences" in ln]
-        if name == "core":
-            steps = [ln for ln in log.splitlines() if "result=PASS" in ln]
-            ok = ok and bool(steps)
-        elif ok and extra and not steps:
-            return name, False, "the lockstep checker did not report", time.time() - t0
-        return name, ok, (steps[-1] if steps else "") if ok else fail["signature"], time.time() - t0
+        if not ok:
+            return name, False, fail["signature"], time.time() - t0
+        # A checker that was not bound says nothing
+        for tag in ["[vl1d_sva]"] + (["[vl1d_lockstep] 0 differences"] if lockstep and name != "core" else []):
+            if tag not in log:
+                return name, False, f"{tag} did not report", time.time() - t0
+        note = ([""] + [ln for ln in log.splitlines() if any(m in ln for m in ("[vl1d_lockstep] 0 differences", "result=PASS", "Result: "))])[-1]
+        if name == "fuzz":
+            for what, message in SPOILED.items():
+                passed, _, log = mut.run_coherence_check(exe, a.timeout, name, [f"corrupt={what}"])
+                (out / f"fuzz_{what}.log").write_text(log, encoding="utf-8")
+                if passed or message not in log:
+                    return name, False, f"spoiled {what} was not noticed", time.time() - t0
+            note += "; spoiled " + ", ".join(SPOILED) + " noticed"
+        return name, True, note, time.time() - t0
 
     items = [("coherence", "tb_vlsu_vl1d_coherence.cpp", 4)]
     items.append(("core", "tb_vl1d_wcb_core.cpp", 4))
     items += [(f"plru_w{w}", "tb_vlsu_vl1d_plru.cpp", w) for w in mut.PLRU_WAYS]
-    if extra:
-        items.append(("fuzz", "tb_vlsu_vl1d_fuzz.cpp", 4))
+    items.append(("fuzz", "tb_vlsu_vl1d_fuzz.cpp", 4))
     failed = False
     with ThreadPoolExecutor(a.j) as pool:
         for name, ok, note, dt in pool.map(bench, items):

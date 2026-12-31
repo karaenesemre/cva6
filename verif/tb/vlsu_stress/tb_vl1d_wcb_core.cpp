@@ -8,37 +8,22 @@
 //   - Several writes are under way at once; data_done, cmpl and release come with independent delays.
 //   - Snoops use the full handshake: responses are held back, so requests are too.
 //
-// Every write to memory (own or external) gets a sequence number and every word keeps its history. A load must
-// return a value the word really had, and not one that is older than
-//   (a) the last own store to the word that was accepted before the load, or
-//   (b) the last external write whose snoop response came before the load was accepted.
-// Each line written to memory must be exactly the merge of the oldest accepted stores to it.
+// Loads and written lines are checked against the history of every word: vl1d_word_history.h.
 // Fixed seeds: the same binary always gives the same run.
 
 #include <verilated.h>
 #include "Vtb_vl1d_wcb_core_wrap.h"
+#include "vl1d_word_history.h"
 
-#include <algorithm>
 #include <cstdarg>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
 #include <random>
-#include <unordered_map>
-#include <vector>
 
 static constexpr uint64_t BASE = 0x80000000ULL;
 static constexpr unsigned WCB = 4, UC = 4, SETS = 64;
 
-struct Word {
-    std::vector<std::pair<uint64_t, uint64_t>> hist;  // (sequence number, value from then on)
-    std::vector<uint64_t> own;                        // sequence number of each applied own store
-    unsigned accepted = 0;                            // own stores accepted so far
-    uint64_t snooped = 0;                             // newest external write whose snoop was answered
-    uint64_t last = 0;                                // bytes last written by an own store
-};
-struct Store { uint64_t word; uint8_t be; uint64_t data; int tid; bool answered; uint64_t t; };
+using Store = WordHistory::Store;
 struct Tid   { bool busy = false, store = false, uc = false, cmpl = false; uint64_t word = 0, snooped = 0, t = 0; unsigned own = 0; };
 struct Read  { unsigned id; bool uc; uint64_t addr; std::vector<unsigned> beats; bool early; uint64_t data[8]; uint64_t t; };
 struct Write {
@@ -47,12 +32,10 @@ struct Write {
 };
 struct Snoop { uint64_t word, seq, t; };
 
-struct Bench {
+struct Bench : WordHistory {
     Vtb_vl1d_wcb_core_wrap* dut = new Vtb_vl1d_wcb_core_wrap;
     std::mt19937_64 rng;
-    uint64_t seed, cyc = 0, seq = 0;
-    std::unordered_map<uint64_t, Word> mem;
-    std::unordered_map<uint64_t, std::deque<Store>> pend;  // line -> accepted stores not yet taken by a write
+    uint64_t seed, cyc = 0;
     std::vector<Read> reads;
     std::vector<Write> writes;
     std::deque<Snoop> snoops, snp_wait;
@@ -76,17 +59,6 @@ struct Bench {
         std::printf("FAIL [vl1d_core] seed=%llu cycle=%llu: %s\n", (unsigned long long)seed, (unsigned long long)cyc, b);
         std::fflush(stdout); std::_Exit(1);
     }
-    static bool bad(uint64_t w) { return ((w >> 6) & 7) == 3 && ((w >> 3) & 7) == 5; }  // answers with a bus error
-    static uint64_t mask(uint8_t be) { uint64_t m = 0; for (int i = 0; i < 8; i++) if (be >> i & 1) m |= 0xFFULL << (8 * i); return m; }
-    Word& word(uint64_t w) {
-        Word& x = mem[w];
-        if (x.hist.empty()) x.hist.push_back({0, w * 0x9E3779B97F4A7C15ULL});
-        return x;
-    }
-    void put(uint64_t w, uint8_t be, uint64_t d) {
-        Word& x = word(w); const uint64_t m = mask(be);
-        x.hist.push_back({++seq, (x.hist.back().second & ~m) | (d & m)});
-    }
     uint64_t addr() {  // few lines, some of them in the same set
         const uint64_t l = rng() % lines;
         return BASE + ((l & 7) + (l >> 3) * SETS) * 64 + 8 * (rng() % 8);
@@ -102,7 +74,7 @@ struct Bench {
         for (int t = 0; t < 16; t++) if (!tid[t].busy) f.push_back(t);
         if (f.empty()) return;
         req = true; rq_store = pct(p_store); rq_uc = pct(p_uc);
-        rq = Store{addr(), uint8_t(rng() % 3 ? 0xFF : 1 + rng() % 255), rng(), f[rng() % f.size()], false, 0};
+        rq = Store{addr(), uint8_t(rng() % 3 ? 0xFF : 1 + rng() % 255), rng(), f[rng() % f.size()], false, 0, rq_uc};
         rq_addr = rq.word;
         unsigned size = 3;
         if (rq_uc) {
@@ -110,9 +82,7 @@ struct Bench {
             const unsigned off = (rng() % 8) & ~((1u << size) - 1);
             rq_addr += off; rq.be = uint8_t(((1u << (1u << size)) - 1) << off);
         }
-        // A store always changes every byte it writes, so two different merges never look the same
-        const Word& x = word(rq.word);
-        for (int i = 0; i < 8; i++) if (((rq.data ^ x.last) >> (8 * i) & 0xFF) == 0) rq.data ^= 1ULL << (8 * i);
+        if (rq_store) rq.data = fresh(rq.word, rq.be, rq.data);
         dut->req_store_i = rq_store; dut->req_addr_i = rq_addr; dut->req_size_i = size; dut->req_be_i = rq.be;
         dut->req_wdata_i = rq.data;  dut->req_tid_i = rq.tid;
         const unsigned k = rng() % 3;
@@ -146,20 +116,7 @@ struct Bench {
 
     // The write must be the merge of the oldest stores to its line; those stores belong to it from now on
     void match(Write& w) {
-        auto& q = pend[w.line];
-        uint64_t d[8] = {}; uint8_t b[8] = {};
-        for (size_t k = 0; k < q.size(); k++) {
-            const unsigned i = (q[k].word >> 3) & 7; const uint64_t m = mask(q[k].be);
-            d[i] = (d[i] & ~m) | (q[k].data & m); b[i] |= q[k].be;
-            bool eq = true;
-            for (int j = 0; j < 8; j++) eq &= b[j] == w.strb[j] && ((d[j] ^ w.data[j]) & mask(b[j])) == 0;
-            if (eq) {
-                w.stores.assign(q.begin(), q.begin() + k + 1); q.erase(q.begin(), q.begin() + k + 1);
-                return;
-            }
-            if (w.uc) break;
-        }
-        fail("write id=%u line=0x%llx is not the merge of the accepted stores", w.id, (unsigned long long)w.line);
+        if (!take(w.line, w.data, w.strb, w.uc, w.stores)) fail("write id=%u line=0x%llx is not the merge of the accepted stores", w.id, (unsigned long long)w.line);
     }
 
     void step(bool traffic) {
@@ -186,15 +143,15 @@ struct Bench {
         const bool rv = !c.empty() && pct(p_mem);
         const size_t ri = rv ? c[rng() % c.size()] : 0;
         size_t bi = 0;
-        dut->rd_rsp_valid_i = rv; dut->rd_rsp_id_i = rng(); dut->rd_rsp_beat_i = rng(); dut->rd_rsp_data_i = rng();
-        dut->rd_rsp_err_i   = rng(); dut->rd_rsp_last_i = rng();
+        dut->rd_rsp_valid_i = rv; dut->rd_rsp_id_i = rng() % 8; dut->rd_rsp_beat_i = rng() % 8; dut->rd_rsp_data_i = rng();
+        dut->rd_rsp_err_i   = rng() % 2; dut->rd_rsp_last_i = rng() % 2;
         if (rv) {
             Read& r = reads[ri];
             bi = rng() % r.beats.size();
             const unsigned b = r.beats[bi];
             const uint64_t w = r.uc ? r.addr & ~7ULL : r.addr + 8 * b;
             dut->rd_rsp_id_i = r.id; dut->rd_rsp_beat_i = b; dut->rd_rsp_err_i = bad(w); dut->rd_rsp_last_i = r.beats.size() == 1;
-            dut->rd_rsp_data_i = r.early ? r.data[b] : word(w).hist.back().second;
+            dut->rd_rsp_data_i = r.early ? r.data[b] : value(w);
             n_ooo += bi != 0;
             n_mix += reads.size() > 1;
         }
@@ -230,15 +187,8 @@ struct Bench {
                 if (t.uc && !t.cmpl) fail("uncached store answered before its completion");
                 answered(dut->rsp_tid_o);
             } else if (!e) {
-                Word& x = word(t.word);
-                if (x.own.size() < t.own) fail("load word=0x%llx answered before an older own store is in memory", (unsigned long long)t.word);
-                const uint64_t lb = std::max(t.snooped, t.own ? x.own[t.own - 1] : 0);
-                bool ok = false;
-                for (size_t i = x.hist.size(); i-- > 0 && !ok;) {
-                    ok = x.hist[i].second == dut->rsp_rdata_o;
-                    if (x.hist[i].first <= lb) break;
-                }
-                if (!ok) fail("load word=0x%llx returned stale or wrong data 0x%llx (uncached=%d)", (unsigned long long)t.word, (unsigned long long)dut->rsp_rdata_o, t.uc);
+                if (const char* m = check_load(t.word, t.own, t.snooped, dut->rsp_rdata_o))
+                    fail("load word=0x%llx %s: 0x%llx (uncached=%d)", (unsigned long long)t.word, m, (unsigned long long)dut->rsp_rdata_o, t.uc);
             }
             t.busy = false;
         }
@@ -254,7 +204,7 @@ struct Bench {
             t = Tid{}; t.busy = true; t.store = rq_store; t.uc = rq_uc; t.word = rq.word; t.snooped = x.snooped; t.own = x.accepted; t.t = cyc;
             rq.t = cyc;
             if (rq_store) {
-                x.accepted++; x.last = (x.last & ~mask(rq.be)) | (rq.data & mask(rq.be)); pend[rq.word & ~63ULL].push_back(rq); n_st++;
+                accept(rq); n_st++;
                 if (rq_uc) uc_t.push_back(cyc);
             } else n_ld++;
             n_uc += rq_uc; req = false;
@@ -264,7 +214,8 @@ struct Bench {
         n_conf += ext && dut->ext_st_conflict_o;
         if (ext && !dut->ext_st_conflict_o) {
             if (answered_store_open(ext_word & ~63ULL)) fail("external store to 0x%llx passes an own store", (unsigned long long)ext_word);
-            put(ext_word, uint8_t(1 + rng() % 255), rng());
+            const uint8_t be = uint8_t(1 + rng() % 255);
+            put(ext_word, be, fresh(ext_word, be, rng()));
             snoops.push_back({ext_word, seq, cyc + rng() % 8}); ext = false; n_ext++;
         }
 
@@ -277,7 +228,7 @@ struct Bench {
             for (auto& o : reads) if (o.id == r.id) fail("read id=%u used twice", r.id);
             if (!r.uc && (r.addr & 63)) fail("line read is not aligned");
             if (!r.uc) for (unsigned b = 1; b < 8; b++) r.beats.push_back(b);
-            for (unsigned b : r.beats) r.data[b] = word((r.uc ? r.addr & ~7ULL : r.addr + 8 * b)).hist.back().second;
+            for (unsigned b : r.beats) r.data[b] = value((r.addr & ~7ULL) + 8 * b);
             if (r.uc) check_uc_order(r.addr & ~7ULL);
             reads.push_back(r);
         }
@@ -307,10 +258,7 @@ struct Bench {
         if (dn) { match(*dn); dn->st = Write::DONE; dn->t = cyc + rng() % lat; }
         if (cp) { cp->st = Write::CMPL; cp->t = cyc + 1 + rng() % lat; if (cp->uc) tid[cp->stores[0].tid].cmpl = true; }
         for (auto& w : writes) if (&w != dn && w.st == Write::DONE && w.t <= cyc) {  // now visible in memory
-            for (unsigned j = 0; j < 8; j++) if (w.strb[j]) {
-                put(w.line + 8 * j, w.strb[j], w.data[j]);
-                for (auto& s : w.stores) if (((s.word >> 3) & 7) == j) word(s.word).own.push_back(seq);
-            }
+            apply(w.line, w.data, w.strb, w.stores);
             w.st = Write::APPLIED; w.t = cyc + 1 + rng() % lat;
         }
         writes.erase(std::remove_if(writes.begin(), writes.end(), [&](const Write& w) {
@@ -340,7 +288,7 @@ struct Bench {
         for (int i = 0; i < 4000; i++) {
             step(false);
             if (idle()) {
-                for (auto& l : pend) if (!l.second.empty()) fail("a store to line 0x%llx never reached memory", (unsigned long long)l.first);
+                if (left_over()) fail("a store to line 0x%llx never reached memory", (unsigned long long)left_over());
                 return;
             }
         }
