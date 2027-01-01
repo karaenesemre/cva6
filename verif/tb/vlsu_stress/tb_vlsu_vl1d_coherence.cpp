@@ -15,7 +15,7 @@
 // Negative Self-Check Flags (verify tests deterministically FAIL when coherence is broken):
 //   --neg-no-snoop       Suppress snoop_inval_valid_i on scalar writes (breaks C1 & C4)
 //   --neg-no-host-inval  Drop host_inval invalidations into simulated scalar L1D (breaks C2)
-//   --only <C1..C12>     Run a single scenario
+//   --only <C1..C13>     Run a single scenario
 
 #include <verilated.h>
 #include "Vtb_vlsu_vl1d_coherence_wrap.h"
@@ -1602,6 +1602,43 @@ static bool run_C12(CoherenceTB& tb) {
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// C13: Four pages are read side by side, line by line. Every line is read from memory exactly once. With PREFETCH
+//      only the first load of each page misses: the prefetcher keeps all four streams going, each to the end of
+//      its page and no further. Without it every line misses.
+// -----------------------------------------------------------------------------
+static bool run_C13(CoherenceTB& tb) {
+    const uint64_t P = MEM_BASE + 0x8000;  // the four pages fill the cache once, so nothing is replaced
+    const int PAGES = 4, LINES = 64;
+    tb.reset();
+    tb.enable_bp = false;
+    for (int i = 0; i < PAGES * LINES; ++i) tb.dram_write64(P + i * 64ULL + 8, 0xC130000000000000ULL + i);
+    const uint64_t miss0 = tb.dut->vl1d_rd_miss_o;
+    for (int l = 0; l < LINES; ++l) {
+        for (int p = 0; p < PAGES; ++p) {
+            const int i = p * LINES + l;
+            tb.direct_rsps.clear();
+            if (!tb.issue_direct_req(false, P + i * 64ULL + 8, 3, 0xFF, 0, uint8_t(i & 15), true, true) || !tb.wait_all_idle()) {
+                std::printf("[C13] FAIL: timeout in page %d, line %d\n", p, l);
+                return false;
+            }
+            if (tb.direct_rsps.size() != 1 || tb.direct_rsps[0].rdata != 0xC130000000000000ULL + i) {
+                std::printf("[C13] FAIL: wrong data in page %d, line %d\n", p, l);
+                return false;
+            }
+        }
+    }
+    const uint64_t miss = tb.dut->vl1d_rd_miss_o - miss0, want = PREFETCH ? PAGES : PAGES * LINES;
+    if (miss != want || tb.axi_ar_cnt != uint64_t(PAGES * LINES)) {
+        std::printf("[C13] FAIL: %llu load misses instead of %llu, %llu memory reads instead of %d\n", (unsigned long long)miss,
+                    (unsigned long long)want, (unsigned long long)tb.axi_ar_cnt, PAGES * LINES);
+        return false;
+    }
+    tb.dut->tb_direct_en_i = 0;
+    std::printf("[C13] PASS  %llu misses for %d lines in %d pages\n", (unsigned long long)miss, PAGES * LINES, PAGES);
+    return true;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
 
@@ -1634,6 +1671,7 @@ int main(int argc, char** argv) {
         {"C10", run_C10},
         {"C11", run_C11},
         {"C12", run_C12},
+        {"C13", run_C13},
     };
 
     int passed = 0, total = 0;

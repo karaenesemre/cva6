@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Quick checks of the private vL1D: coherence C1-C12, replacement P1-P4 (1, 2, 4 and 8 ways), vl1d_wcb_core
+Quick checks of the private vL1D: coherence C1-C13, replacement P1-P4 (1, 2, 4 and 8 ways), vl1d_wcb_core
 alone, and random traffic at the AXI4 port with a fixed seed. No mutants. *_pf: the same bench with PREFETCH=1.
 
 The rules in vl1d_sva.sv are bound in every bench. The random traffic is repeated with spoiled read data, write

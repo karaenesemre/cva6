@@ -67,6 +67,7 @@ module vl1d_adapter_sva
     input logic                host_inval_req_valid_o,
     input logic                host_inval_req_ready_i,
     input logic                host_inval_rsp_valid_i,
+    input logic                host_stbuf_empty_i,
     input logic                vl1d_st_busy_o,
     input logic [63:0]         vl1d_host_inval_o
 );
@@ -173,6 +174,10 @@ module vl1d_adapter_sva
         scalar store released before the B response)
   end
 
+  // The data of an accepted scalar store may still be on its way to memory, long after its snoop. A prefetch that
+  // reads memory now would bring the old line into the cache. Read below the ports, to cover the wiring as well.
+  `VL1D_RULE(a_pf_gate, vlsu_vl1d_axi_adapter.i_core.pf_alloc |-> host_stbuf_empty_i, prefetch while a scalar store is under way)
+
   // Fences wait for this signal
   `VL1D_RULE(a_busy_until_done, ((wr_busy_q != '0) || host_inval_req_valid_o || (inval_open_q != '0)) |-> vl1d_st_busy_o,
       busy dropped while a write or a host invalidation is open)
@@ -224,9 +229,14 @@ module vl1d_core_sva #(
     parameter int unsigned VL1D_WAYS          = 4,
     parameter int unsigned SET_W              = 6,
     parameter int unsigned TAG_W              = 44,
+    parameter int unsigned BYTE_OFF_W         = 6,
     parameter logic [1:0]  MSHR_FREE          = 2'd0,  // state encodings of the core
     parameter logic [1:0]  MSHR_DRAIN_RSP     = 2'd3,
-    parameter logic [2:0]  WCB_OPEN           = 3'd1
+    parameter logic [2:0]  WCB_FREE           = 3'd0,
+    parameter logic [2:0]  WCB_OPEN           = 3'd1,
+    parameter logic [2:0]  WCB_RELEASE        = 3'd4,
+    parameter logic [2:0]  UC_ST_IDLE         = 3'd0,
+    parameter logic [2:0]  UC_ST_RSP          = 3'd4
 ) (
     input logic                   clk_i,
     input logic                   rst_ni,
@@ -261,6 +271,17 @@ module vl1d_core_sva #(
   logic [MSHR_DEPTH-1:0]                  filling, touched, stale_q, installing, mshr_free;
   logic [MSHR_DEPTH-1:0][SET_W+TAG_W-1:0] fill_line;
   logic [MSHR_DEPTH-1:0][MAX_TIDS-1:0]    waiters;
+
+  // Own stores that are accepted but not visible in memory yet: the WCB entries, then the uncached store
+  logic [WCB_DEPTH:0]                  own_open;
+  logic [WCB_DEPTH:0][SET_W+TAG_W-1:0] own_line;
+  for (genvar i = 0; i < WCB_DEPTH; i++) begin : gen_own
+    assign own_open[i] = (vl1d_wcb_core.wcb_q[i].state != WCB_FREE) && (vl1d_wcb_core.wcb_q[i].state != WCB_RELEASE);
+    assign own_line[i] = vl1d_wcb_core.wcb_q[i].line_addr;
+  end
+  assign own_open[WCB_DEPTH] = (vl1d_wcb_core.uc_st_state_q != UC_ST_IDLE) && (vl1d_wcb_core.uc_st_state_q != UC_ST_RSP);
+  assign own_line[WCB_DEPTH] = vl1d_wcb_core.uc_st_addr_q[BYTE_OFF_W +: SET_W+TAG_W];
+
   for (genvar m = 0; m < MSHR_DEPTH; m++) begin : gen_mshr
     assign filling[m]    = (vl1d_wcb_core.mshr_q[m].state != MSHR_FREE) && !vl1d_wcb_core.mshr_q[m].is_uncached;
     assign fill_line[m]  = vl1d_wcb_core.mshr_q[m].line_addr;
@@ -273,6 +294,12 @@ module vl1d_core_sva #(
     `VL1D_RULE(a_drain_has_waiter,
         (vl1d_wcb_core.mshr_q[m].state == MSHR_DRAIN_RSP) |-> (vl1d_wcb_core.mshr_q[m].waiter_mask != '0),
         MSHR waits for a response that nobody wants)
+    // A read that may end in the cache never starts before an own store to its line is visible, and a store that
+    // comes later makes it stale. This fails in the cycle of the mistake, not when a load finds the old data.
+    for (genvar i = 0; i <= WCB_DEPTH; i++) begin : gen_own_store
+      `VL1D_RULE(a_refill_vs_store, (filling[m] && !stale_q[m] && own_open[i]) |-> (own_line[i] != fill_line[m]),
+          refill may install data older than an own store)
+    end
     for (genvar n = m + 1; n < MSHR_DEPTH; n++) begin : gen_pair
       `VL1D_RULE(a_mshr_unique, (filling[m] && filling[n]) |-> (fill_line[m] != fill_line[n]), two MSHRs for one line)
     end
@@ -360,7 +387,12 @@ bind vl1d_wcb_core vl1d_core_sva #(
     .VL1D_WAYS          (VL1D_WAYS),
     .SET_W              (SET_W),
     .TAG_W              (TAG_W),
+    .BYTE_OFF_W         (BYTE_OFF_W),
     .MSHR_FREE          (MSHR_FREE),
     .MSHR_DRAIN_RSP     (MSHR_DRAIN_RSP),
-    .WCB_OPEN           (WCB_OPEN)
+    .WCB_FREE           (WCB_FREE),
+    .WCB_OPEN           (WCB_OPEN),
+    .WCB_RELEASE        (WCB_RELEASE),
+    .UC_ST_IDLE         (UC_ST_IDLE),
+    .UC_ST_RSP          (UC_ST_RSP)
 ) i_vl1d_core_sva (.*);

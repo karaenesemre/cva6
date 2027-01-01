@@ -14,8 +14,8 @@ Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içi
 - **Store kapısı yeniden yazıldı, davranış aynı.** Sıralama düzeltmeleriyle gelen `sel_store_req = req_store_valid && !host_order_stall` satırı alt sistemi 45,8'den 39,9 MHz'e düşürmüştü. Aynı koşul artık `req_store_valid` içinde.
 - **vL1D adaptörü ikiye ayrıldı, davranış aynı.** Dış portları ve parametreleri değişmedi; hızlı testlerin her cycle'ında `2ab40bc95` ile bütün çıkışları aynı. Adaptörün 7 mutantı yakalandı; L0 ve L80 benchmark'larında 742 değerin hepsi aynı. Ayrıntılar aşağıda, sentez bölüm 5, madde 1'de.
 - **vL1D denetimi lockstep'ten bağımsız.** Rastgele trafik her load'u kelimenin geçmişiyle, her AXI4 yazmasını kabul edilen store'larla karşılaştırıyor. `vl1d_sva.sv` AXI4, MSHR, WCB ve skaler store kurallarını denetliyor. Adaptörün zamanlaması bilerek değişince de geçerli kalıyorlar: repo dışındaki erken cevap ve next-line prefetch prototipleri bu denetimlerden geçti, bozuk veri orada da yakalandı.
-- **vL1D'de next-line prefetch var, varsayılanı kapalı (`PREFETCH = 0`).** Kapalıyken adaptörün çıkışları hızlı testlerin her cycle'ında `2ab40bc95` ile aynı. Açıkken hızlı testler ve SoC `L0` testleri geçiyor, denetimde DRAM'den farklı satır çıkmadı. Benchmark ve sentez bu RTL ile henüz koşulmadı; varsayılanı açma kararı onlara bağlı. Kurallar ve kısıt aşağıda.
-- **Sıradaki iş:** prefetch için benchmark ve sentez, sonra pipeline kesimleri (bölüm 6).
+- **vL1D'de next-line prefetch var, varsayılanı kapalı (`PREFETCH = 0`).** Kapalıyken adaptörün çıkışları hızlı testlerin her cycle'ında `2ab40bc95` ile aynı. Açıkken hızlı testler ve SoC `L0` testleri geçiyor, denetimde DRAM'den farklı satır çıkmadı. Benchmark ve sentez ölçütleri tuttu (bölüm 6, madde 1); varsayılanı açma kararı kullanıcıda. Kurallar ve kısıt aşağıda.
+- **Sıradaki iş:** `PREFETCH = 1` ile SoC testleri `L20`-`L80`'de, sonra varsayılanı açma kararı (bölüm 6).
 
 ### vL1D modülleri
 
@@ -112,7 +112,7 @@ Seçilmiş sonuçlar (cycle, seri gecikme):
 
 ### Test kuralı
 
-- **Varsayılan doğrulama (ara commit, küçük değişiklik): yalnızca hızlı testler.** `vlsu_stress` iki backend'de, `order-sync`, SoC `L0` fonksiyonel testleri ve vL1D seti (`run_vl1d_quick.py`: coherence C1-C12, replacement P1-P4, tek başına `vl1d_wcb_core`, rastgele trafik; coherence, çekirdek ve rastgele trafik `PREFETCH = 1` ile de; mutant yok). `vl1d_sva.sv` vL1D setinde ve stress'te kendiliğinden, SoC'de `VFLAGS` ile bağlanıyor. Komutlar bölüm 7'de.
+- **Varsayılan doğrulama (ara commit, küçük değişiklik): yalnızca hızlı testler.** `vlsu_stress` iki backend'de, `order-sync`, SoC `L0` fonksiyonel testleri ve vL1D seti (`run_vl1d_quick.py`: coherence C1-C13, replacement P1-P4, tek başına `vl1d_wcb_core`, rastgele trafik; coherence, çekirdek ve rastgele trafik `PREFETCH = 1` ile de; mutant yok). `vl1d_sva.sv` vL1D setinde ve stress'te kendiliğinden, SoC'de `VFLAGS` ile bağlanıyor. Komutlar bölüm 7'de.
 - **Ağır testler kullanıcı açıkça istemedikçe başlatılmaz:** mutantlar, `L20`-`L80` sweep, benchmark'lar, rastgele seed'ler.
 - Bir değişiklik için ağır testlerden biri gerekli görülürse önce kullanıcıya sorulur. Soruda tahmini süre ve kısa gerekçe bulunur; test ancak onaydan sonra başlar.
 
@@ -120,9 +120,10 @@ Süre tahmini için ölçülen değerler (30 Aralık 2026, 16 GB RAM, i7-12700H,
 
 | Ağır test | Süre |
 |---|---|
-| 32 birim mutant (M39-M49 hariç) | 45 dakika |
+| 32 birim mutant (M1-M38) | 45 dakika |
 | SoC mutantları | 20-25 dakika |
-| Yalnızca prefetch mutantları (M39-M49, `--mutant _pf_ --skip-baseline`) | 15 saniye |
+| Yalnızca prefetch mutantları (M39-M51, `--mutant _pf_ --skip-baseline`) | 1,5 dakika |
+| Köprü mutantları (M52, M53, `--mutant _bridge_ --skip-baseline`) | 1 dakika |
 | SoC testleri (10 rastgele seed dahil) + benchmark'lar | backend ve gecikme başına 10-25 dakika |
 
 ## 5. Açık sorunlar
@@ -156,7 +157,11 @@ Süre tahmini için ölçülen değerler (30 Aralık 2026, 16 GB RAM, i7-12700H,
 
 ## 6. Sıradaki adımlar
 
-1. **Prefetch'i ölç, varsayılanına karar ver (kullanıcı onayı bekliyor).** Benchmark'lar L0-L80'de `PREFETCH = 0` ve `1` ile, sentez ikisiyle de. Ölçüt: `short_vl1_m1` dışında %2'den fazla yavaşlama yok, WNS kötüleşmiyor. Kapandıktan sonra early restart.
+1. **Prefetch'in varsayılanına karar ver (kullanıcı onayı bekliyor).** Ölçütler `e80dfcb0f` RTL'i ile tuttu:
+   - **Benchmark (50 test, `PREFETCH = 1`'in `0`'a göre ortalaması):** L0 -%2,2, L20 -%7,9, L40 -%5,7, L80 `serial` -%3,0, L80 `pipelined` -%10,9. %2'yi aşan tek yavaşlama kabul edilen `short_vl1_m1`: en fazla +%10,7 (L40, 96 cycle).
+   - **Sentez:** WNS iki durumda da -1,987 ns. Flip-flop +250. TNS -6.734'ten -6.985 ns'ye kötüleşti; fark MSHR'dan VRF'e giden yanıt yolunda.
+   - **Eksik:** bu RTL'de SoC testleri `PREFETCH = 1` ile yalnızca L0'da koşuldu. Varsayılan açılmadan önce L20-L80 (20-40 dakika).
+   - Kapandıktan sonra `mask_e32_50` iz incelemesi, ardından early restart.
 2. **RTL değişince Vivado sentezini yenile.** `verif/synth_vivado_ooc/` son RTL ile senkron ve tek başına yeterli. İkinci komut prefetch açık; raporlar aynı klasöre yazıldığı için paketi her koşuda yeni bir klasöre kopyala:
    ```powershell
    vivado -mode batch -nojournal -nolog -source synth_ooc.tcl
@@ -166,6 +171,8 @@ Süre tahmini için ölçülen değerler (30 Aralık 2026, 16 GB RAM, i7-12700H,
 3. **Sonucu bölüm 5, madde 1'deki tabloyla karşılaştır.**
 4. **Pipeline register (öneri, henüz onaylanmadı).** Load ve store için adres hesabı ile sıralama kontrolleri arasına. Cycle kaybettirebilir; ayrı bir adım olarak planlanıp doğrulanmalı. Yalnızca mask yolu kaçarsa mask penceresini bir beat önceden register'lamak yeterli olabilir.
 5. **Phase 6:** cache, WCB ve MSHR boyutlarının profillere göre ayarlanması.
+6. **`mshr_data_q` distributed RAM olabilir (öneri, henüz onaylanmadı).** 8 satır x 8 kelime x 64 bit bugün 4.096 flip-flop, alt sistemin %24'ü. Kelime başına asenkron okunan bir 8x64 banka ile davranış aynı kalır; LUT etkisi ölçülmedi. Lockstep ve sentezle doğrulanmalı.
+7. **`a_skid_fifo_order` karşılaştırması (`vl1d_wcb_core.sv:207`) `==` yerine `===` olmalı (henüz uygulanmadı).** Yalnızca 4-state simülatörde yanlış alarm verebilir, donanımı etkilemez; xsim veya UVM'e geçmeden önce yapılmalı.
 
 ## 7. Başka bilgisayarda kurulum
 
@@ -207,10 +214,11 @@ export VFLAGS=$(python3 -c "import sys; sys.path.insert(0,'verif/tb/vlsu_stress'
 Ağır testler (yalnızca kullanıcı isterse veya onaylarsa, bölüm 4):
 
 ```bash
-# Coherence, replacement (1, 2, 4, 8 way), order-sync ve stress baseline'ı, ardından 43 mutant: M1-M29, M35, M36, M38, M39-M49 (4 çekirdekte yaklaşık 45 dakika, 5-6 GB disk)
+# Coherence, replacement (1, 2, 4, 8 way), vL1D kuralları bağlı bench'ler (core_pf, coherence_pf, fuzz, fuzz_pf), order-sync ve stress baseline'ı, ardından 47 mutant: M1-M29, M35, M36, M38-M53 (4 çekirdekte yaklaşık 45 dakika, 5-6 GB disk)
 python3 verif/tb/vlsu_stress/run_mutation_test.py --workers 4
-# Yalnızca prefetch mutantları M39-M49 (çekirdek bench'i, yaklaşık 15 saniye)
+# Yalnızca prefetch mutantları M39-M51 ve köprü mutantları M52-M53. Aynı anda tek komut: hazırlık dosyaları ortak.
 python3 verif/tb/vlsu_stress/run_mutation_test.py --mutant _pf_ --skip-baseline
+python3 verif/tb/vlsu_stress/run_mutation_test.py --mutant _bridge_ --skip-baseline
 # SoC düzeyi mutantlar M30-M34 ve M37
 python3 verif/tb/vlsu_bench/run_soc_mutants.py
 # SoC simülatörü ve sweep

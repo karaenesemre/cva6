@@ -697,6 +697,58 @@ MUTANT_CATALOG: List[MutantSpec] = [
             ),
         ),
     ),
+    MutantSpec(
+        mutant_id="M50_pf_gate_unconnected",
+        target_file="vlsu_vl1d_axi_adapter.sv",
+        target_line_hint="vlsu_vl1d_axi_adapter.sv:i_core.pf_allow_i",
+        suite="fuzz_pf",
+        description="The adapter does not pass the scalar store gate on to the prefetcher",
+        edits=(
+            EditSpec(
+                old=".pf_allow_i          (host_stbuf_empty_i),",
+                new=".pf_allow_i          (1'b1),",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M51_pf_stream_dead",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:pf_trigger",
+        suite="coherence_pf",
+        description="The first use of a prefetched line does not prefetch the next one",
+        edits=(
+            EditSpec(
+                old="(load_miss_fire || stream_use) && !(",
+                new="load_miss_fire && !(",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M52_bridge_done_without_aw",
+        target_file="vl1d_axi4_bridge.sv",
+        target_line_hint="vl1d_axi4_bridge.sv:wr_data_done_o",
+        suite="fuzz",
+        description="A write whose data goes first ends before its address is taken",
+        edits=(
+            EditSpec(
+                old="wr_active_q && (wr_aw_done_q || aw_hs) && (wr_w_done_q",
+                new="wr_active_q && (wr_w_done_q",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M53_bridge_inval_queue_overflow",
+        target_file="vl1d_axi4_bridge.sv",
+        target_line_hint="vl1d_axi4_bridge.sv:push",
+        suite="fuzz",
+        description="Host invalidations are queued although the queue is full",
+        edits=(
+            EditSpec(
+                old="(push_uc || push_line) && !q_full;",
+                new="(push_uc || push_line);",
+            ),
+        ),
+    ),
 ]
 
 
@@ -900,7 +952,7 @@ def build_core_tb(rtl_dir: Path, obj_dir: Path, jobs: int, opt: str = "-O2",
     return ok, (exe if ok else None), res.stdout
 
 
-def run_coherence_check(exe: Path, timeout_s: int, name: str = "coherence C1-C12",
+def run_coherence_check(exe: Path, timeout_s: int, name: str = "coherence C1-C13",
                         args: List[str] = ()) -> Tuple[bool, Optional[dict], str]:
     timed_out = False
     try:
@@ -920,6 +972,22 @@ def run_coherence_check(exe: Path, timeout_s: int, name: str = "coherence C1-C12
 
 
 PLRU_WAYS = (1, 2, 4, 8)
+
+# Benches of the vL1D with the rules of vl1d_sva.sv bound: suite -> (source, PREFETCH)
+SVA_SUITES = {
+    "core_pf": ("tb_vl1d_wcb_core.cpp", True),
+    "coherence_pf": ("tb_vlsu_vl1d_coherence.cpp", True),
+    "fuzz": ("tb_vlsu_vl1d_fuzz.cpp", False),
+    "fuzz_pf": ("tb_vlsu_vl1d_fuzz.cpp", True),
+}
+
+
+def build_sva_suite(suite: str, rtl_dir: Path, mdir: Path, jobs: int) -> Tuple[bool, Optional[Path], str]:
+    cpp, prefetch = SVA_SUITES[suite]
+    sva = [SCRIPT_DIR / "vl1d_sva.sv"]
+    if cpp == "tb_vl1d_wcb_core.cpp":
+        return build_core_tb(rtl_dir, mdir / f"obj_{suite}", jobs, "-O1", sva, prefetch)
+    return build_coherence_tb(rtl_dir, mdir / f"obj_{suite}", jobs, cpp, 4, sva, "-O1", prefetch)
 
 
 def classify_failure(stdout: str, timed_out: bool) -> Tuple[str, str, str]:
@@ -1098,7 +1166,7 @@ def run_order_sync_check(exe: Path, timeout_s: int) -> Tuple[bool, Optional[dict
 
 def run_baseline(golden: Dict[str, Tuple[Path, Path, Path, Path, Dict[str, int]]], jobs: int, timeout_s: int) -> dict:
     print("\n" + "=" * 78)
-    print("[M0_baseline] Verifying unmutated copy of core/vlsu/ (stress + coherence + replacement + order_sync)")
+    print("[M0_baseline] Verifying unmutated copy of core/vlsu/ (stress + coherence + replacement + vL1D with SVA + order_sync)")
     print("=" * 78)
     mdir = MUT_BUILD_DIR / "M0_baseline"
     rtl_dir = mdir / "rtl"
@@ -1138,6 +1206,18 @@ def run_baseline(golden: Dict[str, Tuple[Path, Path, Path, Path, Dict[str, int]]
             return {"passed": False, "compile_plru": False}
         ok, fail, _out = run_coherence_check(exe_p, timeout_s, "vl1d_plru P1-P4")
         print(f"[M0_baseline] Replacement TB, {ways} ways: {'PASS' if ok else 'FAIL: ' + fail['signature']}")
+        p_ok &= ok
+
+    for suite in SVA_SUITES:
+        built, exe_v, log_v = build_sva_suite(suite, rtl_dir, mdir, jobs)
+        (mdir / f"build_{suite}.log").write_text(log_v, encoding="utf-8")
+        if not built or exe_v is None:
+            print(f"[M0_baseline] ERROR: {suite} failed to compile!")
+            print(log_v[-1500:])
+            return {"passed": False, f"compile_{suite}": False}
+        ok, fail, out = run_coherence_check(exe_v, timeout_s, suite)
+        ok &= "[vl1d_sva]" in out  # rules that were not bound say nothing
+        print(f"[M0_baseline] {suite:<13}: {'PASS' if ok else 'FAIL: ' + (fail['signature'] if fail else 'vl1d_sva did not report')}")
         p_ok &= ok
 
     s_ok, s_pass, s_tot, s_fail = run_stress_suite(exe_s, golden, timeout_s, fail_fast=False)
@@ -1191,8 +1271,8 @@ def run_single_mutant(
         c_ok, exe, clog = build_coherence_tb(rtl_dir, mdir / "obj_coherence", jobs)
     elif spec.suite == "plru":
         c_ok, exe, clog = build_plru_tb(rtl_dir, mdir / "obj_plru", jobs)
-    elif spec.suite == "core_pf":
-        c_ok, exe, clog = build_core_tb(rtl_dir, mdir / "obj_core_pf", jobs, "-O1", [SCRIPT_DIR / "vl1d_sva.sv"], prefetch=True)
+    elif spec.suite in SVA_SUITES:
+        c_ok, exe, clog = build_sva_suite(spec.suite, rtl_dir, mdir, jobs)
     else:
         raise ValueError(f"Unknown suite {spec.suite}")
     (mdir / "compile.log").write_text(clog, encoding="utf-8")
@@ -1230,8 +1310,8 @@ def run_single_mutant(
             o_ok, o_fail, o_out = run_order_sync_check(exe, timeout_s)
         elif spec.suite == "plru":
             o_ok, o_fail, o_out = run_coherence_check(exe, timeout_s, "vl1d_plru P1-P4")
-        elif spec.suite == "core_pf":
-            o_ok, o_fail, o_out = run_coherence_check(exe, timeout_s, "vl1d_core with PREFETCH=1")
+        elif spec.suite in SVA_SUITES:
+            o_ok, o_fail, o_out = run_coherence_check(exe, timeout_s, spec.suite)
         else:
             o_ok, o_fail, o_out = run_coherence_check(exe, timeout_s)
         (mdir / f"{spec.suite}.log").write_text(o_out, encoding="utf-8")
