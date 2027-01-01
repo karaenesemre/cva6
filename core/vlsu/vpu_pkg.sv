@@ -70,7 +70,21 @@ package vpu_pkg;
     logic [7:0]               host_id;        // host transaction ID
   } vlsu_uop_t;
 
-  // DLEN-bit word of the VRF
+  // 64-bit word of the VRF. It is in bank (vreg + word) mod 4 and row {vreg, word[2]} of that bank.
+  typedef struct packed {
+    logic [4:0] vreg;
+    logic [2:0] word;
+  } vrf_word_t;
+
+  function automatic logic [1:0] vrf_bank(input vrf_word_t w);
+    return w.vreg[1:0] + w.word[1:0];
+  endfunction
+
+  function automatic logic [5:0] vrf_row(input vrf_word_t w);
+    return {w.vreg, w.word[2]};
+  endfunction
+
+  // DLEN-bit word of the VRF, the unit of the VALU
   typedef struct packed {
     logic [4:0]         vreg;
     logic [DWORD_W-1:0] word;

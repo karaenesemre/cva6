@@ -1,6 +1,6 @@
 # VLSU Devir Notu (Phase 4B ve bellek sıralama düzeltmeleri sonu)
 
-**Tarih:** 2 Ocak 2027. **Branch:** `exp/vlsu-portable-vl1d`. **Son RTL değişikliği:** Faz 5, adım 3: sentezlenebilir 64 bitlik VALU (`vpu_valu.sv`, `vpu_mul64.sv`).
+**Tarih:** 2 Ocak 2027. **Branch:** `exp/vlsu-portable-vl1d`. **Son RTL değişikliği:** Faz 5, adım 4: 4 bankalı LUTRAM VRF (`vpu_vrf.sv`) ve `vlsu_core` operand kuyrukları.
 
 Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içindir. Sayıların tamamı [`vlsu_phase4b_report.md`](vlsu_phase4b_report.md) dosyasında, sıralama düzeltmeleri [`vlsu_memory_ordering_report.md`](vlsu_memory_ordering_report.md) dosyasında, önceki fazın sonuçları [`vlsu_phase4a_baseline.md`](vlsu_phase4a_baseline.md) dosyasındadır.
 
@@ -10,15 +10,16 @@ Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içi
 - **Skaler ve vektör erişimler arasındaki sıralama hataları düzeltildi** (`1c775b920` ile `94cf1f398` arası). Ayrıntılar ve kabul edilen `s2v` yavaşlaması sıralama raporunda.
 - **RO-vL1D yer değiştirme politikası her way sayısında Tree-PLRU** (1, 2, 4, 8 test edildi). 4-way zaten Tree-PLRU'ydu; diğerleri round-robin'di. Aynı cycle'da aynı set'e gelen hit ve refill'de hit'in güncellemesi artık kaybolmuyor. Benchmark'larda (L0 ve L80) hiçbir cycle değişmedi.
 - **Fonksiyonel testlerin hepsi geçti.** Ara `rv64uv` testlerinde kalan kontroller 512 bitten uzun vektör istiyor (bir tanesi test hatası); Spike 512 bitte aynı sonucu veriyor.
-- **50 MHz henüz tutmuyor.** Alt sistem yaklaşık 46,1 MHz'de (WNS -1,673 ns, yalnızca sentez sonrası, Faz 5 adım 2 RTL'i). VRF, sequencer ve VALU bu sentezde yok.
+- **50 MHz henüz tutmuyor.** Alt sistem yaklaşık 46,1 MHz'de (WNS -1,673 ns, yalnızca sentez sonrası, Faz 5 adım 2 RTL'i). Tam VPU (`vlsu_ooc_top`, 200T, adım 4): WNS -2,975 ns (43,5 MHz), 30.168 LUT, 1.812 LUTRAM, 20.969 FF, 10 DSP.
 - **Store kapısı yeniden yazıldı, davranış aynı.** Sıralama düzeltmeleriyle gelen `sel_store_req = req_store_valid && !host_order_stall` satırı alt sistemi 45,8'den 39,9 MHz'e düşürmüştü. Aynı koşul artık `req_store_valid` içinde.
 - **vL1D adaptörü ikiye ayrıldı, davranış aynı.** Dış portları ve parametreleri değişmedi; hızlı testlerin her cycle'ında `2ab40bc95` ile bütün çıkışları aynı. Adaptörün 7 mutantı yakalandı; L0 ve L80 benchmark'larında 742 değerin hepsi aynı. Ayrıntılar aşağıda, sentez bölüm 5, madde 1'de.
 - **vL1D denetimi lockstep'ten bağımsız.** Rastgele trafik her load'u kelimenin geçmişiyle, her AXI4 yazmasını kabul edilen store'larla karşılaştırıyor. `vl1d_sva.sv` AXI4, MSHR, WCB ve skaler store kurallarını denetliyor. Adaptörün zamanlaması bilerek değişince de geçerli kalıyorlar: repo dışındaki erken cevap ve next-line prefetch prototipleri bu denetimlerden geçti, bozuk veri orada da yakalandı.
 - **vL1D'nin next-line prefetch'i varsayılan olarak açık (`PREFETCH = 1`, 1 Ocak 2027).** SoC testleri (14 program ve 10 rastgele seed) `L20`, `L40`, `L80` `serial` ve `L80` `pipelined`'da 96/96 geçti; `L0`'da 14/14. Hiçbirinde DRAM'den farklı cache satırı çıkmadı. Ortalama kazanç %2,2 ile %10,9 arasında, WNS değişmedi (bölüm 6, madde 1). Kurallar ve kısıt aşağıda.
 - **`PREFETCH = 0` desteklenmeye devam ediyor.** Adaptörün çıkışları hızlı testlerin her cycle'ında `2ab40bc95` ile aynı. Lockstep testleri bu yüzden prefetch kapalı koşar.
 - **VLSU'nun VRF'e yazma portu 8'den 2 × 64 bite indi (Faz 5, adım 2).** L0 benchmark'larında en kötü fark +1 çevrim. WNS -1,987'den -1,673 ns'ye iyileşti. Ayrıntılar `docs/vlsu_phase5_plan.md`'de.
-- **VALU artık gerçek donanım (Faz 5, adım 3).** Çevrimde 64 bit işler (`vpu_pkg::DLEN`), çarpıcısı boru hatlı ve DSP48E1'e göre yazıldı; VRF portları `valid/ready`. Eski davranışsal VALU yalnızca birim testinin referans modeli (`verif/tb/vlsu_stress/vpu_valu_behav.sv`). Benchmark karşılaştırmalarında yeni taban, Faz 5 notundaki adım 3 tablosu. Sentezi henüz alınmadı.
-- **Sıradaki iş:** Faz 5, adım 4 (4 bankalı LUTRAM VRF), kullanıcı onayı bekliyor. vL1D `a24ac6a7a`'da donduruldu: yalnızca hata düzeltmesi.
+- **VALU artık gerçek donanım (Faz 5, adım 3).** Çevrimde 64 bit işler (`vpu_pkg::DLEN`), çarpıcısı boru hatlı ve DSP48E1'e göre yazıldı; VRF portları `valid/ready`. Eski davranışsal VALU yalnızca birim testinin referans modeli (`verif/tb/vlsu_stress/vpu_valu_behav.sv`). Benchmark karşılaştırmalarında yeni taban, Faz 5 notundaki adım 3 tablosu.
+- **VRF artık 4 bankalı LUTRAM (Faz 5, adım 4).** Banka başına tek yazma portu, 1 çevrimlik senkron okuma, `vlsu_core` içinde 2 word'lük operand kuyrukları. L0'da en kötü fark +%0,57 (`thrash_mix_modeB`). VRF yalnızca `DLEN = 64` için.
+- **Sıradaki iş:** Faz 5, adım 5 (zamanlama kesimi A), kullanıcı onayı bekliyor. vL1D `a24ac6a7a`'da donduruldu: yalnızca hata düzeltmesi.
 
 ### vL1D modülleri
 
@@ -148,7 +149,8 @@ Süre tahmini için ölçülen değerler (30 Aralık 2026, 16 GB RAM, i7-12700H,
    - **Faz 5 adım 2 (2 yazma portu):** WNS -1,673 ns (46,1 MHz), 373 hatalı endpoint, 21.963 LUT, 17.929 FF, vL1D -> `vlsu_core` +1,936 ns. En kötü yol SoC'de bağlı olmayan `vlsu_st_addr_o` çıkışında; en kötü iç yol `iq_q -> pend_zero`, -1,055 ns.
    - Kapının eski yazımında Vivado `st_war_blocked` hesabını seri bir LUT zinciri olarak kuruyor. Kapı kaldırılınca WNS 4B ile birebir aynı oluyor, yani neden kesin.
    - Kazanç Vivado'nun sentez kararına bağlı. `vlsu_core` tek başına sentezlenirken kapı kapalı olduğu için sorunu göstermiyor; her RTL değişikliğinden sonra `vlsu_subsys_ooc_top` sonucuna da bakılmalı.
-   - `MEM_BACKEND=0` için skid yok. VRF'ten geçen yollar bu sentezde görünmüyor.
+   - **Faz 5 adım 4 (tam VPU, `vlsu_ooc_top`, `xc7a200tsbg484-1`):** WNS -2,975 ns (43,5 MHz), 525 hatalı endpoint, 30.168 LUT, 1.812 LUTRAM, 20.969 FF, 7,5 BRAM, 10 DSP. En kötü yol `vlsu_core` içinde, `cq_q` waiter'ları -> `pend_zero`. Vivado 200T'de daha yüksek tel gecikmesi tahmin ediyor: adım 3 RTL'i 200T'de -2,549 ns, 100T'de -1,673 ns. Karşılaştırmayı aynı parçada yap. Komut: `-tclargs xc7a200tsbg484-1 vlsu_ooc_top`; 7 dakika, 3 GB.
+   - `MEM_BACKEND=0` için skid yok.
 2. **`micro_gather_clustered` L20 yavaşlamasının nedeni bilinmiyor.** WCB eşiklerinden bağımsız.
 3. **Store instruction'ları arasındaki boşluk.** Yaklaşık 3 cycle, `micro_unit` için toplam yaklaşık 95 cycle. RTL'den tahmin edildi, ölçülmedi.
 4. **`iaxpy` L0'da Ara'dan yaklaşık 4,5 kat yavaş.** Bu fazda incelenmedi.
@@ -158,8 +160,10 @@ Süre tahmini için ölçülen değerler (30 Aralık 2026, 16 GB RAM, i7-12700H,
 
 8. **Uncached store'un port 4 invalidation'ı kaybolabilir.** `B` cevabı geldiği cycle'da köprünün invalidation kuyruğu doluysa istek düşer ve HPDCache'te eski satır kalır. Bugün oluşmuyor, çünkü `vlsu_core` her isteği cacheable ve idempotent gönderiyor. Uncached vektör store'lar açılmadan önce düzeltilmeli (`vl1d_axi4_bridge.sv`, "Known gap"). Rastgele trafik bu durumu oluşturuyor; hata vermiyor, sayıyor (`uncached_invals_lost`, 1 milyon cycle'da 16). Köprü düzeltilince `tb_vlsu_vl1d_fuzz.cpp` içindeki istisna kalkmalı, `vl1d_sva.sv` içindeki sayaç da assertion olmalı.
 9. **WCB yazmalarının `BRESP` hatası yok sayılıyor.** Store'lar satır yazılmadan önce emekli olduğu için hata bir instruction'a bağlanamıyor ve hiçbir yere bildirilmiyor. Uncached store'lar hatayı cevapta taşıyor.
+10. **Maskeli fault-only-first load fazla büyük `vl` döndürebilir** (`vle*ff.v ..., v0.t`, segmentsiz). Hatalı yanıt, maskeyle kapalı bir elemanın atlandığı çevrimde seçilirse `has_more` geri yazılır, load durmaz ve daha sonraki bir hata `vl`'yi büyütür. Stress ortamında yeniden üretildi (beklenen `vl` 2, dönen 20). 5 satırlık düzeltmesi denendi, henüz uygulanmadı.
+11. **`vredsum` yanlışlıkla geçersiz komut sayılabilir.** `vstart != 0` ile çalışan önceki komut commit beklerken `vredsum` gelirse sequencer eski `vstart`'ı görüp komutu reddeder; kabul yolundaki bekleme (`sb_has_uncomm_vstart`) ret yolunda yok. Rastgele testte görüldü; CVA6 ile oluşup oluşmadığı kanıtlanmadı.
 
-8 ve 9 modül ayrımından önce de vardı; davranış değişmesin diye düzeltilmedi.
+8 ve 9 modül ayrımından önce de vardı; davranış değişmesin diye düzeltilmedi. 10 ve 11 Faz 5 adım 4 incelemesinde bulundu, ikisi de o adımdan eski.
 
 ## 6. Sıradaki adımlar
 
@@ -196,10 +200,10 @@ git -C core/cache_subsystem/hpdcache apply "$PWD/verif/patches/hpdcache-bufferab
 Hızlı testler (varsayılan doğrulama):
 
 ```bash
-# Stress (backend başına 92/92 beklenir, yaklaşık 1'er dakika)
+# Stress (backend başına 100/100 beklenir, yaklaşık 1'er dakika). VRF'e dokunan değişikliklerde ayrıca --vrf-stall ile: VRF isteklerin dörtte birini rastgele reddeder
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend vl1d_axi
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend direct
-# VALU birim testi: vpu_valu'yu davranışsal modelle karşılaştırır (yaklaşık 10 saniye, 12/12 beklenir)
+# VALU ve VRF birim testleri (yaklaşık 10 saniye, 12/12 ve 4/4 beklenir). VALU davranışsal modelle karşılaştırılır
 python3 verif/tb/vlsu_stress/run_valu_test.py
 # vL1D seti (yaklaşık 1 dakika). PREFETCH=0 iken adaptörü her cycle'da LOCKSTEP_REF (2ab40bc95) ile karşılaştırır; ref commit'i git geçmişinde olmalı.
 # Zamanlama bilerek değiştirildiğinde: --no-lockstep, ya da --ref <yeni commit>. Diğer bütün denetimler açık kalır.

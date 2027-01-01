@@ -15,6 +15,8 @@
 //                  t    read request
 //                  t+1  operands arrive; add, shift, logic, move, reduction step, or multiply (DSP registers)
 //                  t+2  write, or the last step of vmul and vmacc, which then write in t+3
+//                vmacc asks for its accumulator vd in t+1. At full speed that is one word behind vs1 and vs2, so
+//                the three reads of LMUL >= 4 are never all in the same bank of the VRF.
 //              - Nothing enters the pipeline before its commit, so a kill only touches the dispatch queue.
 //              - Every VRF port has a valid/ready handshake and any of them may stall. The pipeline relies on
 //                the register locks of vpu_sequencer: no op in flight reads or writes a register that
@@ -190,22 +192,21 @@ module vpu_valu
     logic [63:0]              scalar;    // repeated for every element
     logic                     first;
     logic                     last;
-    logic [2:0]               need;      // operands that come from the VRF
+    logic [1:0]               need;      // vs1, vs2: operands that come from the VRF
     logic [DLENB-1:0]         be;
     vrf_dword_t               dst;
     logic [VLSU_CMD_ID_W-1:0] cmd_id;
   } ex_info_t;
 
   logic       rq_active, rq_fire, rq_last;
-  logic [2:0] rq_need, rq_sent_q;
+  logic [1:0] rq_need, rq_sent_q;
   ex_info_t   rq_info;
   logic       ex_valid_q, ex_fire;
   ex_info_t   ex_q;
 
   assign rq_active          = dq_valid_q[dq_rptr_q] && dq_committed_q[dq_rptr_q] && (!ex_valid_q || ex_fire);
   assign rq_last            = (head.word == head.last_word);
-  assign vrf_rd_req_valid_o = {3{rq_active}} & rq_need & ~rq_sent_q;
-  assign rq_fire            = rq_active && (&(~rq_need | rq_sent_q | vrf_rd_req_ready_i));
+  assign rq_fire            = rq_active && (&(~rq_need | rq_sent_q | vrf_rd_req_ready_i[1:0]));
   assign dq_pop             = dq_valid_q[dq_rptr_q] && (dq_killed_q[dq_rptr_q] || (rq_fire && rq_last));
 
   always_comb begin
@@ -218,11 +219,10 @@ module vpu_valu
 
     rq_need[0] = (head.op != VALU_MV);
     rq_need[1] = (head.src_mode == VALU_SRC_VV) && ((head.op != VALU_REDSUM) || head.first); // vredsum: vs1[0] once
-    rq_need[2] = (head.op == VALU_MACC);
 
     vrf_rd_req_o[0] = '{vreg: head.vs2 + {2'b00, reg_i}, word: word_i};
     vrf_rd_req_o[1] = '{vreg: head.vs1 + {2'b00, reg_i}, word: word_i}; // vredsum: word 0, as vstart is 0
-    vrf_rd_req_o[2] = '{vreg: head.vd  + {2'b00, reg_i}, word: word_i};
+    vrf_rd_req_o[2] = ex_q.dst;                                         // vmacc, from the execute stage
 
     // v0 bits of the elements of this word; a byte belongs to element (byte >> sew)
     v0_win = v0_mask_i[{elem_base[GWORD_W+DOFF_W-1:DOFF_W], DOFF_W'(0)} +: DLENB] >> elem_base[DOFF_W-1:0];
@@ -243,7 +243,8 @@ module vpu_valu
     rq_info.last       = rq_last;
     rq_info.need       = rq_need;
     rq_info.cmd_id     = head.cmd_id;
-    rq_info.dst        = (head.op == VALU_REDSUM) ? '{vreg: head.vd, word: '0} : vrf_rd_req_o[2];
+    rq_info.dst        = (head.op == VALU_REDSUM) ? '{vreg: head.vd, word: '0}
+                                                  : '{vreg: head.vd + {2'b00, reg_i}, word: word_i};
     for (int b = 0; b < DLENB; b++) rq_info.be[b] = body[b] && (head.vm || v0_win[b >> head.sew]);
     unique case (head.sew)
       EEW_8:   rq_info.scalar = {8{scalar[7:0]}};
@@ -259,6 +260,7 @@ module vpu_valu
   // ---------------------------------------------------------------------------
   typedef struct packed {
     eew_e                     sew;
+    logic                     acc;       // vmacc: vd comes from read port 2
     logic                     last;
     logic [DLENB-1:0]         be;
     vrf_dword_t               dst;
@@ -267,7 +269,6 @@ module vpu_valu
 
   logic                  mul_valid_q, mul_fire;
   mul_info_t             mul_q;
-  logic [DLEN-1:0]       mul_acc_q;  // vmacc: vd, vmul: 0
   logic [DLEN-1:0]       mul_prod;
   logic                  res_valid_q, res_last_q, res_fire, res_free;
   logic [DLENB-1:0]      res_be_q;
@@ -276,17 +277,23 @@ module vpu_valu
   logic [VLSU_CMD_ID_W-1:0] res_cmd_id_q;
   logic [63:0]           red_acc_q;
 
-  logic                  ex_ops_ok, ex_is_mul, ex_is_red, ex_to_mul, ex_to_res;
+  logic                  ex_ops_ok, ex_is_mul, ex_is_red, ex_is_acc, ex_mul_ok, ex_to_mul, ex_to_res;
   logic [DLEN-1:0]       op_a, op_b, ex_sum, ex_data;
 
   assign ex_is_mul = (ex_q.op == VALU_MUL) || (ex_q.op == VALU_MACC);
   assign ex_is_red = (ex_q.op == VALU_REDSUM);
-  assign ex_ops_ok = ex_valid_q && (&(~ex_q.need | vrf_rd_rsp_valid_i));
-  assign ex_to_mul = ex_ops_ok && ex_is_mul && (!mul_valid_q || mul_fire);
+  assign ex_is_acc = (ex_q.op == VALU_MACC);
+  assign ex_ops_ok = ex_valid_q && (&(~ex_q.need | vrf_rd_rsp_valid_i[1:0]));
+  assign ex_mul_ok = ex_ops_ok && ex_is_mul && (!mul_valid_q || mul_fire);
+  assign ex_to_mul = ex_mul_ok && (!ex_is_acc || vrf_rd_req_ready_i[2]);
   assign ex_to_res = ex_ops_ok && !ex_is_mul && !mul_valid_q && (res_free || (ex_is_red && !ex_q.last));
   assign ex_fire   = ex_to_mul || ex_to_res;
-  assign mul_fire  = mul_valid_q && res_free;
-  assign vrf_rd_rsp_ready_o = {3{ex_fire}} & ex_q.need;
+  assign mul_fire  = mul_valid_q && res_free && (!mul_q.acc || vrf_rd_rsp_valid_i[2]);
+
+  assign vrf_rd_req_valid_o[1:0] = {2{rq_active}} & rq_need & ~rq_sent_q;
+  assign vrf_rd_req_valid_o[2]   = ex_mul_ok && ex_is_acc;
+  assign vrf_rd_rsp_ready_o[1:0] = {2{ex_fire}} & ex_q.need;
+  assign vrf_rd_rsp_ready_o[2]   = mul_fire && mul_q.acc;
 
   assign op_a = vrf_rd_rsp_data_i[0];
   assign op_b = ex_q.use_scalar ? {N_LANE64{ex_q.scalar}} : vrf_rd_rsp_data_i[1];
@@ -312,7 +319,7 @@ module vpu_valu
     automatic eew_e            sew    = ex_q.sew;
     for (int b = 0; b < DLENB; b++) red_in[b*8 +: 8] = ex_q.be[b] ? op_a[b*8 +: 8] : 8'd0;
     if (mul_valid_q) begin
-      add_a = mul_acc_q;
+      add_a = mul_q.acc ? vrf_rd_rsp_data_i[2] : '0;
       add_b = mul_prod;
       cin   = 1'b0;
       sew   = mul_q.sew;
@@ -365,7 +372,7 @@ module vpu_valu
       dq_killed_q    <= 2'b00;
       dq_wptr_q      <= 1'b0;
       dq_rptr_q      <= 1'b0;
-      rq_sent_q      <= 3'b000;
+      rq_sent_q      <= 2'b00;
       ex_valid_q     <= 1'b0;
       mul_valid_q    <= 1'b0;
       res_valid_q    <= 1'b0;
@@ -391,8 +398,8 @@ module vpu_valu
         dq_wptr_q                 <= !dq_wptr_q;
       end
 
-      if (rq_fire)        rq_sent_q <= 3'b000;
-      else if (rq_active) rq_sent_q <= rq_sent_q | (rq_need & vrf_rd_req_ready_i);
+      if (rq_fire)        rq_sent_q <= 2'b00;
+      else if (rq_active) rq_sent_q <= rq_sent_q | (rq_need & vrf_rd_req_ready_i[1:0]);
 
       if (rq_fire)       ex_valid_q <= 1'b1;
       else if (ex_fire)  ex_valid_q <= 1'b0;
@@ -412,8 +419,7 @@ module vpu_valu
     end
     if (dq_push) dq_q[dq_wptr_q] <= dq_new;
     if (ex_to_mul) begin
-      mul_q     <= '{sew: ex_q.sew, last: ex_q.last, be: ex_q.be, dst: ex_q.dst, cmd_id: ex_q.cmd_id};
-      mul_acc_q <= (ex_q.op == VALU_MACC) ? vrf_rd_rsp_data_i[2] : '0;
+      mul_q <= '{sew: ex_q.sew, acc: ex_is_acc, last: ex_q.last, be: ex_q.be, dst: ex_q.dst, cmd_id: ex_q.cmd_id};
     end
     if (ex_to_res && ex_is_red) red_acc_q <= ex_sum[63:0];
     if (mul_fire) begin

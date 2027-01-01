@@ -136,8 +136,30 @@ def lockstep_files(out_dir: Path, ref: str = LOCKSTEP_REF) -> List[Path]:
     return [ref_path, SCRIPT_DIR / "vl1d_lockstep.sv"]
 
 
-def build_verilator(build_dir: Path, rebuild: bool = False, st_tids: int = 2) -> Path:
-    obj_dir = build_dir / ("obj_dir" + (f"_st{st_tids}" if st_tids != 2 else ""))
+def vrf_source(obj_dir: Path, stall: bool) -> Path:
+    """vpu_vrf.sv, or a copy in which a quarter of all requests loses its bank at random. Bank conflicts are rare in
+    the programs, so only the copy reaches all combinations of a waiting port with what the VLSU does in that cycle."""
+    src = REPO_DIR / "core" / "vlsu" / "vpu_vrf.sv"
+    if not stall:
+        return src
+    text = src.read_text(encoding="utf-8")
+    edits = [("vlsu_gnt        = vlsu_hit & ", "~tb_refuse_q[1:0] & "),
+             ("wr_valu_gnt[b]  = valu_hit && ", "(!tb_refuse_q[2] || valu_first_q) && ")]  # the VALU never loses twice
+    edits += [(f"assign {g:7s} = ", f"!tb_refuse_q[{i}] && ") for i, g in
+              enumerate(("vs2_gnt", "sd_gnt", "vd_gnt", "vs1_gnt", "li_gnt", "si_gnt"), start=3)]
+    edits += [("  localparam int unsigned N_COPY = 3;\n", "  logic [8:0] tb_refuse_q = '0;\n"
+               "  always_ff @(posedge clk_i) tb_refuse_q <= 9'($urandom) & 9'($urandom);\n")]
+    for anchor, new in edits:
+        assert text.count(anchor) == 1, f"{anchor!r} not found in vpu_vrf.sv"
+        text = text.replace(anchor, anchor + new)
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    dst = obj_dir / "vpu_vrf_stall.sv"
+    dst.write_text(text, encoding="utf-8")
+    return dst
+
+
+def build_verilator(build_dir: Path, rebuild: bool = False, st_tids: int = 2, vrf_stall: bool = False) -> Path:
+    obj_dir = build_dir / ("obj_dir" + (f"_st{st_tids}" if st_tids != 2 else "") + ("_vrfstall" if vrf_stall else ""))
     exe = obj_dir / "Vtb_vlsu_stress_wrap"
     if exe.exists() and not rebuild:
         return exe
@@ -150,7 +172,7 @@ def build_verilator(build_dir: Path, rebuild: bool = False, st_tids: int = 2) ->
         REPO_DIR / "core" / "cvxif_example" / "cvxif_example_coprocessor.sv",
         REPO_DIR / "core" / "vlsu" / "vpu_pkg.sv",
         REPO_DIR / "core" / "vlsu" / "vlsu_if_pkg.sv",
-        REPO_DIR / "core" / "vlsu" / "vpu_vrf.sv",
+        vrf_source(obj_dir, vrf_stall),
         REPO_DIR / "core" / "vlsu" / "vpu_mul64.sv",
         REPO_DIR / "core" / "vlsu" / "vpu_valu.sv",
         REPO_DIR / "core" / "vlsu" / "vlsu_core.sv",
@@ -198,8 +220,9 @@ def build_verilator(build_dir: Path, rebuild: bool = False, st_tids: int = 2) ->
 
 
 def build_verilator_vl1d(build_dir: Path, rebuild: bool = False, st_tids: int = 2, lockstep: str = "",
-                         prefetch: bool = True) -> Path:
-    obj_dir = build_dir / ("obj_vl1d" + (f"_st{st_tids}" if st_tids != 2 else "") + ("_lockstep" if lockstep else "") + ("" if prefetch else "_nopf"))
+                         prefetch: bool = True, vrf_stall: bool = False) -> Path:
+    obj_dir = build_dir / ("obj_vl1d" + (f"_st{st_tids}" if st_tids != 2 else "") + ("_lockstep" if lockstep else "") + ("" if prefetch else "_nopf")
+                           + ("_vrfstall" if vrf_stall else ""))
     exe = obj_dir / "Vtb_vlsu_vl1d_stress_wrap"
     if exe.exists() and not rebuild:
         return exe
@@ -207,7 +230,7 @@ def build_verilator_vl1d(build_dir: Path, rebuild: bool = False, st_tids: int = 
     sv_files = [
         REPO_DIR / "core" / "vlsu" / "vpu_pkg.sv",
         REPO_DIR / "core" / "vlsu" / "vlsu_if_pkg.sv",
-        REPO_DIR / "core" / "vlsu" / "vpu_vrf.sv",
+        vrf_source(obj_dir, vrf_stall),
         REPO_DIR / "core" / "vlsu" / "vpu_mul64.sv",
         REPO_DIR / "core" / "vlsu" / "vpu_valu.sv",
         REPO_DIR / "core" / "vlsu" / "vlsu_core.sv",
@@ -338,6 +361,7 @@ def main() -> int:
                         help="vl1d_axi only: compare the adapter in every cycle with the one of COMMIT (default %(const)s), "
                              "which has no prefetcher, so this implies --no-prefetch")
     parser.add_argument("--no-prefetch", action="store_true", help="vl1d_axi only: build the adapter with PREFETCH=0")
+    parser.add_argument("--vrf-stall", action="store_true", help="test copy of vpu_vrf that refuses requests at random")
     args = parser.parse_args()
     if args.no_prefetch and args.backend != "vl1d_axi":
         parser.error("--no-prefetch needs --backend vl1d_axi")
@@ -347,12 +371,12 @@ def main() -> int:
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     if args.backend == "vl1d_axi":
         exe = build_verilator_vl1d(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids, lockstep=args.lockstep,
-                                   prefetch=not (args.no_prefetch or args.lockstep))
+                                   prefetch=not (args.no_prefetch or args.lockstep), vrf_stall=args.vrf_stall)
     else:
-        exe = build_verilator(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids)
+        exe = build_verilator(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids, vrf_stall=args.vrf_stall)
     init_mem = make_initial_memory()
     # Private to this configuration, so runners started side by side never read a half-written file
-    art_dir = BUILD_DIR / f"artifacts_{args.backend}_st{args.st_tids}"
+    art_dir = BUILD_DIR / f"artifacts_{args.backend}_st{args.st_tids}{'_vrfstall' if args.vrf_stall else ''}"
     art_dir.mkdir(exist_ok=True)
 
     results: List[Tuple[str, str, str, str]] = []

@@ -43,12 +43,14 @@ module vpu_sequencer
     output vlsu_host_result_t        host_result_o,
 
     // Shared VRF ports (for vmv.x.s, vmv.s.x, legacy VEXT & legacy upper-256b zero)
-    output logic                     vrf_seq_wr_en_o,
+    output logic                     vrf_seq_wr_valid_o, // always taken
+    output logic                     vrf_seq_wr_hi_o,    // words 4..7 instead of word 0 with byte enables
     output logic [4:0]               vrf_seq_wr_vreg_o,
-    output logic [VLENB-1:0]         vrf_seq_wr_be_o,
-    output logic [VLEN-1:0]          vrf_seq_wr_data_o,
-    output logic [4:0]               vrf_seq_rd_vreg_o,
-    input  logic [VLEN-1:0]          vrf_seq_rd_data_i,
+    output logic [7:0]               vrf_seq_wr_be_o,
+    output logic [63:0]              vrf_seq_wr_data_o,
+    output logic                     vrf_seq_rd_valid_o, // always taken, data in the same cycle; one cycle after issue
+    output vrf_word_t                vrf_seq_rd_o,
+    input  logic [63:0]              vrf_seq_rd_data_i,
 
     // Decoded micro-op dispatch to vlsu_core
     output logic                     vlsu_disp_valid_o,
@@ -197,7 +199,7 @@ module vpu_sequencer
   logic                        loc_pend_clr_vstart_q;
   logic                        loc_pend_is_vmv_sx_q;
   logic [4:0]                  loc_pend_vrf_vreg_q;
-  logic [VLENB-1:0]            loc_pend_vrf_be_q;
+  logic [7:0]                  loc_pend_vrf_be_q;
   logic [XLEN-1:0]             loc_pend_vrf_data_q;
 
   // ---------------------------------------------------------------------------
@@ -464,21 +466,31 @@ module vpu_sequencer
   valu_uop_t            dec_valu_uop;
 
   // VRF read port selection (combinational) for vmv.x.s and legacy VEXT
-  assign vrf_seq_rd_vreg_o = is_leg_vext ? {2'b00, instr[27:25]} : rs2_idx;
+  // vmv.x.s and the legacy VEXT read the VRF in the cycle after their issue, from a register, so that the decoder is
+  // not in series with the VRF. The result channel gets the word in the same cycle. The source needs no lock for
+  // it: nothing that is issued later can write in that cycle.
+  logic       seq_rd_q;
+  vrf_word_t  seq_rd_word_q;
+  logic [1:0] seq_rd_sew_q; // VEXT: 64 bits
+  always_ff @(posedge clk_i) begin
+    seq_rd_word_q.vreg <= is_leg_vext ? {2'b00, instr[27:25]} : rs2_idx;
+    seq_rd_word_q.word <= is_leg_vext ? funct3 : 3'd0;
+    seq_rd_sew_q       <= is_leg_vext ? 2'b11 : vtype_q.vsew[1:0];
+  end
+  assign vrf_seq_rd_valid_o = seq_rd_q;
+  assign vrf_seq_rd_o       = seq_rd_word_q;
 
   // Sign-extended scalar result for vmv.x.s / VEXT
-  logic [XLEN-1:0] vmv_xs_rdata;
-  logic [XLEN-1:0] leg_vext_rdata;
+  logic [XLEN-1:0] seq_rd_val;
 
   always_comb begin
-    unique case (vtype_q.vsew[1:0])
-      2'b00:   vmv_xs_rdata = {{56{vrf_seq_rd_data_i[7]}},  vrf_seq_rd_data_i[7:0]};
-      2'b01:   vmv_xs_rdata = {{48{vrf_seq_rd_data_i[15]}}, vrf_seq_rd_data_i[15:0]};
-      2'b10:   vmv_xs_rdata = {{32{vrf_seq_rd_data_i[31]}}, vrf_seq_rd_data_i[31:0]};
-      2'b11:   vmv_xs_rdata = vrf_seq_rd_data_i[63:0];
-      default: vmv_xs_rdata = 64'd0;
+    unique case (seq_rd_sew_q)
+      2'b00:   seq_rd_val = {{56{vrf_seq_rd_data_i[7]}},  vrf_seq_rd_data_i[7:0]};
+      2'b01:   seq_rd_val = {{48{vrf_seq_rd_data_i[15]}}, vrf_seq_rd_data_i[15:0]};
+      2'b10:   seq_rd_val = {{32{vrf_seq_rd_data_i[31]}}, vrf_seq_rd_data_i[31:0]};
+      2'b11:   seq_rd_val = vrf_seq_rd_data_i[63:0];
+      default: seq_rd_val = 64'd0;
     endcase
-    leg_vext_rdata = vrf_seq_rd_data_i[({3'd0, funct3} * 64) +: 64];
   end
 
   always_comb begin
@@ -1139,7 +1151,7 @@ module vpu_sequencer
       host_result_valid_o   = 1'b1;
       host_result_o.hartid  = seq_res_hartid_q;
       host_result_o.id      = seq_res_id_q;
-      host_result_o.data    = VLSU_HOST_XLEN'(seq_res_data_q);
+      host_result_o.data    = VLSU_HOST_XLEN'(seq_rd_q ? seq_rd_val : seq_res_data_q);
       host_result_o.rd      = seq_res_rd_q;
       host_result_o.we      = seq_res_we_q;
       host_result_o.exc     = 1'b0;
@@ -1181,42 +1193,52 @@ module vpu_sequencer
   assign valu_disp_kill_o   = same_cyc_kill;
 
   // Compute vmv.s.x byte-enable for both same-cycle and deferred-commit paths
-  logic [VLENB-1:0] vmv_sx_be;
-  always_comb begin
-    unique case (vtype_q.vsew[1:0])
-      2'b00:   vmv_sx_be = 64'h0000_0000_0000_0001;
-      2'b01:   vmv_sx_be = 64'h0000_0000_0000_0003;
-      2'b10:   vmv_sx_be = 64'h0000_0000_0000_000F;
-      2'b11:   vmv_sx_be = 64'h0000_0000_0000_00FF;
-      default: vmv_sx_be = '0;
-    endcase
+  logic [7:0] vmv_sx_be;
+  assign vmv_sx_be = nbytes_to_mask(eew_to_bytes(eew_e'(vtype_q.vsew[1:0])));
+
+  // Sequencer VRF write port (committed vmv.s.x element-0 write OR legacy VLSE32/VLXE32 upper-256b zero).
+  // The write leaves from a register, one cycle after the commit, so that neither the decoder nor the commit channel
+  // is in series with the arbitration of the VRF. An instruction that is issued in that cycle reads the VRF later,
+  // except for the first word that the VLSU asks for in the issue cycle: the VRF forwards the written bytes to it.
+  logic        seq_wr_valid, seq_wr_hi;
+  logic [4:0]  seq_wr_vreg;
+  logic [7:0]  seq_wr_be;
+  logic [63:0] seq_wr_data;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) vrf_seq_wr_valid_o <= 1'b0;
+    else         vrf_seq_wr_valid_o <= seq_wr_valid;
+  end
+  always_ff @(posedge clk_i) begin
+    vrf_seq_wr_hi_o   <= seq_wr_hi;
+    vrf_seq_wr_vreg_o <= seq_wr_vreg;
+    vrf_seq_wr_be_o   <= seq_wr_be;
+    vrf_seq_wr_data_o <= seq_wr_data;
   end
 
-  // Sequencer VRF write port (committed vmv.s.x element-0 write OR legacy VLSE32/VLXE32 upper-256b zero)
   always_comb begin
-    vrf_seq_wr_en_o   = 1'b0;
-    vrf_seq_wr_vreg_o = 5'd0;
-    vrf_seq_wr_be_o   = '0;
-    vrf_seq_wr_data_o = '0;
+    seq_wr_valid = 1'b0;
+    seq_wr_hi    = 1'b0;
+    seq_wr_vreg  = 5'd0;
+    seq_wr_be    = '0;
+    seq_wr_data  = '0;
 
     if (loc_commit_fire && loc_pend_is_vmv_sx_q) begin
-      vrf_seq_wr_en_o         = 1'b1;
-      vrf_seq_wr_vreg_o       = loc_pend_vrf_vreg_q;
-      vrf_seq_wr_be_o         = loc_pend_vrf_be_q;
-      vrf_seq_wr_data_o[63:0] = loc_pend_vrf_data_q;
+      seq_wr_valid = 1'b1;
+      seq_wr_vreg  = loc_pend_vrf_vreg_q;
+      seq_wr_be    = loc_pend_vrf_be_q;
+      seq_wr_data  = loc_pend_vrf_data_q;
     end else if (local_issue_hs && same_cyc_commit && is_rvv_vmv_sx && (vl_q != 10'd0)) begin
-      vrf_seq_wr_en_o         = 1'b1;
-      vrf_seq_wr_vreg_o       = rd_idx;
-      vrf_seq_wr_be_o         = vmv_sx_be;
-      vrf_seq_wr_data_o[63:0] = host_issue_req_i.rs0;
+      seq_wr_valid = 1'b1;
+      seq_wr_vreg  = rd_idx;
+      seq_wr_be    = vmv_sx_be;
+      seq_wr_data  = host_issue_req_i.rs0;
     end else if ((vlsu_issue_hs && dec_legacy_zero_hi && same_cyc_commit) ||
                  (def_commit_hit && !def_commit_kill && sb_q[def_commit_idx].zero_hi)) begin
       // Preserve Phase 2B legacy custom-0 VLSE32/VLXE32 upper 256-bit zeroing. All writers of
       // this port fire on the commit channel, which carries one instruction per cycle.
-      vrf_seq_wr_en_o   = 1'b1;
-      vrf_seq_wr_vreg_o = def_commit_hit ? sb_q[def_commit_idx].zero_vreg : dec_vlsu_uop.vd_vs3;
-      vrf_seq_wr_be_o   = {32'hFFFF_FFFF, 32'h0000_0000};
-      vrf_seq_wr_data_o = '0;
+      seq_wr_valid = 1'b1;
+      seq_wr_hi    = 1'b1;
+      seq_wr_vreg  = def_commit_hit ? sb_q[def_commit_idx].zero_vreg : dec_vlsu_uop.vd_vs3;
     end
   end
 
@@ -1229,6 +1251,7 @@ module vpu_sequencer
       vl_q                    <= 10'd0;
       vstart_q                <= 10'd0;
       ff_exc_cnt_q            <= 64'd0;
+      seq_rd_q                <= 1'b0;
       seq_res_valid_q         <= 1'b0;
       seq_res_data_q          <= '0;
       seq_res_rd_q            <= 5'd0;
@@ -1255,7 +1278,12 @@ module vpu_sequencer
         sb_q[i] <= '0;
       end
     end else begin
-      // 1) Local result completion
+      // 1) Local result completion. The data of vmv.x.s and VEXT comes one cycle after the issue.
+      seq_rd_q <= local_issue_hs && !same_cyc_kill && (is_rvv_vmv_xs || is_leg_vext);
+      if (seq_rd_q) begin
+        seq_res_data_q  <= seq_rd_val;
+        loc_pend_data_q <= seq_rd_val;
+      end
       if (use_seq_res && host_result_ready_i) begin
         seq_res_valid_q <= 1'b0;
       end
@@ -1282,7 +1310,7 @@ module vpu_sequencer
           seq_res_we_q     <= loc_pend_we_q;
           seq_res_id_q     <= loc_pend_id_q;
           seq_res_hartid_q <= loc_pend_hartid_q;
-          seq_res_data_q   <= loc_pend_data_q;
+          seq_res_data_q   <= seq_rd_q ? seq_rd_val : loc_pend_data_q;
           if (loc_pend_is_vset_q) begin
             vtype_q  <= loc_pend_vtype_q;
             vl_q     <= loc_pend_vl_q;
@@ -1359,9 +1387,7 @@ module vpu_sequencer
         if (is_rvv_vset)             loc_res_val = {{(XLEN-VL_W){1'b0}}, vset_next_vl};
         else if (is_rvv_csr_vstart)  loc_res_val = csr_old_vstart;
         else if (is_rvv_csr_ro)      loc_res_val = csr_ro_rdata;
-        else if (is_rvv_vmv_xs)      loc_res_val = vmv_xs_rdata;
-        else if (is_leg_vext)        loc_res_val = leg_vext_rdata;
-        else                         loc_res_val = '0;
+        else                         loc_res_val = '0; // vmv.x.s and VEXT: see 1)
 
         if (same_cyc_commit) begin
           // 0-cycle fast path when host commits on issue cycle

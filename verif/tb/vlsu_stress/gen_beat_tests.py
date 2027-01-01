@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Copyright 2026
 # SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
-"""Generate deterministic RVV programs for the 8 B beat path of vlsu_core (S13-S21) and its two VRF write ports (S22-S23).
+"""Generate deterministic RVV programs for the 8 B beat path of vlsu_core (S13-S21), its two VRF write ports (S22-S23)
+and its operand reads (S24), and for the VRF accesses of the sequencer (S25).
 
   S13  every EEW x base offset 0..7, loads then stores, whole groups and vstart resumes
   S14  masked stores and loads whose masks leave runs of empty 8 B words, across LMUL registers
@@ -12,6 +13,10 @@
        faults in the middle of an element; an older strided load is often still in flight
   S23  responses that need several write cycles: segmented loads (unit, strided, indexed), gathers that read the same
        memory bytes more than once, and load pairs that share their memory words; stores to the same words follow
+  S24  bursts of stores of every kind (unit, strided, indexed, 1-8 fields, EMUL 1/8-8, whole registers) with masks, vstart
+       and kills, next to VALU work that reads the same banks; no two index words of a register are alike
+  S25  vmv.x.s and vmv.s.x back to back with loads, stores and VALU work on the same few registers, with kills and
+       vl = 0. The testbench compares the scalar result of every vmv.x.s
 
 Each loaded register group is dumped with vs<n>r into a log area, so a wrong byte is visible even
 if a later instruction overwrites the register.
@@ -299,10 +304,100 @@ def write_ports(seed, cases=130):                                     # S23
     return g
 
 
+def store_operands(seed, cases=90):                                   # S24
+    g = Prog(seed)
+    r = g.r
+    # Tables with 24 index words each, one for EEW 1 and 2, one for 4 and one for 8. Offsets stay below 1 KiB.
+    words = 24
+    g.vtype(8, 0, 1)
+    for t, step in enumerate((16, 32, 64)):
+        for w in range(words):
+            g.p(f"li t3, {sum(r.randrange(0x400) << s for s in range(0, 64, step)):#x}")
+            g.p("vmv.v.x v4, t3")
+            g.p(f"li a1, {BASE + WORK + 8 * (words * t + w):#x}")
+            g.p("vse64.v v4, (a1)")
+    lo, hi = WORK + 8 * words * 3, LOG_END
+    log2 = {1: 0, 2: 1, 4: 2, 8: 3}
+    for _ in range(cases):
+        sew, idx = r.choice([1, 2, 4, 8]), r.choice([1, 2, 4, 8])
+        d = log2[idx] - log2[sew]
+        lm = r.choice([x for x in range(log2[sew] - 3, 4) if -3 <= x + d <= 3])
+        n_idx = 1 << max(lm + d, 0)
+        vs2 = r.randrange(n_idx, 16, n_idx)
+        table = BASE + WORK + 8 * words * max(log2[idx] - 1, 0)
+        g.vtype(8, 0)
+        for v in range(vs2, vs2 + n_idx):
+            g.p(f"li a1, {table + 8 * r.randrange(words - 7):#x}")
+            g.p(f"vle64.v v{v}, (a1)")
+        vlmax = (VLENB << lm) // sew if lm >= 0 else (VLENB >> -lm) // sew
+        vl = g.vtype(sew, lm, r.choice([1, 2, vlmax, max(1, vlmax - 1), r.randint(1, vlmax), r.randint(1, vlmax)]))
+        n = 1 << max(lm, 0)
+        g.rand_mask()
+        for _ in range(r.randint(2, 5)):
+            nf = r.randint(2, 8 // n) if n <= 4 and r.random() < 0.5 else 1
+            vs3 = r.randrange(16, 32 - nf * n + 1, n)
+            vm = "" if r.random() < 0.5 else ", v0.t"
+            seg = f"seg{nf}" if nf > 1 else ""
+            kind = r.randrange(7)
+            if r.random() < 0.2:
+                g.p(f"vadd.vi v{r.randrange(16, 32, n)}, v{r.randrange(16, 32, n)}, {r.randint(1, 15)}")
+            if r.random() < 0.2:
+                g.vstart(r.randrange(vl))
+            if kind < 2:                                              # unit stride
+                g.p(f"li a1, {BASE + r.randint(lo, hi - vl * nf * sew):#x}")
+                op = f"vs{seg}e{sew * 8}.v v{vs3}, (a1){vm}"
+            elif kind < 4:                                            # strided, overlap and a negative stride included
+                st = r.choice([0, nf * sew, nf * sew + 1, 3 * sew, 24, -nf * sew - 1])
+                span = abs(st) * (vl - 1) + nf * sew
+                g.p(f"li a1, {BASE + r.randint(lo, hi - span) + (span - nf * sew if st < 0 else 0):#x}")
+                g.p(f"li a2, {st}")
+                op = f"vss{seg}e{sew * 8}.v v{vs3}, (a1), a2{vm}"
+            elif kind < 6:                                            # indexed
+                g.p(f"li a1, {BASE + r.randint(lo, hi - 0x400 - 64):#x}")
+                op = f"vs{r.choice(['ux', 'ox'])}{seg}ei{idx * 8}.v v{vs3}, (a1), v{vs2}{vm}"
+            else:
+                k = r.choice([1, 2, 4])
+                g.p(f"li a1, {BASE + r.randint(lo, hi - k * VLENB):#x}")
+                op = f"vs{k}r.v v{r.randrange(16, 32, k)}, (a1)"
+            g.label(r.choice([1, 2, 6, 16]) if r.random() < 0.1 else 0)
+            g.p(op)
+    return g
+
+
+def scalar_moves(seed, cases=120):                                    # S25
+    g = Prog(seed)
+    r = g.r
+    regs = (8, 9, 16, 17)
+    for _ in range(cases):
+        sew = r.choice([1, 2, 4, 8])
+        vl = g.vtype(sew, 0, r.choice([0, 1, VLENB // sew, VLENB // sew, r.randint(1, VLENB // sew)]))
+        v = r.choice(regs)
+        for _ in range(r.randint(3, 8)):
+            if r.random() < 0.4:
+                v = r.choice(regs)
+            k = r.randrange(10)
+            if k < 4:
+                op = f"vmv.x.s a{r.randint(3, 6)}, v{v}"
+            elif k < 7:
+                g.p(f"li t3, {r.getrandbits(64):#x}")
+                op = f"vmv.s.x v{v}, t3"
+            elif k == 7:
+                op = f"vadd.vi v{v}, v{r.choice(regs)}, {r.randint(1, 15)}"
+            else:
+                g.p(f"li a1, {BASE + r.randint(WORK, LOG_END - VLENB):#x}")
+                op = f"v{'l' if k == 8 else 's'}e{sew * 8}.v v{v}, (a1)"
+            g.label(r.choice([1, 2, 3, 6]) if vl and r.random() < 0.1 else 0)
+            g.p(op)
+    for v in regs:
+        g.dump(v, 1)
+    return g
+
+
 PROGRAMS = [("S13_beat_matrix", matrix, 13), ("S14_beat_masked_holes", masked, 14),
             ("S15_beat_vstart_scaling", scaling, 15)] + \
            [(f"S{16 + k}_beat_random{k}", rand_mix, 1600 + k) for k in range(6)] + \
-           [("S22_beat_fault_only_first", fault_only_first, 22), ("S23_beat_write_ports", write_ports, 23)]
+           [("S22_beat_fault_only_first", fault_only_first, 22), ("S23_beat_write_ports", write_ports, 23),
+            ("S24_beat_store_operands", store_operands, 24), ("S25_beat_scalar_moves", scalar_moves, 25)]
 
 
 def write_programs(out: Path):

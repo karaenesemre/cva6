@@ -83,18 +83,16 @@ module vlsu_subsys_ooc_top
     // -------------------------------------------------------------------------
     // 2. Flattened VRF Read / Scatter Write Boundary
     // -------------------------------------------------------------------------
-    output logic [VLSU_WR_PORTS-1:0]          vrf_wr_en_o,
-    output logic [VLSU_WR_PORTS*5-1:0]        vrf_wr_vreg_flat_o,
-    output logic [VLSU_WR_PORTS*6-1:0]        vrf_wr_boff_flat_o,
+    output logic [VLSU_WR_PORTS-1:0]          vrf_wr_valid_o,
+    input  logic                              vrf_wr_ready_i,
+    output logic [VLSU_WR_PORTS*8-1:0]        vrf_wr_word_flat_o,  // {vreg, word} per port
     output logic [VLSU_WR_PORTS*8-1:0]        vrf_wr_be_flat_o,
     output logic [VLSU_WR_PORTS*64-1:0]       vrf_wr_data_flat_o,
 
-    output logic [4:0]                        vrf_rd0_vreg_o,
-    input  logic [VLEN-1:0]                   vrf_rd0_data_i,
-    output logic [4:0]                        vrf_rd1_vreg_o,
-    input  logic [VLEN-1:0]                   vrf_rd1_data_i,
-    output logic [4:0]                        vrf_rd2_vreg_o,
-    input  logic [VLEN-1:0]                   vrf_rd2_data_i,
+    output logic [2:0]                        vrf_rd_valid_o,
+    input  logic [2:0]                        vrf_rd_ready_i,
+    output logic [3*8-1:0]                    vrf_rd_word_flat_o,  // {vreg, word} per port
+    input  logic [3*64-1:0]                   vrf_rd_data_flat_i,
     input  logic [VLEN-1:0]                   v0_mask_i,
 
     // -------------------------------------------------------------------------
@@ -173,8 +171,8 @@ module vlsu_subsys_ooc_top
   // Internal Struct Marshalling
   // ---------------------------------------------------------------------------
   vlsu_uop_t                      vlsu_disp_uop;
-  logic [VLSU_WR_PORTS-1:0][4:0]  vrf_wr_vreg;
-  logic [VLSU_WR_PORTS-1:0][5:0]  vrf_wr_boff;
+  vrf_word_t [VLSU_WR_PORTS-1:0]  vrf_wr;
+  vrf_word_t [2:0]                vrf_rd;
   logic [VLSU_WR_PORTS-1:0][7:0]  vrf_wr_be;
   logic [VLSU_WR_PORTS-1:0][63:0] vrf_wr_data;
 
@@ -208,11 +206,12 @@ module vlsu_subsys_ooc_top
   end
 
   for (genvar w = 0; w < VLSU_WR_PORTS; w++) begin : gen_flatten_wr
-    assign vrf_wr_vreg_flat_o[w*5  +: 5]  = vrf_wr_vreg[w];
-    assign vrf_wr_boff_flat_o[w*6  +: 6]  = vrf_wr_boff[w];
+    assign vrf_wr_word_flat_o[w*8 +: 8]  = vrf_wr[w];
     assign vrf_wr_be_flat_o[w*8    +: 8]  = vrf_wr_be[w];
     assign vrf_wr_data_flat_o[w*64 +: 64] = vrf_wr_data[w];
   end
+
+  assign vrf_rd_word_flat_o = vrf_rd;
 
   // ---------------------------------------------------------------------------
   // 1. Modular VLSU Core
@@ -245,17 +244,15 @@ module vlsu_subsys_ooc_top
       .vlsu_st_done_valid_o (vlsu_st_done_valid_o),
       .vlsu_st_done_cmd_id_o(vlsu_st_done_cmd_id_o),
       .vlsu_busy_o          (vlsu_busy_o),
-      .vrf_wr_en_o          (vrf_wr_en_o),
-      .vrf_wr_vreg_o        (vrf_wr_vreg),
-      .vrf_wr_boff_o        (vrf_wr_boff),
+      .vrf_wr_valid_o       (vrf_wr_valid_o),
+      .vrf_wr_ready_i       (vrf_wr_ready_i),
+      .vrf_wr_o             (vrf_wr),
       .vrf_wr_be_o          (vrf_wr_be),
       .vrf_wr_data_o        (vrf_wr_data),
-      .vrf_rd0_vreg_o       (vrf_rd0_vreg_o),
-      .vrf_rd0_data_i       (vrf_rd0_data_i),
-      .vrf_rd1_vreg_o       (vrf_rd1_vreg_o),
-      .vrf_rd1_data_i       (vrf_rd1_data_i),
-      .vrf_rd2_vreg_o       (vrf_rd2_vreg_o),
-      .vrf_rd2_data_i       (vrf_rd2_data_i),
+      .vrf_rd_valid_o       (vrf_rd_valid_o),
+      .vrf_rd_ready_i       (vrf_rd_ready_i),
+      .vrf_rd_o             (vrf_rd),
+      .vrf_rd_data_i        (vrf_rd_data_flat_i),
       .v0_mask_i            (v0_mask_i),
       .mem_req_valid_o      (mem_req_valid),
       .mem_req_ready_i      (mem_req_ready),

@@ -63,14 +63,20 @@ module vpu_mul64
     assign p[k] = p_q;
   end
 
+  // In LUTs: as post-adders of the DSPs they would need a second copy of the products that are used twice
+  (* use_dsp = "no" *) logic [32:0] s16, lo;
+  (* use_dsp = "no" *) logic [15:0] s48, s48b;
+  (* use_dsp = "no" *) logic [31:0] hi;
+
   always_comb begin
-    automatic logic        e64  = (sew_p_i == EEW_64);
-    automatic logic [32:0] s16  = {1'b0, p[2]} + {1'b0, p[3]};    // weight 2^16 (within each half)
-    automatic logic [15:0] s48  = p[5][15:0] + p[7][15:0];        // weight 2^48
-    automatic logic [32:0] lo   = {1'b0, p[0]} + {1'b0, s16[15:0], 16'd0};
-    automatic logic [31:0] hi   = (e64 ? p[1] : p[4]) + {s48, 16'd0};
+    automatic logic e64 = (sew_p_i == EEW_64);
+    s16  = {1'b0, p[2]} + {1'b0, p[3]};   // weight 2^16 (within each half)
+    s48  = p[5][15:0] + p[7][15:0];       // weight 2^48
+    s48b = p[8][15:0] + p[9][15:0];
+    lo   = {1'b0, p[0]} + {1'b0, s16[15:0], 16'd0};
+    hi   = (e64 ? p[1] : p[4]) + {s48, 16'd0};
     if (e64) begin // what the two 32-bit halves do not have in common
-      hi = hi + (p[4] + p[6]) + {p[8][15:0] + p[9][15:0], 16'd0} + {15'd0, s16[32:16]} + {31'd0, lo[32]};
+      hi = hi + (p[4] + p[6]) + {s48b, 16'd0} + {15'd0, s16[32:16]} + {31'd0, lo[32]};
     end
     unique case (sew_p_i)
       EEW_8:   p_o = {p[9][7:0], p[6][7:0], p[8][7:0], p[4][7:0], p[3][7:0], p[1][7:0], p[2][7:0], p[0][7:0]};

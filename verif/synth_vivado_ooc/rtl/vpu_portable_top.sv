@@ -68,26 +68,26 @@ module vpu_portable_top
   // Internal Interconnects
   // ---------------------------------------------------------------------------
   // Sequencer <-> VRF
-  logic                           vrf_seq_wr_en;
+  logic                           vrf_seq_wr_valid;
+  logic                           vrf_seq_wr_hi;
   logic [4:0]                     vrf_seq_wr_vreg;
-  logic [VLENB-1:0]               vrf_seq_wr_be;
-  logic [VLEN-1:0]                vrf_seq_wr_data;
-  logic [4:0]                     vrf_seq_rd_vreg;
-  logic [VLEN-1:0]                vrf_seq_rd_data;
+  logic [7:0]                     vrf_seq_wr_be;
+  logic [63:0]                    vrf_seq_wr_data;
+  logic                           vrf_seq_rd_valid;
+  vrf_word_t                      vrf_seq_rd;
+  logic [63:0]                    vrf_seq_rd_data;
 
   // VLSU Core <-> VRF
-  logic [VLSU_WR_PORTS-1:0]       vrf_vlsu_wr_en;
-  logic [VLSU_WR_PORTS-1:0][4:0]  vrf_vlsu_wr_vreg;
-  logic [VLSU_WR_PORTS-1:0][5:0]  vrf_vlsu_wr_boff;
-  logic [VLSU_WR_PORTS-1:0][7:0]  vrf_vlsu_wr_be;
-  logic [VLSU_WR_PORTS-1:0][63:0] vrf_vlsu_wr_data;
-  logic [4:0]                     vrf_vlsu_rd0_vreg;
-  logic [VLEN-1:0]                vrf_vlsu_rd0_data;
-  logic [4:0]                     vrf_vlsu_rd1_vreg;
-  logic [VLEN-1:0]                vrf_vlsu_rd1_data;
-  logic [4:0]                     vrf_vlsu_rd2_vreg;
-  logic [VLEN-1:0]                vrf_vlsu_rd2_data;
-  logic [VLEN-1:0]                vrf_v0_mask;
+  logic      [VLSU_WR_PORTS-1:0]       vrf_vlsu_wr_valid;
+  logic                                vrf_vlsu_wr_ready;
+  vrf_word_t [VLSU_WR_PORTS-1:0]       vrf_vlsu_wr;
+  logic      [VLSU_WR_PORTS-1:0][7:0]  vrf_vlsu_wr_be;
+  logic      [VLSU_WR_PORTS-1:0][63:0] vrf_vlsu_wr_data;
+  logic      [2:0]                     vrf_vlsu_rd_valid;  // 0 = store data, 1 = load index, 2 = store index
+  logic      [2:0]                     vrf_vlsu_rd_ready;
+  vrf_word_t [2:0]                     vrf_vlsu_rd;
+  logic      [2:0][63:0]               vrf_vlsu_rd_data;
+  logic [VLEN-1:0]                     vrf_v0_mask;
 
   // Sequencer <-> VLSU Core
   logic                           vlsu_disp_valid;
@@ -121,11 +121,11 @@ module vpu_portable_top
   logic [2:0]                     valu_rd_req_valid;  // 0 = vs2, 1 = vs1, 2 = vd
   logic [2:0]                     valu_rd_req_ready;
   vrf_dword_t [2:0]               valu_rd_req;
-  logic [2:0]                     valu_rd_rsp_valid_q;
+  logic [2:0]                     valu_rd_rsp_valid;
   logic [2:0]                     valu_rd_rsp_ready;
-  logic [2:0][DLEN-1:0]           valu_rd_rsp_data_q;
-  logic [2:0][VLEN-1:0]           vrf_valu_rd_data;
+  logic [2:0][DLEN-1:0]           valu_rd_rsp_data;
   logic                           valu_wr_valid;
+  logic                           valu_wr_ready;
   vrf_dword_t                     valu_wr;
   logic [DLENB-1:0]               valu_wr_be;
   logic [DLEN-1:0]                valu_wr_data;
@@ -150,11 +150,13 @@ module vpu_portable_top
       .host_result_valid_o  (host_result_valid_o),
       .host_result_ready_i  (host_result_ready_i),
       .host_result_o        (host_result_o),
-      .vrf_seq_wr_en_o      (vrf_seq_wr_en),
+      .vrf_seq_wr_valid_o   (vrf_seq_wr_valid),
+      .vrf_seq_wr_hi_o      (vrf_seq_wr_hi),
       .vrf_seq_wr_vreg_o    (vrf_seq_wr_vreg),
       .vrf_seq_wr_be_o      (vrf_seq_wr_be),
       .vrf_seq_wr_data_o    (vrf_seq_wr_data),
-      .vrf_seq_rd_vreg_o    (vrf_seq_rd_vreg),
+      .vrf_seq_rd_valid_o   (vrf_seq_rd_valid),
+      .vrf_seq_rd_o         (vrf_seq_rd),
       .vrf_seq_rd_data_i    (vrf_seq_rd_data),
       .vlsu_disp_valid_o    (vlsu_disp_valid),
       .vlsu_disp_ready_i    (vlsu_disp_ready),
@@ -185,41 +187,40 @@ module vpu_portable_top
   );
 
   // ---------------------------------------------------------------------------
-  // 2. Shared 32 x 512-bit Vector Register File
+  // 2. Banked 32 x 512-bit Vector Register File in LUTRAM
   // ---------------------------------------------------------------------------
-  vpu_vrf #(
-      .N_VLSU_WR (VLSU_WR_PORTS)
-  ) i_vpu_vrf (
-      .clk_i           (clk_i),
-      .rst_ni          (rst_ni),
-      .vlsu_wr_en_i    (vrf_vlsu_wr_en),
-      .vlsu_wr_vreg_i  (vrf_vlsu_wr_vreg),
-      .vlsu_wr_boff_i  (vrf_vlsu_wr_boff),
-      .vlsu_wr_be_i    (vrf_vlsu_wr_be),
-      .vlsu_wr_data_i  (vrf_vlsu_wr_data),
-      .seq_wr_en_i     (vrf_seq_wr_en),
-      .seq_wr_vreg_i   (vrf_seq_wr_vreg),
-      .seq_wr_be_i     (vrf_seq_wr_be),
-      .seq_wr_data_i   (vrf_seq_wr_data),
-      .valu_wr_en_i    (valu_wr_valid),
-      .valu_wr_vreg_i  (valu_wr.vreg),
-      .valu_wr_be_i    (VLENB'(valu_wr_be) << {valu_wr.word, $clog2(DLENB)'(0)}),
-      .valu_wr_data_i  ({(VLEN / DLEN) {valu_wr_data}}),
-      .vlsu_rd0_vreg_i (vrf_vlsu_rd0_vreg),
-      .vlsu_rd0_data_o (vrf_vlsu_rd0_data),
-      .vlsu_rd1_vreg_i (vrf_vlsu_rd1_vreg),
-      .vlsu_rd1_data_o (vrf_vlsu_rd1_data),
-      .vlsu_rd2_vreg_i (vrf_vlsu_rd2_vreg),
-      .vlsu_rd2_data_o (vrf_vlsu_rd2_data),
-      .seq_rd_vreg_i   (vrf_seq_rd_vreg),
-      .seq_rd_data_o   (vrf_seq_rd_data),
-      .valu_rd0_vreg_i (valu_rd_req[0].vreg),
-      .valu_rd0_data_o (vrf_valu_rd_data[0]),
-      .valu_rd1_vreg_i (valu_rd_req[1].vreg),
-      .valu_rd1_data_o (vrf_valu_rd_data[1]),
-      .valu_rd2_vreg_i (valu_rd_req[2].vreg),
-      .valu_rd2_data_o (vrf_valu_rd_data[2]),
-      .v0_mask_o       (vrf_v0_mask)
+  vpu_vrf i_vpu_vrf (
+      .clk_i               (clk_i),
+      .rst_ni              (rst_ni),
+      .vlsu_wr_valid_i     (vrf_vlsu_wr_valid),
+      .vlsu_wr_ready_o     (vrf_vlsu_wr_ready),
+      .vlsu_wr_i           (vrf_vlsu_wr),
+      .vlsu_wr_be_i        (vrf_vlsu_wr_be),
+      .vlsu_wr_data_i      (vrf_vlsu_wr_data),
+      .valu_wr_valid_i     (valu_wr_valid),
+      .valu_wr_ready_o     (valu_wr_ready),
+      .valu_wr_i           (valu_wr),
+      .valu_wr_be_i        (valu_wr_be),
+      .valu_wr_data_i      (valu_wr_data),
+      .seq_wr_valid_i      (vrf_seq_wr_valid),
+      .seq_wr_hi_i         (vrf_seq_wr_hi),
+      .seq_wr_vreg_i       (vrf_seq_wr_vreg),
+      .seq_wr_be_i         (vrf_seq_wr_be),
+      .seq_wr_data_i       (vrf_seq_wr_data),
+      .valu_rd_req_valid_i (valu_rd_req_valid),
+      .valu_rd_req_ready_o (valu_rd_req_ready),
+      .valu_rd_req_i       (valu_rd_req),
+      .valu_rd_rsp_valid_o (valu_rd_rsp_valid),
+      .valu_rd_rsp_ready_i (valu_rd_rsp_ready),
+      .valu_rd_rsp_data_o  (valu_rd_rsp_data),
+      .vlsu_rd_valid_i     (vrf_vlsu_rd_valid),
+      .vlsu_rd_ready_o     (vrf_vlsu_rd_ready),
+      .vlsu_rd_i           (vrf_vlsu_rd),
+      .vlsu_rd_data_o      (vrf_vlsu_rd_data),
+      .seq_rd_valid_i      (vrf_seq_rd_valid),
+      .seq_rd_i            (vrf_seq_rd),
+      .seq_rd_data_o       (vrf_seq_rd_data),
+      .v0_mask_o           (vrf_v0_mask)
   );
 
   // ---------------------------------------------------------------------------
@@ -254,17 +255,15 @@ module vpu_portable_top
       .vlsu_st_done_valid_o (vlsu_st_done_valid),
       .vlsu_st_done_cmd_id_o(vlsu_st_done_cmd_id),
       .vlsu_busy_o          (vlsu_busy_o),
-      .vrf_wr_en_o          (vrf_vlsu_wr_en),
-      .vrf_wr_vreg_o        (vrf_vlsu_wr_vreg),
-      .vrf_wr_boff_o        (vrf_vlsu_wr_boff),
+      .vrf_wr_valid_o       (vrf_vlsu_wr_valid),
+      .vrf_wr_ready_i       (vrf_vlsu_wr_ready),
+      .vrf_wr_o             (vrf_vlsu_wr),
       .vrf_wr_be_o          (vrf_vlsu_wr_be),
       .vrf_wr_data_o        (vrf_vlsu_wr_data),
-      .vrf_rd0_vreg_o       (vrf_vlsu_rd0_vreg),
-      .vrf_rd0_data_i       (vrf_vlsu_rd0_data),
-      .vrf_rd1_vreg_o       (vrf_vlsu_rd1_vreg),
-      .vrf_rd1_data_i       (vrf_vlsu_rd1_data),
-      .vrf_rd2_vreg_o       (vrf_vlsu_rd2_vreg),
-      .vrf_rd2_data_i       (vrf_vlsu_rd2_data),
+      .vrf_rd_valid_o       (vrf_vlsu_rd_valid),
+      .vrf_rd_ready_i       (vrf_vlsu_rd_ready),
+      .vrf_rd_o             (vrf_vlsu_rd),
+      .vrf_rd_data_i        (vrf_vlsu_rd_data),
       .v0_mask_i            (vrf_v0_mask),
       .mem_req_valid_o      (mem_req_valid_o),
       .mem_req_ready_i      (mem_req_ready_i),
@@ -281,23 +280,6 @@ module vpu_portable_top
   // ---------------------------------------------------------------------------
   // 4. Integer VALU
   // ---------------------------------------------------------------------------
-  // Read ports: the flip-flop VRF answers in the same cycle. One register per port makes it look like the
-  // synchronous-read VRF that the handshakes of vpu_valu are made for. Writes are always taken.
-  for (genvar p = 0; p < 3; p++) begin : gen_valu_rd
-    assign valu_rd_req_ready[p] = !valu_rd_rsp_valid_q[p] || valu_rd_rsp_ready[p];
-
-    always_ff @(posedge clk_i or negedge rst_ni) begin
-      if (!rst_ni)                                          valu_rd_rsp_valid_q[p] <= 1'b0;
-      else if (valu_rd_req_valid[p] && valu_rd_req_ready[p]) valu_rd_rsp_valid_q[p] <= 1'b1;
-      else if (valu_rd_rsp_ready[p])                        valu_rd_rsp_valid_q[p] <= 1'b0;
-    end
-    always_ff @(posedge clk_i) begin
-      if (valu_rd_req_valid[p] && valu_rd_req_ready[p]) begin
-        valu_rd_rsp_data_q[p] <= vrf_valu_rd_data[p][valu_rd_req[p].word * DLEN +: DLEN];
-      end
-    end
-  end
-
   vpu_valu i_vpu_valu (
       .clk_i               (clk_i),
       .rst_ni              (rst_ni),
@@ -315,17 +297,28 @@ module vpu_portable_top
       .vrf_rd_req_valid_o  (valu_rd_req_valid),
       .vrf_rd_req_ready_i  (valu_rd_req_ready),
       .vrf_rd_req_o        (valu_rd_req),
-      .vrf_rd_rsp_valid_i  (valu_rd_rsp_valid_q),
+      .vrf_rd_rsp_valid_i  (valu_rd_rsp_valid),
       .vrf_rd_rsp_ready_o  (valu_rd_rsp_ready),
-      .vrf_rd_rsp_data_i   (valu_rd_rsp_data_q),
+      .vrf_rd_rsp_data_i   (valu_rd_rsp_data),
       .v0_mask_i           (vrf_v0_mask),
       .vrf_wr_valid_o      (valu_wr_valid),
-      .vrf_wr_ready_i      (1'b1),
+      .vrf_wr_ready_i      (valu_wr_ready),
       .vrf_wr_o            (valu_wr),
       .vrf_wr_be_o         (valu_wr_be),
       .vrf_wr_data_o       (valu_wr_data),
       .vrf_wr_note_valid_o (valu_wr_note_valid),
       .vrf_wr_note_o       (valu_wr_note)
   );
+
+`ifndef SYNTHESIS
+  // No word that the VLSU keeps may be read in the cycle in which it is written, except by the sequencer, whose data
+  // the VRF forwards to ports 0 and 1. a_rd_lock in vpu_vrf checks the other ports.
+  a_vlsu_rd_lock : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      !((i_vlsu_core.sd_push && i_vpu_vrf.being_written(vrf_vlsu_rd[0]) && !i_vpu_vrf.seq_writes(vrf_vlsu_rd[0])) ||
+        ((i_vlsu_core.li_push || i_vlsu_core.li_disp || i_vlsu_core.si_disp) && i_vpu_vrf.being_written(vrf_vlsu_rd[1]) &&
+         !i_vpu_vrf.seq_writes(vrf_vlsu_rd[1])) ||
+        (i_vlsu_core.si_push && !i_vlsu_core.si_disp && i_vpu_vrf.being_written(vrf_vlsu_rd[2]))))
+  else $error("[vpu_portable_top] the VLSU has read a word in the cycle in which it is written");
+`endif
 
 endmodule

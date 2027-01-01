@@ -1,6 +1,6 @@
 # Faz 5 karar notu: gerçek VRF ve vektör datapath'i
 
-**Tarih:** 2 Ocak 2027. **Durum:** dört karar onaylandı, adım 1-3 bitti. Adım 4 ayrı onay bekliyor; adım 3'ün sentezi henüz alınmadı. vL1D `a24ac6a7a`'da donduruldu. **Hız tabanı:** adım 3'ün L0 tablosu (aşağıda); ondan önceki karşılaştırmalar `a24ac6a7a`'ya göre.
+**Tarih:** 2 Ocak 2027. **Durum:** dört karar onaylandı, adım 1-4 bitti. Adım 5 ayrı onay bekliyor. Tam VPU 200T'de 43,5 MHz (WNS -2,975 ns), 30.168 LUT. vL1D `a24ac6a7a`'da donduruldu. **Hız tabanı:** adım 3'ün L0 tablosu (aşağıda); ondan önceki karşılaştırmalar `a24ac6a7a`'ya göre.
 **[Ö]** ölçüm, **[T]** RTL okumasına dayanan tahmin. Hız sayıları SoC benchmark'larının L0 loglarından, `PREFETCH = 1`, bütün program.
 
 ## Onaylanan kararlar
@@ -14,7 +14,7 @@
 
 ## VRF dahil sentez denemesi: sonuç yok
 
-`vlsu_ooc_top`, VALU kara kutu, tek iş parçacığı: 90. saniyede 5,1 GB'a ulaştı ve kesildi, tekrar denenmedi [Ö]. Yine de nedeni daralttı. RTL açılımının tepe belleği `vlsu_core` ve vL1D ile 1.921 MB, sequencer ve VRF eklenince 4.897 MB, VALU da eklenince 4.957 MB (29 Aralık, 4B RTL). Yani yük VALU'dan değil; asıl şüpheli 10 yazma portlu VRF. **VRF dahil gerçek Fmax hâlâ bilinmiyor**, ilk ölçüm yeni VRF ile alınacak.
+`vlsu_ooc_top`, VALU kara kutu, tek iş parçacığı: 90. saniyede 5,1 GB'a ulaştı ve kesildi, tekrar denenmedi [Ö]. Yine de nedeni daralttı. RTL açılımının tepe belleği `vlsu_core` ve vL1D ile 1.921 MB, sequencer ve VRF eklenince 4.897 MB, VALU da eklenince 4.957 MB (29 Aralık, 4B RTL). Yani yük VALU'dan değil; asıl şüpheli 10 yazma portlu VRF. Ölçüm, yeni VRF ile adım 4'te alındı.
 
 ## Karar 1: DLEN
 
@@ -99,7 +99,7 @@ L0 benchmark'larının tamamı (7 uygulama, 43 mikro bölge), `vlsu_core`'un yaz
 | Üç ve daha çok çevrimlik yanıt -> `pending_cnt` / `pend_zero` | - | **+0,374 / +0,334 ns** |
 | LUT / LUTRAM / FF | 22.997 / 480 / 17.377 | 21.963 / 528 / 17.929 |
 
-- Üç ve daha çok çevrim süren yanıtların seçim zinciri kritik yol değil, kesmeye gerek yok.
+- Üç ve daha çok çevrim süren yanıtların seçim zinciri bu parçada (100T) kritik yol değil. 200T'de en kötü yol oldu; adım 4 sentezine bak.
 - Yeni WNS yolu `sq_exec_ptr_q -> vlsu_st_addr_o`; bu çıkış SoC'de bağlı değil. En kötü iç yol -1,055 ns (`iq_q -> pend_zero`).
 - `iq_q -> cq_q` iyileşmesinin ne kadarının yeni yapıdan, ne kadarının sentezin oynaklığından geldiği ayrılmadı.
 
@@ -137,7 +137,73 @@ L0 benchmark'larının tamamı (7 uygulama, 43 mikro bölge), `vlsu_core`'un yaz
 - **Yeni birim testi** (`run_valu_test.py`, ~10 saniye): rastgele programlar eski davranışsal VALU ile karşılaştırılır. Bütün işlem ve SEW çiftleri, LMUL 1-8, maske, `vstart`, geç commit, iptal ve rastgele port beklemeleri; DLEN 64 ve 128'de 12/12. Elle bozulan altı kopyanın altısı da yakalandı. Ondalıklı LMUL ayrıca denenmedi; VALU için tek register'lık kısa `vl` ile aynı şey.
 - Stress iki arka uçta 92/92, order-sync, SoC L0 testleri iki arka uçta 14/14, vL1D satırlarında DRAM farkı 0. 47 mutant koşulmadı.
 
-**Açık nokta:** çarpımların gerçekten DSP48E1'e yerleştiği ve VALU'nun 20 ns'yi tuttuğu sentezle doğrulanmadı. Beklenen: 10 DSP [T].
+**DSP ve zamanlama** adım 4 sentezinde doğrulandı: tam 10 DSP48E1, VALU içindeki en kötü yol +7,4 ns.
+
+## Adım 4 sonucu: bankalı LUTRAM VRF [Ö]
+
+`vpu_vrf.sv` baştan yazıldı; `vlsu_core`, VALU ve sequencer yeni 64 bitlik portlara geçti. vL1D ve HPDCache değişmedi.
+
+### Nasıl çalışıyor
+
+- **Düzen:** 4 banka × 64 satır × 64 bit, banka `(vreg + word) mod 4`. Üç okuma kopyası var, üçü de aynı yazma portundan doluyor. `v0`'ın 512 bitlik flip-flop kopyası da aynı dört banka portundan yazıldığı için RAM'den farklı olamaz.
+- **Yazma hakemliği, banka başına tek kazanan:** sequencer (bekleyemez; yazması register'dan, commit'ten bir çevrim sonra gelir), sonra VLSU, sonra VALU. Kaybeden VALU yazması sonraki çevrimde VLSU'nun önüne geçer. Kaybeden için kuyruk yok: VLSU'nun yazma aşaması durur ve yeni yanıtlar yanıt tamponunda bekler, VALU kendi çıkış register'ında bekler.
+- **Okuma:** istek ve izin `t`'de, veri `t` sonunda register'da. Öncelik kopya 0'da VALU `vs2`, store verisi; kopya 1'de VALU `vd`, VALU `vs1`, store indeksi, load indeksi. Kopya 2 yalnızca sequencer'ın (`vmv.x.s`). Register kilitleri bir word'ün yazıldığı çevrimde okunmasını engeller (`a_rd_lock`). Tek istisna VLSU'nun dispatch çevrimindeki ilk isteği: o anda sequencer aynı word'ü yazıyorsa yazılan byte'lar ona iletilir.
+- **Operand kuyrukları:** 2 word'lük LUTRAM kuyruklar; her load girişi için bir indeks, store'lar için bir veri ve bir indeks kuyruğu. Onaylanmış sonraki store'un word'leri önden okunur.
+- **İlk word dispatch çevriminde istenir.** Böylece boş kuyrukla başlayan erişim senkron okumaya rağmen çevrim kaybetmez. Bu olmadan kısa store'lar %8,6'ya kadar yavaşlıyordu (`short_vl2_m1`). İstek dispatch kararını beklemez, çünkü karar çevrimin sonuna doğru belli olur; gerekmeyen word atılır.
+- **Üçüncü kopya neden var:** `vmv.x.s` sonucu VRF'ten aynı çevrimde host'a çıkar. Sequencer hakemliğe girseydi VALU'nun geç gelen adresi bu çıkışa bağlanıyordu (-2,4 ns). Araya register koymak da denendi, ama dört `s2v/v2s` bölgesini %2,4-3,5 yavaşlattı. Kopya 96 RAM64M (384 LUT) tutar.
+- **Zincirleme için hazır:** VALU ve VLSU portlarında `valid/ready`, VALU'nun `{cmd_id, vreg, word}` bildirimi duruyor. VRF yalnızca `DLEN = 64` için.
+
+### Hız (L0, `PREFETCH = 1`, adım 3 tabanına göre)
+
+| Program | Adım 3 | **Adım 4** | Fark |
+|---|---:|---:|---:|
+| `iaxpy` | 8.351 | 8.352 | +%0,01 |
+| `rgb2gray` | 9.014 | 9.014 | 0 |
+| `sparse_gcs` | 13.595 | 13.596 | +%0,01 |
+| `spmv` | 14.269 | 14.269 | 0 |
+| `thrash_mix_modeA` | 16.008 | 16.008 | 0 |
+| `thrash_mix_modeB` | 62.407 | 62.761 | **+%0,57** |
+| `transpose` | 16.371 | 16.371 | 0 |
+
+43 mikro bölgenin hepsi bütün sayaçlarıyla adım 3 ile aynı. **%2 kuralını aşan yok.** `thrash_mix_modeB`'deki kaybın yeri ayrıca incelenmedi; VALU ile VLSU'nun en çok örtüştüğü program bu, yani banka çakışması bekleniyor [T].
+
+### Sentez: ilk tam `vlsu_ooc_top`
+
+`xc7a200tsbg484-1`, 20 ns, tek iş parçacığı, yalnızca sentez sonrası; sequencer, VRF, `vlsu_core`, VALU ve vL1D birlikte.
+
+| | Adım 3 RTL'i, VRF, VALU ve sequencer'sız (`vlsu_subsys_ooc_top`) | **Adım 4, tam VPU** |
+|---|---:|---:|
+| WNS / tahmini Fmax | -2,549 ns / 44,3 MHz | **-2,975 ns / 43,5 MHz** |
+| Hatalı endpoint / TNS | 1.955 / -896 ns | **525 / -577 ns** |
+| LUT / LUTRAM | 21.963 / 528 | **30.168 / 1.812** (200T'nin %22'si) |
+| FF | 17.929 | **20.969** |
+| BRAM / DSP | 7,5 / 0 | **7,5 / 10** |
+| Latch / kombinasyonel döngü | 0 / - | **0 / 0** |
+
+| Blok | LUT | LUTRAM | FF | DSP |
+|---|---:|---:|---:|---:|
+| vL1D adaptörü | 11.328 | 480 | 9.806 | 0 |
+| `vlsu_core` | 10.498 | 180 | 8.237 | 0 |
+| `vpu_sequencer` | 3.712 | 0 | 1.708 | 0 |
+| `vpu_vrf` | 2.970 | 1.152 | 708 | 0 |
+| `vpu_valu` | 1.659 | 0 | 510 | 10 |
+
+- **(a) Her banka tek yazma portlu LUTRAM.** 3 kopya × 4 banka, her birinde 24 RAM64M; her RAM'in tek `WE` pini var ve bankanın bütün RAM'leri aynı 6 yazma adresi hattını kullanıyor. Bankadaki 8 farklı `WE` hattı, 8 byte şeridinin izni. FF patlaması yok: 708 FF'in 512'si `v0` kopyası, 192'si VALU yanıt register'ları. Eski VRF 16.384 FF idi.
+- **(b) Çarpımlar tam 10 DSP48E1'de.** İlk sentezde 13'tü: Vivado toplayıcıları DSP'ye alırken üç çarpımı kopyalıyordu. Toplamalara `use_dsp = "no"` verildi.
+- **Yeni blokların hiçbiri 20 ns'yi aşmıyor:** VALU içi +7,4 ns, VRF -> VALU +7,5, VALU -> VRF +9,1, sequencer -> VRF +5,0, sequencer -> VALU +3,9, sequencer -> `vlsu_core` +1,4, host girişi -> host çıkışı +0,4.
+- **En kötü yol eski:** yazma aşamasındaki waiter'lardan (`wr_idx_q`, `cq_q`) kalan word'lerin seçimine, oradan `pending_cnt` / `pend_zero`'ya (21 seviye). Adım 3 RTL'inin 200T'deki en kötü yolu da bu, -2,549 ns. Aynı RTL 100T'de bu yolda +0,175 ns veriyordu; Vivado 200T'de tel başına daha yüksek gecikme tahmin ediyor. Aradaki 0,4 ns'nin nedeni ayrıca incelenmedi.
+- Kalan 57 hatalı endpoint, SoC'de bağlı olmayan `vlsu_st_addr_o` (56) ve `vlsu_st_addr_valid_o` (1) çıkışları; en kötüsü -1,617 ns. 100T ile 200T sonuçları doğrudan karşılaştırılmamalı.
+- **İlk iki deneme neden tutmadı:** ilk sentez -10,2 ns verdi, çünkü sequencer'ın VRF okuması ve yazması ile dispatch çevrimindeki okumalar komut çözümünün (~12 ns) arkasına seri bağlıydı. Şimdi sequencer register'dan okuyup yazıyor, `vlsu_core` da okumayı karardan önce istiyor.
+
+### Doğrulama
+
+- **Birim testler** (`run_valu_test.py`): VALU 12/12. Yeni VRF testi 4/4; rastgele yazma ve okumalarla her çakışma türünden binlerce kez.
+- **Stress** iki arka uçta 100/100, order-sync geçti. Yeni `--vrf-stall` seçeneği VRF'in isteklerin dörtte birini rastgele reddettiği bir kopyayla koşar; iki arka uçta o da 100/100. Normal programlarda banka çakışması çok seyrek olduğu için bu seçenek gerekli.
+- **Yeni S24 programı:** adımlı, indeksli, segmentli ve maskeli store dizileri. Önceki programlarda yalnızca bir maskeli segmented store vardı; elle bozulan iki kopya ancak S24 ile yakalandı.
+- **Yeni S25 programı:** `vmv.x.s` ve `vmv.s.x`'i aynı register'lardaki load, store ve VALU işleriyle karıştırır. Önceki programlar `vmv.x.s`'in skaler sonucunu hiç denetlemiyordu; elle bozulan iki kopya ancak S25 ile yakalandı.
+- **Elle bozulan 13 kopyanın hepsi yakalandı.**
+- **SoC L0** iki arka uçta 14/14, DRAM farkı 0, assertion hatası yok. 47 mutant koşulmadı; hepsinin çıpaları RTL'de yerinde.
+- **Bağımsız inceleme:** üç ajan kodu ayrı ayrı inceledi. `vlsu_core` değişikliğinde ve sonraki düzeltmelerde hata çıkmadı (ikincisi 450 rastgele programla eski RTL'e karşı da denendi). Yol üstünde bulunanlar düzeltildi: `host_issue_ready_o` üzerinden gerçek bir kombinasyonel döngü ve VRF birim testinde bir denetim boşluğu. Bu adımdan eski iki hata da bulundu, bu commit'te düzeltilmedi: maskeli fault-only-first load ve bekleyen `vstart` ile `vredsum` (`docs/vlsu_handoff.md`, bölüm 5, madde 10 ve 11).
 
 ## Karar 3: zincirleme ve zamanlama kesimleri
 
@@ -182,10 +248,10 @@ Her adım ayrı yerel commit ve ayrı onay.
 | **1** | RTL'siz ölçüm: yanıt başına farklı VRF word'ü, banka çakışması, hizasız beat oranı | **Bitti**, sonuç Karar 2'de |
 | **2** | Yanıt tamponu, 2 yazma portu ve aynı word'ü birleştirme, eski VRF ile | **Bitti**, en kötü +%0,01, WNS -1,987 -> -1,673 ns; sonuç Karar 2'de |
 | **3** | 64 bitlik VALU ve çarpıcı, eski VRF ve register kilidiyle; bugünkü 10 işlem | **Bitti**; L0 tablosu datapath'in yeni hız tabanı, %2 kuralı oradan sürer. Sonuç Karar 3'ten önce |
-| **4** | Bankalı LUTRAM VRF, senkron okuma, indeks ve operand kuyrukları | `vlsu_ooc_top` 200T'de sentezlenir: ilk gerçek Fmax |
+| **4** | Bankalı LUTRAM VRF, senkron okuma, indeks ve operand kuyrukları | **Bitti**, en kötü +%0,57, 200T'de WNS -2,975 ns (43,5 MHz); sonuç Karar 3'ten önce |
 | **5** | A kesimi | WNS ≥ 0 (SoC'de bağlı olmayan `vlsu_st_addr_o` hariç), deadlock testleri geçer |
 | **6** | Zincirleme | `thrash_mix_modeB` kaybı kapanır |
 
-**Adım 4 için tasarım notu:** her LUTRAM bankası sentezde tek yazma portlu (`1W`) kalmalı; bu, sentez raporundaki RAM türü ve FF sayısıyla doğrulanır. Aynı bankaya 2 VLSU ve 1 VALU yazması gelebilir; sequencer'ın bugünkü ayrı yazma portu da bu hakemliğe girmeli. Hakemlik kaybeden yazma için yeni bir FF kuyruğu açmamalı: VLSU verisi yanıt tamponunda, VALU verisi kendi çıkış register'ında `ready` ile bekler.
+**Adım 5 için not:** kesilecek yol artık belli ve VRF'te değil. 200T'de iki zincir `pend_zero`'da bitiyor: yazma aşamasının kalan word seçimi (-2,975 ns) ve `iq_q`'dan başlayan load istek zinciri (-1,137 ns). İkisi de kesilmeli. İlki yalnızca ikiden çok word'lü yanıtlarda çalışıyor, o yüzden bir çevrim geciktirmenin bedeli `rgb2gray` ve `transpose`'da ölçülmeli; diğer yanıtlar etkilenmez [T]. Load'un indeks yarısı bu adımda, senkron okumayla bölündü.
 
-**Kaynaklar:** adım 1 sayacı, tablo betiği, adım 2 ve 3 benchmark logları `~/vlsu_impl/faz5` (repo dışında); adım 2 sentezi `D:\cva6_synth\faz5_adim2`; `docs/vlsu_timing_plan.md` bölüm 3-5 (commit'siz); sentez logu `D:\cva6_synth\faz5_vrf\stdout.txt`; Ara `hardware/src/ara_soc.sv`. Flip-flop VRF'in ölçeklenmediği için çok portlu RAM'e geçilmesi yayında da var: [Vicuna, ECRTS 2021](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ECRTS.2021.1).
+**Kaynaklar:** adım 1 sayacı, tablo betiği, adım 2, 3 ve 4 benchmark logları `~/vlsu_impl/faz5` (repo dışında); adım 2 ve 4 sentezleri `D:\cva6_synth\faz5_adim2` ve `faz5_adim4d` (önceki denemeler `faz5_adim4`, `faz5_adim4b`), adım 3 RTL'inin 200T karşılaştırması `faz5_adim3_200t`; `docs/vlsu_timing_plan.md` bölüm 3-5 (commit'siz); sentez logu `D:\cva6_synth\faz5_vrf\stdout.txt`; Ara `hardware/src/ara_soc.sv`. Flip-flop VRF'in ölçeklenmediği için çok portlu RAM'e geçilmesi yayında da var: [Vicuna, ECRTS 2021](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ECRTS.2021.1).

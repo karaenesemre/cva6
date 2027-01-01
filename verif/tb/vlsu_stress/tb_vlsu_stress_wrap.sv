@@ -321,15 +321,17 @@ module tb_vlsu_stress_wrap
     dbg_vrf_vlsu_wr_boff_o = '0;
     dbg_vrf_vlsu_wr_be_o   = '0;
     for (int w = 0; w < VLSU_WR_PORTS; w++) begin
-      dbg_vrf_vlsu_wr_en_o[w]          = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_en[w];
-      dbg_vrf_vlsu_wr_vreg_o[w*5 +: 5] = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_vreg[w];
-      dbg_vrf_vlsu_wr_boff_o[w*6 +: 6] = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_boff[w];
+      dbg_vrf_vlsu_wr_en_o[w]          = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_valid[w] &&
+                                         i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_ready;
+      dbg_vrf_vlsu_wr_vreg_o[w*5 +: 5] = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr[w].vreg;
+      dbg_vrf_vlsu_wr_boff_o[w*6 +: 6] = {i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr[w].word, 3'b000};
       dbg_vrf_vlsu_wr_be_o[w*8 +: 8]   = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_be[w];
     end
   end
-  assign dbg_vrf_valu_wr_en_o   = i_vlsu_top.i_vpu_portable_top.valu_wr_valid;
+  assign dbg_vrf_valu_wr_en_o   = i_vlsu_top.i_vpu_portable_top.valu_wr_valid &&
+                                  i_vlsu_top.i_vpu_portable_top.valu_wr_ready;
   assign dbg_vrf_valu_wr_vreg_o = i_vlsu_top.i_vpu_portable_top.valu_wr.vreg;
-  assign dbg_vrf_valu_wr_be_o   = i_vlsu_top.i_vpu_portable_top.i_vpu_vrf.valu_wr_be_i;
+  assign dbg_vrf_valu_wr_be_o   = 64'(i_vlsu_top.i_vpu_portable_top.valu_wr_be) << {i_vlsu_top.i_vpu_portable_top.valu_wr.word, 3'b000};
 
   assign dbg_vstart_o          = i_vlsu_top.i_vpu_portable_top.i_vpu_sequencer.vstart_q;
   assign dbg_ff_trunc_cnt_o    = i_vlsu_top.i_vpu_portable_top.i_vlsu_core.vlsu_ff_trunc_cnt;
