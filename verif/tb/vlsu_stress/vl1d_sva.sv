@@ -217,6 +217,7 @@ endmodule
 module vl1d_core_sva #(
     parameter int unsigned MSHR_DEPTH         = 8,
     parameter int unsigned MSHR_IDX_W         = 3,
+    parameter int unsigned MAX_TIDS           = 16,
     parameter int unsigned WCB_DEPTH          = 4,
     parameter int unsigned WCB_IDLE_FLUSH_CYC = 96,
     parameter int unsigned WCB_FULL_FLUSH_CYC = 8,
@@ -237,6 +238,7 @@ module vl1d_core_sva #(
     input logic [SET_W+TAG_W-1:0] req_line,
     input logic                   snoop_fire,
     input logic [SET_W+TAG_W-1:0] snoop_line,
+    input logic                   pf_alloc,
     input logic                   rd_req_valid_o,
     input logic                   rd_req_uncached_o,
     input logic [MSHR_IDX_W-1:0]  rd_req_id_o,
@@ -256,11 +258,14 @@ module vl1d_core_sva #(
   // look at the no_install bit of the core. The MSHR is found by the address that is installed, not by the ID
   // on the bus, so an install after the last beat is checked as well while its MSHR is taken.
   // ---------------------------------------------------------------------------
-  logic [MSHR_DEPTH-1:0]                  filling, touched, stale_q, installing;
+  logic [MSHR_DEPTH-1:0]                  filling, touched, stale_q, installing, mshr_free;
   logic [MSHR_DEPTH-1:0][SET_W+TAG_W-1:0] fill_line;
+  logic [MSHR_DEPTH-1:0][MAX_TIDS-1:0]    waiters;
   for (genvar m = 0; m < MSHR_DEPTH; m++) begin : gen_mshr
     assign filling[m]    = (vl1d_wcb_core.mshr_q[m].state != MSHR_FREE) && !vl1d_wcb_core.mshr_q[m].is_uncached;
     assign fill_line[m]  = vl1d_wcb_core.mshr_q[m].line_addr;
+    assign waiters[m]    = vl1d_wcb_core.mshr_q[m].waiter_mask;
+    assign mshr_free[m]  = (vl1d_wcb_core.mshr_q[m].state == MSHR_FREE);
     assign touched[m]    = (snoop_fire && (snoop_line == fill_line[m])) ||
                            ((store_wcb_fire || store_uc_fire) && (req_line == fill_line[m]));
     assign installing[m] = vl1d_install_en && filling[m] && (fill_line[m] == {vl1d_install_tag, vl1d_install_set});
@@ -294,6 +299,9 @@ module vl1d_core_sva #(
   end
   `VL1D_RULE(a_read_not_cached, (rd_req_valid_o && !rd_req_uncached_o) |-> (read_cached == '0), read of a line that is in the cache)
 
+  // Loads always find two MSHRs that prefetches have left free
+  `VL1D_RULE(a_pf_reserve, pf_alloc |-> ($countones(mshr_free) > 2), prefetch took one of the last two free MSHRs)
+
   // ---------------------------------------------------------------------------
   // WCB: while no entry is free, an idle one is offered to the bridge early
   // ---------------------------------------------------------------------------
@@ -311,7 +319,7 @@ module vl1d_core_sva #(
   // ---------------------------------------------------------------------------
   // Counters
   // ---------------------------------------------------------------------------
-  longint unsigned install_q = 0, refused_q = 0, last_beat_q = 0, full_flush_q = 0;
+  longint unsigned install_q = 0, refused_q = 0, last_beat_q = 0, full_flush_q = 0, prefetch_q = 0, unjoined_q = 0;
   always_ff @(posedge clk_i) begin
     if (rst_ni) begin
       if (vl1d_install_en) install_q <= install_q + 1;
@@ -320,11 +328,13 @@ module vl1d_core_sva #(
         else if (touched[rd_rsp_id_i]) last_beat_q <= last_beat_q + 1;
       end
       if (early_only != '0) full_flush_q <= full_flush_q + 1;
+      if (pf_alloc) prefetch_q <= prefetch_q + 1;
+      if (rd_rsp_valid_i && rd_rsp_last_i && filling[rd_rsp_id_i] && (waiters[rd_rsp_id_i] == '0)) unjoined_q <= unjoined_q + 1;
     end
   end
 
-  final $display("[vl1d_sva] core: installs=%0d stale_refills=%0d made_stale_in_last_beat=%0d early_flush_cycles=%0d",
-                 install_q, refused_q, last_beat_q, full_flush_q);
+  final $display("[vl1d_sva] core: installs=%0d stale_refills=%0d made_stale_in_last_beat=%0d early_flush_cycles=%0d prefetches=%0d done_before_first_use=%0d",
+                 install_q, refused_q, last_beat_q, full_flush_q, prefetch_q, unjoined_q);
 
 endmodule
 
@@ -343,6 +353,7 @@ bind vlsu_vl1d_axi_adapter vl1d_adapter_sva #(
 bind vl1d_wcb_core vl1d_core_sva #(
     .MSHR_DEPTH         (MSHR_DEPTH),
     .MSHR_IDX_W         (MSHR_IDX_W),
+    .MAX_TIDS           (MAX_TIDS),
     .WCB_DEPTH          (WCB_DEPTH),
     .WCB_IDLE_FLUSH_CYC (WCB_IDLE_FLUSH_CYC),
     .WCB_FULL_FLUSH_CYC (WCB_FULL_FLUSH_CYC),

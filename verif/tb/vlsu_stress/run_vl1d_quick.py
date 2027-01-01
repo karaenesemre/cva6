@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Quick checks of the private vL1D: coherence C1-C12, replacement P1-P4 (1, 2, 4 and 8 ways), vl1d_wcb_core
-alone, and random traffic at the AXI4 port with a fixed seed. No mutants.
+alone (also with PREFETCH=1: core_pf), and random traffic at the AXI4 port with a fixed seed. No mutants.
 
 The rules in vl1d_sva.sv are bound in every bench. The random traffic is repeated with spoiled read data, write
 data and snoops; each of these runs has to fail, which shows that its checks work.
@@ -44,8 +44,8 @@ def main() -> int:
     def bench(item):
         name, cpp, ways = item
         t0 = time.time()
-        if name == "core":
-            ok, exe, log = mut.build_core_tb(mut.VLSU_SRC_DIR, out / "obj_core", 4, "-O1", [SVA])
+        if name.startswith("core"):
+            ok, exe, log = mut.build_core_tb(mut.VLSU_SRC_DIR, out / f"obj_{name}", 4, "-O1", [SVA], prefetch=name == "core_pf")
         else:
             ok, exe, log = mut.build_coherence_tb(mut.VLSU_SRC_DIR, out / f"obj_{name}", 4, cpp, ways, [SVA, *lockstep], "-O1")
         (out / f"{name}.build.log").write_text(log, encoding="utf-8")
@@ -57,7 +57,7 @@ def main() -> int:
         if not ok:
             return name, False, fail["signature"], time.time() - t0
         # A checker that was not bound says nothing
-        for tag in ["[vl1d_sva]"] + (["[vl1d_lockstep] 0 differences"] if lockstep and name != "core" else []):
+        for tag in ["[vl1d_sva]"] + (["[vl1d_lockstep] 0 differences"] if lockstep and not name.startswith("core") else []):
             if tag not in log:
                 return name, False, f"{tag} did not report", time.time() - t0
         note = ([""] + [ln for ln in log.splitlines() if any(m in ln for m in ("[vl1d_lockstep] 0 differences", "result=PASS", "Result: "))])[-1]
@@ -71,7 +71,7 @@ def main() -> int:
         return name, True, note, time.time() - t0
 
     items = [("coherence", "tb_vlsu_vl1d_coherence.cpp", 4)]
-    items.append(("core", "tb_vl1d_wcb_core.cpp", 4))
+    items += [(name, "tb_vl1d_wcb_core.cpp", 4) for name in ("core", "core_pf")]
     items += [(f"plru_w{w}", "tb_vlsu_vl1d_plru.cpp", w) for w in mut.PLRU_WAYS]
     items.append(("fuzz", "tb_vlsu_vl1d_fuzz.cpp", 4))
     failed = False

@@ -6,6 +6,7 @@
 module tb_vl1d_wcb_core_wrap
   import vlsu_if_pkg::*;
 #(
+    parameter bit           PREFETCH   = 1'b0,
     localparam int unsigned MSHR_DEPTH = 8,
     localparam int unsigned WCB_DEPTH  = 4
 ) (
@@ -101,9 +102,13 @@ module tb_vl1d_wcb_core_wrap
   assign rsp_tid_o   = rsp.tid;
   assign rsp_error_o = rsp.error;
 
+  // The prefetch region ends inside the lines that the bench uses
   vl1d_wcb_core #(
-      .MSHR_DEPTH(MSHR_DEPTH),
-      .WCB_DEPTH (WCB_DEPTH)
+      .MSHR_DEPTH       (MSHR_DEPTH),
+      .WCB_DEPTH        (WCB_DEPTH),
+      .PREFETCH         (PREFETCH),
+      .PF_REGION_BASE   (64'h8000_0000),
+      .PF_REGION_LENGTH (64'd5 * 64'd4096)
   ) i_core (
       .mem_req_valid_i   (req_valid_i),
       .mem_req_ready_o   (req_ready_o),

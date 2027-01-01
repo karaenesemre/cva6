@@ -24,6 +24,7 @@
 //     WCB/tag CAM path. All hazard, tag and MSHR lookups happen at the skid output,
 //     so a waiting request always observes snoops and drains that preceded its lookup.
 //   - Non-stalling Snoop Invalidation Port: 1-cycle invalidation across all ways + refills under way.
+//   - Optional next-line prefetch (PREFETCH=1) on a miss and on the first use of a prefetched line, into the cache.
 
 module vl1d_wcb_core
   import vlsu_if_pkg::*;
@@ -41,6 +42,9 @@ module vl1d_wcb_core
     parameter int unsigned TID_W              = VLSU_TID_W,
     parameter bit          REQ_SKID           = 1'b1, // 1 = 2-entry registered mem_req skid, 0 = combinational
     parameter bit          PREFETCH           = 1'b0, // 1 = next-line prefetch
+    // Ordinary memory, in whole 4 KiB pages: nothing outside is prefetched, because a read there can have side effects
+    parameter logic [63:0] PF_REGION_BASE     = 64'h8000_0000,
+    parameter logic [63:0] PF_REGION_LENGTH   = 64'h4000_0000,
     parameter type         mem_req_t          = vlsu_mem_req_t,
     parameter type         mem_rsp_t          = vlsu_mem_rsp_t,
     // Derived, do not override
@@ -410,21 +414,27 @@ module vl1d_wcb_core
 
   // Snoop address decomposition (sub-line offset bits intentionally ignored for 64 B invalidation)
   logic [LINE_ADDR_W-1:0] snoop_line;
-  logic [SET_W-1:0]       snoop_set;
-  logic [TAG_W-1:0]       snoop_tag;
   assign snoop_line = snp_req_addr_i[ADDR_W-1:BYTE_OFF_W];
-  assign snoop_set  = snp_req_addr_i[BYTE_OFF_W +: SET_W];
-  assign snoop_tag  = snp_req_addr_i[BYTE_OFF_W + SET_W +: TAG_W];
+
+  // Second lookup port of the tags: a snoop, or the waiting prefetch in a cycle without one
+  logic                   pf_req_q;
+  logic [LINE_ADDR_W-1:0] pf_line_q;
+  logic [LINE_ADDR_W-1:0] probe_line;
+  logic [SET_W-1:0]       probe_set;
+  logic [TAG_W-1:0]       probe_tag;
+  assign probe_line = (PREFETCH && !snp_req_valid_i) ? pf_line_q : snoop_line;
+  assign probe_set  = probe_line[SET_W-1:0];
+  assign probe_tag  = probe_line[SET_W +: TAG_W];
 
   /* verilator lint_off UNUSEDSIGNAL */
   logic unused_subline_bits;
   assign unused_subline_bits = &{1'b0, snp_req_addr_i[BYTE_OFF_W-1:0],
-                                 ext_st_addr_i[BYTE_OFF_W-1:0], skid_req.bufferable, pf_allow_i};
+                                 ext_st_addr_i[BYTE_OFF_W-1:0], skid_req.bufferable};
   /* verilator lint_on UNUSEDSIGNAL */
 
   // Per-way 1D distributed tag RAM (2 async read ports, 1 reset-free sync write port)
   logic [TAG_W-1:0] req_way_tag   [VL1D_WAYS];
-  logic [TAG_W-1:0] snoop_way_tag [VL1D_WAYS];
+  logic [TAG_W-1:0] probe_way_tag [VL1D_WAYS];
   for (genvar w = 0; w < VL1D_WAYS; w++) begin : gen_tag_way
     (* ram_style = "distributed" *)
     logic [TAG_W-1:0] tag_ram [0:NUM_SETS-1];
@@ -434,7 +444,7 @@ module vl1d_wcb_core
       end
     end
     assign req_way_tag[w]   = tag_ram[req_set];
-    assign snoop_way_tag[w] = tag_ram[snoop_set];
+    assign probe_way_tag[w] = tag_ram[probe_set];
   end
 
   // vL1D tag lookup for incoming request
@@ -451,16 +461,16 @@ module vl1d_wcb_core
     end
   end
 
-  // vL1D tag lookup for a snoop invalidation
-  logic               snoop_vl1d_hit;
-  logic [WAY_W-1:0]   snoop_vl1d_way;
+  // vL1D tag lookup for a snoop invalidation or a prefetch
+  logic               probe_hit;
+  logic [WAY_W-1:0]   probe_way;
   always_comb begin
-    snoop_vl1d_hit = 1'b0;
-    snoop_vl1d_way = '0;
+    probe_hit = 1'b0;
+    probe_way = '0;
     for (int unsigned w = 0; w < VL1D_WAYS; w++) begin
-      if (valid_q[snoop_set][w] && (snoop_way_tag[w] == snoop_tag)) begin
-        snoop_vl1d_hit = 1'b1;
-        snoop_vl1d_way = WAY_W'(w);
+      if (valid_q[probe_set][w] && (probe_way_tag[w] == probe_tag)) begin
+        probe_hit = 1'b1;
+        probe_way = WAY_W'(w);
       end
     end
   end
@@ -722,6 +732,108 @@ module vl1d_wcb_core
 `endif
 
   // ---------------------------------------------------------------------------
+  // 6B. Next-Line Prefetch
+  //     A miss, or the first use of a prefetched line, asks for the next line of the same 4 KiB page. One request
+  //     waits at a time and a newer one replaces it. It looks up the cache, the MSHRs and the WCB, and then takes
+  //     an MSHR without a waiter; the line goes into the cache like any other refill.
+  // ---------------------------------------------------------------------------
+  logic pf_alloc;  // the waiting request takes an MSHR
+
+  if (PREFETCH) begin : gen_prefetch
+    localparam int unsigned PF_RESERVE  = 2;  // MSHRs that stay free for loads
+    localparam int unsigned PF_STREAMS  = 4;  // access streams that are followed at the same time
+    localparam int unsigned PAGE_LINE_W = 12 - BYTE_OFF_W;
+    localparam int unsigned STREAM_W    = $clog2(PF_STREAMS);
+
+`ifndef SYNTHESIS
+    initial begin
+      a_pf_region_pages : assert ((PF_REGION_BASE[11:0] == '0) && (PF_REGION_LENGTH[11:0] == '0))
+      else $fatal(1, "[vl1d_pf] the prefetch region must consist of whole 4 KiB pages");
+    end
+`endif
+
+    // Stream table: the last prefetched line of each stream, until a load uses it
+    logic [PF_STREAMS-1:0]                  stream_valid_q, stream_match;
+    logic [PF_STREAMS-1:0][LINE_ADDR_W-1:0] stream_line_q;
+    logic [STREAM_W-1:0]                    stream_rr_q, stream_idx;
+    logic                                   load_fire, stream_use;
+    always_comb begin
+      stream_idx = stream_rr_q;
+      for (int i = int'(PF_STREAMS) - 1; i >= 0; i--) begin
+        stream_match[i] = stream_valid_q[i] && (stream_line_q[i] == req_line);
+        if (!stream_valid_q[i]) stream_idx = STREAM_W'(i);
+      end
+    end
+    assign load_fire  = load_hit_fire || load_merge_fire || load_miss_fire;
+    assign stream_use = load_fire && (stream_match != '0);
+
+    // Lookup of the waiting request
+    logic                pf_lookup, pf_in_region, pf_present, pf_in_wcb, pf_drop, pf_trigger;
+    logic [MSHR_IDX_W:0] mshr_free_cnt;
+    logic [63:0]         pf_addr;
+    assign pf_lookup    = pf_req_q && !snp_req_valid_i;
+    assign pf_addr      = 64'({pf_line_q, {BYTE_OFF_W{1'b0}}});
+    assign pf_in_region = (pf_addr >= PF_REGION_BASE) && ((pf_addr - PF_REGION_BASE) < PF_REGION_LENGTH);
+    always_comb begin
+      mshr_free_cnt = '0;
+      pf_present    = probe_hit;
+      for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin
+        if (mshr_q[m].state == MSHR_FREE) mshr_free_cnt = mshr_free_cnt + 1'b1;
+        else if (!mshr_q[m].is_uncached && (mshr_q[m].line_addr == pf_line_q)) pf_present = 1'b1;
+      end
+      // Own stores that are not globally visible yet: memory still has the old line
+      pf_in_wcb = (uc_st_state_q inside {UC_ST_SEND, UC_ST_ISSUED, UC_ST_WAIT_CMPL}) &&
+                  (uc_st_addr_q[ADDR_W-1:BYTE_OFF_W] == pf_line_q);
+      for (int unsigned i = 0; i < WCB_DEPTH; i++) begin
+        if ((wcb_q[i].state inside {WCB_OPEN, WCB_DRAIN, WCB_WAIT_CMPL}) && (wcb_q[i].line_addr == pf_line_q)) pf_in_wcb = 1'b1;
+      end
+    end
+
+    // A store or a snoop that comes after pf_alloc finds the MSHR and sets no_install. A store that is accepted in
+    // the same cycle would not, so the prefetch waits for the next cycle and finds the store in the WCB.
+    assign pf_drop    = pf_lookup && (!pf_in_region || pf_present || pf_in_wcb);
+    assign pf_alloc   = pf_lookup && pf_in_region && !pf_present && !pf_in_wcb && pf_allow_i &&
+                        (mshr_free_cnt > (MSHR_IDX_W+1)'(PF_RESERVE)) && !load_miss_fire && !load_uc_fire &&
+                        !((store_wcb_fire || store_uc_fire) && (req_line == pf_line_q));
+    assign pf_trigger = (load_miss_fire || stream_use) && !(&req_line[PAGE_LINE_W-1:0]);
+
+    always_ff @(posedge clk_i) begin
+      if (!rst_ni) begin
+        pf_req_q       <= 1'b0;
+        stream_valid_q <= '0;
+        stream_rr_q    <= '0;
+      end else begin
+        if (pf_trigger)               pf_req_q <= 1'b1;
+        else if (pf_alloc || pf_drop) pf_req_q <= 1'b0;
+
+        if (stream_use) stream_valid_q <= stream_valid_q & ~stream_match;
+        if (pf_alloc) begin
+          stream_valid_q[stream_idx] <= 1'b1;
+          if (stream_idx == stream_rr_q) stream_rr_q <= stream_rr_q + 1'b1;
+        end
+      end
+    end
+
+    // Reset-free payload
+    always_ff @(posedge clk_i) begin
+      if (pf_trigger) pf_line_q <= {req_line[LINE_ADDR_W-1:PAGE_LINE_W], req_line[PAGE_LINE_W-1:0] + 1'b1};
+      if (pf_alloc)   stream_line_q[stream_idx] <= pf_line_q;
+    end
+  end else begin : gen_no_prefetch
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic unused_pf;
+    assign unused_pf = &{1'b0, pf_allow_i, pf_req_q};
+    /* verilator lint_on UNUSEDSIGNAL */
+    assign pf_req_q  = 1'b0;
+    assign pf_line_q = '0;
+    assign pf_alloc  = 1'b0;
+  end
+
+  // One allocation port for the MSHRs: a load, or a prefetch in a cycle without one
+  logic [ADDR_W-1:0] alloc_addr;
+  assign alloc_addr = pf_alloc ? {pf_line_q, {BYTE_OFF_W{1'b0}}} : req_addr;
+
+  // ---------------------------------------------------------------------------
   // 7. Memory Requests
   // ---------------------------------------------------------------------------
   assign rd_req_valid_o    = rd_active_q;
@@ -926,8 +1038,8 @@ module vl1d_wcb_core
       if ((store_wcb_fire || store_uc_fire) && vl1d_hit) begin
         valid_q[req_set][vl1d_hit_way] <= 1'b0;
       end
-      if (snoop_fire && snoop_vl1d_hit) begin
-        valid_q[snoop_set][snoop_vl1d_way] <= 1'b0;
+      if (snoop_fire && probe_hit) begin
+        valid_q[probe_set][probe_way] <= 1'b0;
       end
       if (vl1d_install_en) begin
         valid_q[vl1d_install_set][vl1d_install_way] <= 1'b1;
@@ -1021,16 +1133,18 @@ module vl1d_wcb_core
         tid_woff_q[req_tid]                         <= req_woff;
         cnt_rd_merge_q                              <= cnt_rd_merge_q + 64'd1;
       end else if (load_miss_fire || load_uc_fire) begin
+        tid_woff_q[req_tid]               <= req_woff;
+        cnt_rd_miss_q                     <= cnt_rd_miss_q + 64'd1;
+      end
+      if (load_miss_fire || load_uc_fire || pf_alloc) begin
         mshr_q[mshr_free_idx].state       <= MSHR_SEND_REQ;
         mshr_q[mshr_free_idx].is_uncached <= load_uc_fire;
         mshr_q[mshr_free_idx].no_install    <= 1'b0;
-        mshr_q[mshr_free_idx].line_addr   <= req_line;
-        mshr_q[mshr_free_idx].exact_addr  <= req_addr;
+        mshr_q[mshr_free_idx].line_addr   <= alloc_addr[ADDR_W-1:BYTE_OFF_W];
+        mshr_q[mshr_free_idx].exact_addr  <= alloc_addr;
         mshr_q[mshr_free_idx].exact_size  <= skid_req.size;
         mshr_q[mshr_free_idx].err_mask    <= '0;
-        mshr_q[mshr_free_idx].waiter_mask <= (MAX_TIDS'(1) << req_tid);
-        tid_woff_q[req_tid]               <= req_woff;
-        cnt_rd_miss_q                     <= cnt_rd_miss_q + 64'd1;
+        mshr_q[mshr_free_idx].waiter_mask <= pf_alloc ? '0 : (MAX_TIDS'(1) << req_tid);
       end
 
       // Trigger immediate WCB drain if a load stalls on a WCB RAW hazard
@@ -1123,7 +1237,7 @@ module vl1d_wcb_core
       // C. Snoop Invalidation (Non-Stalling: refills under way are not installed; vL1D clear in sync-reset block)
       // -----------------------------------------------------------------------
       if (snoop_fire) begin
-        if (snoop_vl1d_hit) begin
+        if (probe_hit) begin
           cnt_snoop_inval_q <= cnt_snoop_inval_q + 64'd1;
         end
         for (int unsigned m = 0; m < MSHR_DEPTH; m++) begin

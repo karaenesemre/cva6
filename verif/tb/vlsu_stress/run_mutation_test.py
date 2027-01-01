@@ -49,7 +49,7 @@ class MutantSpec:
     mutant_id: str
     target_file: str          # relative to core/vlsu/
     target_line_hint: str     # human-readable File:Line summary
-    suite: str                # "stress", "order_sync", "coherence" or "plru"
+    suite: str                # "stress", "order_sync", "coherence", "plru" or "core_pf"
     description: str
     edits: Tuple[EditSpec, ...]
 
@@ -528,8 +528,8 @@ MUTANT_CATALOG: List[MutantSpec] = [
         description="A scalar store to a WCB line is released before the B response of the line",
         edits=(
             EditSpec(
-                old="(wcb_q[i].state inside {WCB_OPEN, WCB_DRAIN, WCB_WAIT_CMPL})",
-                new="(wcb_q[i].state inside {WCB_OPEN, WCB_DRAIN})",
+                old="ext_st_wcb_match[i] = (wcb_q[i].state inside {WCB_OPEN, WCB_DRAIN, WCB_WAIT_CMPL})",
+                new="ext_st_wcb_match[i] = (wcb_q[i].state inside {WCB_OPEN, WCB_DRAIN})",
             ),
         ),
     ),
@@ -543,6 +543,157 @@ MUTANT_CATALOG: List[MutantSpec] = [
             EditSpec(
                 old="          if (load_hit_fire && hit_node[n])      plru_q[req_set][n]          <= hit_dir[n];\n",
                 new="",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M39_pf_wcb_ignored",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:pf_in_wcb",
+        suite="core_pf",
+        description="A line with own stores in the WCB is prefetched: memory still has the old data",
+        edits=(
+            EditSpec(
+                old="(!pf_in_region || pf_present || pf_in_wcb);",
+                new="(!pf_in_region || pf_present);",
+            ),
+            EditSpec(
+                old="!pf_present && !pf_in_wcb && pf_allow_i",
+                new="!pf_present && pf_allow_i",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M40_pf_store_race",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:pf_alloc",
+        suite="core_pf",
+        description="A store to the line is accepted in the cycle in which the prefetch takes its MSHR",
+        edits=(
+            EditSpec(
+                old=" &&\n                        !((store_wcb_fire || store_uc_fire) && (req_line == pf_line_q));",
+                new=";",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M41_pf_page_cross",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:pf_trigger",
+        suite="core_pf",
+        description="The prefetch runs on into the next 4 KiB page",
+        edits=(
+            EditSpec(
+                old="(load_miss_fire || stream_use) && !(&req_line[PAGE_LINE_W-1:0]);",
+                new="(load_miss_fire || stream_use);",
+            ),
+            EditSpec(
+                old="{req_line[LINE_ADDR_W-1:PAGE_LINE_W], req_line[PAGE_LINE_W-1:0] + 1'b1};",
+                new="req_line + 1'b1;",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M42_pf_mshr_leak",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:section 8D",
+        suite="core_pf",
+        description="A refused prefetch keeps its MSHR after the last beat",
+        edits=(
+            EditSpec(
+                old="if (PREFETCH && (mshr_q[rd_rsp_id_i].waiter_mask == '0) &&",
+                new="if (PREFETCH && (mshr_q[rd_rsp_id_i].waiter_mask == '0) && !mshr_q[rd_rsp_id_i].no_install &&",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M43_pf_gate_ignored",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:pf_alloc",
+        suite="core_pf",
+        description="Prefetch while a scalar store that has sent its snoop is still on its way to memory",
+        edits=(
+            EditSpec(
+                old="!pf_in_wcb && pf_allow_i &&",
+                new="!pf_in_wcb &&",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M44_pf_mshr_ignored",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:pf_present",
+        suite="core_pf",
+        description="A line that an MSHR reads already is prefetched as well",
+        edits=(
+            EditSpec(
+                old="        else if (!mshr_q[m].is_uncached && (mshr_q[m].line_addr == pf_line_q)) pf_present = 1'b1;\n",
+                new="",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M45_pf_region_ignored",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:pf_in_region",
+        suite="core_pf",
+        description="Prefetch outside ordinary memory",
+        edits=(
+            EditSpec(
+                old="(pf_addr >= PF_REGION_BASE) && ((pf_addr - PF_REGION_BASE) < PF_REGION_LENGTH);",
+                new="1'b1;",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M46_pf_join_lost",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:section 8D",
+        suite="core_pf",
+        description="A load that joins a prefetch in its last beat is never answered",
+        edits=(
+            EditSpec(
+                old="(mshr_q[rd_rsp_id_i].waiter_mask == '0) &&\n              !(load_merge_fire && (mshr_merge_idx == rd_rsp_id_i))) begin",
+                new="(mshr_q[rd_rsp_id_i].waiter_mask == '0)) begin",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M47_pf_cache_ignored",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:pf_present",
+        suite="core_pf",
+        description="A line that is in the cache already is prefetched again",
+        edits=(
+            EditSpec(
+                old="      pf_present    = probe_hit;\n",
+                new="      pf_present    = 1'b0;\n",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M48_pf_snoop_port",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:probe_line",
+        suite="core_pf",
+        description="A waiting prefetch takes the tag port from a snoop",
+        edits=(
+            EditSpec(
+                old="(PREFETCH && !snp_req_valid_i) ?",
+                new="(PREFETCH && pf_req_q) ?",
+            ),
+        ),
+    ),
+    MutantSpec(
+        mutant_id="M49_pf_no_reserve",
+        target_file="vl1d_wcb_core.sv",
+        target_line_hint="vl1d_wcb_core.sv:pf_alloc",
+        suite="core_pf",
+        description="Prefetches take the last free MSHRs",
+        edits=(
+            EditSpec(
+                old="(mshr_free_cnt > (MSHR_IDX_W+1)'(PF_RESERVE))",
+                new="(mshr_free_cnt != '0)",
             ),
         ),
     ),
@@ -729,15 +880,16 @@ def build_plru_tb(rtl_dir: Path, obj_dir: Path, jobs: int, ways: int = 4) -> Tup
 
 
 def build_core_tb(rtl_dir: Path, obj_dir: Path, jobs: int, opt: str = "-O2",
-                  extra: List[Path] = ()) -> Tuple[bool, Optional[Path], str]:
+                  extra: List[Path] = (), prefetch: bool = False) -> Tuple[bool, Optional[Path], str]:
     """vl1d_wcb_core alone at its own interface."""
     if obj_dir.exists():
         shutil.rmtree(obj_dir)
     top = "tb_vl1d_wcb_core_wrap"
     cmd = (
-        ["verilator", "--cc", "--exe", "--build", "--assert", "-j", str(jobs), "--Mdir", str(obj_dir), "--top-module", top]
+        ["verilator", "--cc", "--exe", "--build", "--assert", "-j", str(jobs), "--Mdir", str(obj_dir), "--top-module", top,
+         f"-GPREFETCH={int(prefetch)}"]
         + VERILATOR_COMMON_FLAGS
-        + ["-CFLAGS", f"{opt} -std=c++17"]
+        + ["-CFLAGS", f"{opt} -std=c++17 -DPREFETCH={int(prefetch)}"]
         + [str(rtl_dir / "vlsu_if_pkg.sv"), str(rtl_dir / "vl1d_wcb_core.sv")]
         + [str(SCRIPT_DIR / f"{top}.sv"), *map(str, extra), str(SCRIPT_DIR / "tb_vl1d_wcb_core.cpp")]
     )
@@ -1038,6 +1190,8 @@ def run_single_mutant(
         c_ok, exe, clog = build_coherence_tb(rtl_dir, mdir / "obj_coherence", jobs)
     elif spec.suite == "plru":
         c_ok, exe, clog = build_plru_tb(rtl_dir, mdir / "obj_plru", jobs)
+    elif spec.suite == "core_pf":
+        c_ok, exe, clog = build_core_tb(rtl_dir, mdir / "obj_core_pf", jobs, "-O1", [SCRIPT_DIR / "vl1d_sva.sv"], prefetch=True)
     else:
         raise ValueError(f"Unknown suite {spec.suite}")
     (mdir / "compile.log").write_text(clog, encoding="utf-8")
@@ -1075,6 +1229,8 @@ def run_single_mutant(
             o_ok, o_fail, o_out = run_order_sync_check(exe, timeout_s)
         elif spec.suite == "plru":
             o_ok, o_fail, o_out = run_coherence_check(exe, timeout_s, "vl1d_plru P1-P4")
+        elif spec.suite == "core_pf":
+            o_ok, o_fail, o_out = run_coherence_check(exe, timeout_s, "vl1d_core with PREFETCH=1")
         else:
             o_ok, o_fail, o_out = run_coherence_check(exe, timeout_s)
         (mdir / f"{spec.suite}.log").write_text(o_out, encoding="utf-8")

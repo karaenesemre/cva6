@@ -11,7 +11,8 @@
 //     second case the bench behaves like vlsu_core and sends no requests until the data is there.
 //
 // Every line read must be one that a load waits for, no line is read twice at a time, and no MSHR may be left at the
-// end. Half of the phases use lines on both sides of a 4 KiB page boundary.
+// end. Half of the phases use lines on both sides of a 4 KiB page boundary. With PREFETCH a line may also be read
+// after a load of the line before it in the same page, but only inside the region set in the wrapper (PF_LINES).
 //
 // Loads and written lines are checked against the history of every word: vl1d_word_history.h.
 // Fixed seeds: the same binary always gives the same run. Argument: seeds=<first>:<last>, default 1:3.
@@ -27,6 +28,10 @@
 
 static constexpr uint64_t BASE = 0x80000000ULL;
 static constexpr unsigned WCB = 4, UC = 4, SETS = 64;
+static constexpr uint64_t PF_BYTES = 5 * 4096;  // prefetch region: this many bytes from BASE, as in the wrapper
+#ifndef PREFETCH
+#define PREFETCH 0
+#endif
 
 using Store = WordHistory::Store;
 struct Tid   { bool busy = false, store = false, uc = false, cmpl = false; uint64_t word = 0, snooped = 0, t = 0; unsigned own = 0; };
@@ -50,13 +55,15 @@ struct Bench : WordHistory {
     bool ext = false, ext_late = false; uint64_t ext_word = 0;
     // External store whose snoop goes first: data on its way to memory, which it reaches in cycle t once the snoop is answered
     struct { bool on = false, answered = false; uint64_t word = 0, data = 0, t = 0; uint8_t be = 0; } late;
-    uint64_t last_ld = BASE;
+    uint64_t last_ld = BASE, lead = 0, recheck = 0;  // lead: load to send before such a store; recheck: word to load after it
+    std::unordered_map<uint64_t, bool> asked;  // lines loaded since the line after them was last prefetched
     bool rd_held = false; uint64_t rd_addr = 0; unsigned rd_id = 0;
     uint64_t credit_t = 0; std::deque<uint64_t> uc_t;  // last cycle with credit, acceptance of the uncached stores
     // Per phase
-    unsigned lines = 8, p_req = 80, p_store = 50, p_uc = 5, p_mem = 70, p_rsp = 90, p_ext = 5, p_snp = 70, p_credit = 90, lat = 10, p_late = 0, first = 0;
+    unsigned lines = 8, p_req = 80, p_store = 50, p_uc = 5, p_mem = 70, p_rsp = 90, p_ext = 5, p_snp = 70, p_credit = 90, lat = 10, p_late = 0, p_seq = 0, first = 0;
+    uint64_t base = BASE;
     // Coverage
-    uint64_t n_ld = 0, n_st = 0, n_ooo = 0, n_mix = 0, n_wr2 = 0, n_snp = 0, n_snp_stall = 0, n_conf = 0, n_ext = 0, n_err = 0, n_uc = 0, n_reuse = 0, n_late = 0, n_page = 0;
+    uint64_t n_ld = 0, n_st = 0, n_ooo = 0, n_mix = 0, n_wr2 = 0, n_snp = 0, n_snp_stall = 0, n_conf = 0, n_ext = 0, n_err = 0, n_uc = 0, n_reuse = 0, n_late = 0, n_page = 0, n_pf = 0, n_outside = 0;
 
     explicit Bench(uint64_t s) : rng(s), seed(s) {}
     ~Bench() { dut->final(); delete dut; }
@@ -69,7 +76,7 @@ struct Bench : WordHistory {
     }
     uint64_t addr() {  // few lines, some of them in the same set
         const uint64_t l = rng() % lines;
-        return BASE + (first + (l & 7) + (l >> 3) * SETS) * 64 + 8 * (rng() % 8);
+        return base + (first + (l & 7) + (l >> 3) * SETS) * 64 + 8 * (rng() % 8);
     }
     void phase() {
         lines = 2 + rng() % 60;   p_req = 20 + rng() % 81; p_store = rng() % 101;     p_uc = rng() % 3 ? rng() % 4 : rng() % 50;
@@ -77,14 +84,27 @@ struct Bench : WordHistory {
         p_rsp = rng() % 3 ? 100 : 20 + rng() % 80;         lat = 1 + rng() % 40;
         first = rng() % 2 ? 60 : 0;  // 60: four lines at the end of a page, four at the start of the next
         p_late = rng() % 4 ? 0 : 80;
+        p_seq = rng() % 2 ? 0 : rng() % 90;
+        base = BASE - (rng() % 4 ? 0 : 4 * 4096);  // now and then also below the prefetch region; many lines also reach past its end
     }
 
-    void new_request() {
+    bool waiting(uint64_t line) {  // a cacheable load of this line is not answered yet
+        for (auto& x : tid) if (x.busy && !x.store && !x.uc && (x.word & ~63ULL) == line) return true;
+        return false;
+    }
+    void new_request(uint64_t forced = 0) {  // forced: cacheable load of this word
         std::vector<int> f;
         for (int t = 0; t < 16; t++) if (!tid[t].busy) f.push_back(t);
         if (f.empty()) return;
-        req = true; rq_store = pct(p_store); rq_uc = pct(p_uc);
+        req = true; rq_store = !forced && pct(p_store); rq_uc = !forced && pct(p_uc);
         rq = Store{addr(), uint8_t(rng() % 3 ? 0xFF : 1 + rng() % 255), rng(), f[rng() % f.size()], false, 0, rq_uc};
+        // Streams: loads of the line after the one loaded last, up to the last page that addr() reaches, and stores to it
+        if (!rq_uc && pct(p_seq) && last_ld + 64 < base + 9 * 4096) rq.word = (last_ld & ~63ULL) + 64 + (rq.word & 56);
+        // Loads that join a line read in its last beats
+        if (!rq_store && !rq_uc && pct(25))
+            for (auto& r : reads) if (!r.uc && r.beats.size() <= 2 && !waiting(r.addr)) { rq.word = r.addr + (rq.word & 56); break; }
+        if (!rq_store && !rq_uc && recheck) { rq.word = recheck; recheck = 0; }
+        if (forced) rq.word = forced;
         rq_addr = rq.word;
         unsigned size = 3;
         if (rq_uc) {
@@ -126,9 +146,16 @@ struct Bench : WordHistory {
 
     void check_line_read(uint64_t line) {
         for (auto& o : reads) if (!o.uc && o.addr == line) fail("line 0x%llx is read twice at the same time", (unsigned long long)line);
-        bool wanted = false;
-        for (auto& x : tid) wanted |= x.busy && !x.store && !x.uc && (x.word & ~63ULL) == line;
-        if (!wanted) fail("read of line 0x%llx that no load waits for", (unsigned long long)line);
+        if (!waiting(line)) {
+            if (!PREFETCH) fail("read of line 0x%llx that no load waits for", (unsigned long long)line);
+            if (line < BASE || line >= BASE + PF_BYTES) fail("prefetch of 0x%llx outside the region", (unsigned long long)line);
+            if ((line & 4095) == 0) fail("prefetch of 0x%llx crosses a 4 KiB page", (unsigned long long)line);
+            if (!asked[line - 64]) fail("prefetch of 0x%llx without a load of the line before it", (unsigned long long)line);
+            asked[line - 64] = waiting(line - 64);
+            n_pf++;
+        } else {
+            n_outside += line < BASE || line >= BASE + PF_BYTES;
+        }
         n_page += (line & 4095) == 4032;
     }
 
@@ -138,13 +165,15 @@ struct Bench : WordHistory {
     }
 
     void step(bool traffic) {
+        if (!req && lead) { new_request(lead); if (req) lead = 0; }
         if (!req && traffic && !late.on && !(ext && ext_late) && pct(p_req)) new_request();
         if (!ext && !late.on && traffic && pct(p_ext)) {
             ext = true; ext_word = addr(); ext_late = pct(p_late);
-            if (ext_late && pct(60)) ext_word = (last_ld & ~63ULL) + 64 + (ext_word & 56);  // the line after the last load
+            if (ext_late && (ext_word & 4095) >= 64) lead = ext_word - 64;
         }
-        // The host also announces stores to lines nobody reads here: they only take the lookup port
-        if (ext_late && (ext || late.on) && !late.answered && snoops.size() < 3 && pct(40)) snoops.push_front({addr() + 0x100000, 0, 0});
+        // Until such a store goes, snoops of lines that nobody reads here keep the lookup port busy. A prefetch that the
+        // load of `lead` asks for can then still be waiting when the snoop of the store is done and its data is not in memory.
+        while (ext && ext_late && snoops.size() < 3) snoops.push_back({addr() + 0x100000, 0, 0});
         dut->req_valid_i    = req;
         dut->rsp_ready_i    = pct(p_rsp);
         dut->rd_req_ready_i = pct(p_mem);
@@ -230,13 +259,16 @@ struct Bench : WordHistory {
             if (rq_store) {
                 accept(rq); n_st++;
                 if (rq_uc) uc_t.push_back(cyc);
-            } else { n_ld++; if (!rq_uc) last_ld = rq.word; }
+            } else {
+                n_ld++;
+                if (!rq_uc) { last_ld = rq.word; asked[rq.word & ~63ULL] = true; }
+            }
             n_uc += rq_uc; req = false;
         }
 
         // ---- External store: held back while a line of the core conflicts ----
         n_conf += ext && dut->ext_st_conflict_o;
-        bool ld_open = req;
+        bool ld_open = req || lead;
         for (auto& t : tid) ld_open |= t.busy && !t.store;
         if (ext && !dut->ext_st_conflict_o && !(ext_late && ld_open)) {  // a scalar store retires after all older loads
             if (answered_store_open(ext_word & ~63ULL)) fail("external store to 0x%llx passes an own store", (unsigned long long)ext_word);
@@ -251,7 +283,7 @@ struct Bench : WordHistory {
         } else if (late.on && !late.answered && snoops.empty() && snp_wait.empty()) {
             late.answered = true; late.t = cyc + rng() % 60;
         } else if (late.on && late.answered && late.t <= cyc) {
-            put(late.word, late.be, late.data); word(late.word).snooped = seq; late.on = late.answered = false;
+            put(late.word, late.be, late.data); word(late.word).snooped = seq; late.on = late.answered = false; recheck = late.word;
         }
 
         // ---- Reads ----
@@ -344,13 +376,14 @@ struct Bench : WordHistory {
         for (auto v : {n_ooo, n_mix, n_wr2, n_snp_stall, n_conf, n_err, n_uc, n_reuse, n_late, n_page, uint64_t(dut->cnt_rd_hit_o), uint64_t(dut->cnt_rd_merge_o),
                        uint64_t(dut->cnt_no_install_o)})
             if (v < 100) fail("the stimulus does not cover everything it should");
+        if (PREFETCH && (n_pf < 100 || n_outside < 100)) fail("too few prefetches or loads outside the region");
         std::printf("vl1d_core seed=%llu cycles=%llu loads=%llu stores=%llu uncached=%llu hits=%llu merges=%llu no_install=%llu beats_out_of_order=%llu "
-                    "writes_overlapping=%llu snoops=%llu snoop_stalls=%llu ext_stores=%llu ext_held=%llu late_data=%llu page_end_reads=%llu errors=%llu\n",
+                    "writes_overlapping=%llu snoops=%llu snoop_stalls=%llu ext_stores=%llu ext_held=%llu late_data=%llu page_end_reads=%llu prefetches=%llu reads_outside_region=%llu errors=%llu\n",
                     (unsigned long long)seed, (unsigned long long)cyc, (unsigned long long)n_ld, (unsigned long long)n_st, (unsigned long long)n_uc,
                     (unsigned long long)dut->cnt_rd_hit_o, (unsigned long long)dut->cnt_rd_merge_o, (unsigned long long)dut->cnt_no_install_o,
                     (unsigned long long)n_ooo, (unsigned long long)n_wr2, (unsigned long long)n_snp, (unsigned long long)n_snp_stall,
                     (unsigned long long)n_ext, (unsigned long long)n_conf, (unsigned long long)n_late,
-                    (unsigned long long)n_page, (unsigned long long)n_err);
+                    (unsigned long long)n_page, (unsigned long long)n_pf, (unsigned long long)n_outside, (unsigned long long)n_err);
     }
 };
 
