@@ -16,7 +16,8 @@ Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içi
 - **vL1D denetimi lockstep'ten bağımsız.** Rastgele trafik her load'u kelimenin geçmişiyle, her AXI4 yazmasını kabul edilen store'larla karşılaştırıyor. `vl1d_sva.sv` AXI4, MSHR, WCB ve skaler store kurallarını denetliyor. Adaptörün zamanlaması bilerek değişince de geçerli kalıyorlar: repo dışındaki erken cevap ve next-line prefetch prototipleri bu denetimlerden geçti, bozuk veri orada da yakalandı.
 - **vL1D'nin next-line prefetch'i varsayılan olarak açık (`PREFETCH = 1`, 1 Ocak 2027).** SoC testleri (14 program ve 10 rastgele seed) `L20`, `L40`, `L80` `serial` ve `L80` `pipelined`'da 96/96 geçti; `L0`'da 14/14. Hiçbirinde DRAM'den farklı cache satırı çıkmadı. Ortalama kazanç %2,2 ile %10,9 arasında, WNS değişmedi (bölüm 6, madde 1). Kurallar ve kısıt aşağıda.
 - **`PREFETCH = 0` desteklenmeye devam ediyor.** Adaptörün çıkışları hızlı testlerin her cycle'ında `2ab40bc95` ile aynı. Lockstep testleri bu yüzden prefetch kapalı koşar.
-- **Sıradaki iş:** kullanıcı kararı bekleniyor (bölüm 6, madde 1).
+- **VLSU'nun VRF'e yazma portu 8'den 2 × 64 bite indi (Faz 5, adım 2).** L0 benchmark'larında en kötü fark +1 çevrim. Ayrıntılar `docs/vlsu_phase5_plan.md`'de; yeni RTL'in sentezi henüz alınmadı.
+- **Sıradaki iş:** Faz 5, adım 3 (64 bitlik VALU), kullanıcı onayı bekliyor. vL1D `a24ac6a7a`'da donduruldu: yalnızca hata düzeltmesi.
 
 ### vL1D modülleri
 
@@ -160,11 +161,11 @@ Süre tahmini için ölçülen değerler (30 Aralık 2026, 16 GB RAM, i7-12700H,
 
 ## 6. Sıradaki adımlar
 
-1. **Prefetch kapandı, sonraki ana adıma karar ver (kullanıcı onayı bekliyor).** Ölçümler `e80dfcb0f` RTL'i ile, varsayılan dışında aynı kod:
+1. **Prefetch kapandı; karar verildi: vL1D donduruldu, Faz 5 sürüyor (`docs/vlsu_phase5_plan.md`).** Ölçümler `e80dfcb0f` RTL'i ile, varsayılan dışında aynı kod:
    - **Benchmark (50 test, `PREFETCH = 1`'in `0`'a göre ortalaması):** L0 -%2,2, L20 -%7,9, L40 -%5,7, L80 `serial` -%3,0, L80 `pipelined` -%10,9. %2'yi aşan tek yavaşlama kabul edilen `short_vl1_m1`: en fazla +%10,7 (L40, 96 cycle).
    - **Sentez:** WNS iki durumda da -1,987 ns. Flip-flop +250. TNS -6.734'ten -6.985 ns'ye kötüleşti; fark MSHR'dan VRF'e giden yanıt yolunda.
    - **SoC testleri:** `L20`-`L80`'de 96/96, 0 DRAM farkı.
-   - Seçenekler: vL1D'yi dondurup gerçek VRF ve datapath'e geçmek, ya da önce `mask_e32_50` iz incelemesi ve early restart.
+   - `mask_e32_50` iz incelemesi ve early restart ertelendi.
 2. **RTL değişince Vivado sentezini yenile.** `verif/synth_vivado_ooc/` son RTL ile senkron ve tek başına yeterli. Prefetch açık gelir, ikinci komut kapalısı; raporlar aynı klasöre yazıldığı için paketi her koşuda yeni bir klasöre kopyala:
    ```powershell
    vivado -mode batch -nojournal -nolog -source synth_ooc.tcl
@@ -193,7 +194,7 @@ git -C core/cache_subsystem/hpdcache apply "$PWD/verif/patches/hpdcache-bufferab
 Hızlı testler (varsayılan doğrulama):
 
 ```bash
-# Stress (backend başına 84/84 beklenir, yaklaşık 1'er dakika)
+# Stress (backend başına 92/92 beklenir, yaklaşık 1'er dakika)
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend vl1d_axi
 python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend direct
 # vL1D seti (yaklaşık 1 dakika). PREFETCH=0 iken adaptörü her cycle'da LOCKSTEP_REF (2ab40bc95) ile karşılaştırır; ref commit'i git geçmişinde olmalı.

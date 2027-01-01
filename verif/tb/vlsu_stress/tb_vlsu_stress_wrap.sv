@@ -316,11 +316,18 @@ module tb_vlsu_stress_wrap
   assign dbg_vtype_vma_o       = i_vlsu_top.i_vpu_portable_top.i_vpu_sequencer.vtype_q.vma;
   assign dbg_vtype_vsew_o      = i_vlsu_top.i_vpu_portable_top.i_vpu_sequencer.vtype_q.vsew;
   assign dbg_vtype_vlmul_o     = i_vlsu_top.i_vpu_portable_top.i_vpu_sequencer.vtype_q.vlmul;
-  assign dbg_vrf_vlsu_wr_en_o  = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_en;
-  for (genvar w = 0; w < 8; w++) begin : gen_dbg_vlsu_wr
-    assign dbg_vrf_vlsu_wr_vreg_o[w*5 +: 5] = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_vreg[w];
-    assign dbg_vrf_vlsu_wr_boff_o[w*6 +: 6] = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_boff[w];
-    assign dbg_vrf_vlsu_wr_be_o[w*8 +: 8]   = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_be[w];
+  // The probe keeps room for 8 ports; the ones that do not exist read as 0
+  always_comb begin
+    dbg_vrf_vlsu_wr_en_o   = '0;
+    dbg_vrf_vlsu_wr_vreg_o = '0;
+    dbg_vrf_vlsu_wr_boff_o = '0;
+    dbg_vrf_vlsu_wr_be_o   = '0;
+    for (int w = 0; w < VLSU_WR_PORTS; w++) begin
+      dbg_vrf_vlsu_wr_en_o[w]          = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_en[w];
+      dbg_vrf_vlsu_wr_vreg_o[w*5 +: 5] = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_vreg[w];
+      dbg_vrf_vlsu_wr_boff_o[w*6 +: 6] = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_boff[w];
+      dbg_vrf_vlsu_wr_be_o[w*8 +: 8]   = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_be[w];
+    end
   end
   assign dbg_vrf_valu_wr_en_o  = i_vlsu_top.i_vpu_portable_top.vrf_valu_wr_en;
   assign dbg_vrf_valu_wr_vreg_o = i_vlsu_top.i_vpu_portable_top.vrf_valu_wr_vreg;

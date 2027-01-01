@@ -1,6 +1,6 @@
 # Faz 5 karar notu: gerçek VRF ve vektör datapath'i
 
-**Tarih:** 1 Ocak 2027. **RTL:** `a24ac6a7a` (vL1D burada donduruldu). **Durum:** dört karar onaylandı, adım 1 ölçümü bitti, RTL değişmedi. Adım 2 ayrı onay bekliyor.
+**Tarih:** 1 Ocak 2027. **Hız tabanı:** `a24ac6a7a` (vL1D burada donduruldu). **Durum:** dört karar onaylandı, adım 1 ve 2 bitti. Adım 3 ayrı onay bekliyor; adım 2'nin sentezi henüz alınmadı.
 **[Ö]** ölçüm, **[T]** RTL okumasına dayanan tahmin. Hız sayıları SoC benchmark'larının L0 loglarından, `PREFETCH = 1`, bütün program.
 
 ## Onaylanan kararlar
@@ -64,11 +64,30 @@ L0 benchmark'larının tamamı (7 uygulama, 43 mikro bölge), `vlsu_core`'un yaz
 - **Banka düzeni doğru.** Uygulamalarda hiç çakışma yok. Banka yalnızca `word mod 4` olsaydı `rgb2gray` ve `transpose`'un çok word'lü yanıtlarının hepsi çakışırdı. `EMUL = 2`'de de bankalar port sayısından önce dolmuyor; tek istisna `EMUL = 4`, iki alanlı segmented load (+1 çevrim) [T].
 - **Birleştirme şart.** `spmv`'de aynı yanıttan iki eleman aynı word'e yazılıyor; aynı bankaya düştükleri için ikinci port yardım etmiyor. Aynı word'ün elemanları tek yazmada birleşince kayıp sıfırlanıyor.
 - **İkinci port olmasaydı** hizasız unit-stride load'larda en kötü durum +%36 olurdu.
-- **Modelin sınırı:** yanıtların geliş anı sabit sayıldı ve CQ girişlerinin daha uzun dolu kalması hesaba katılmadı. `thrash_mix_modeA`'da hiç load yok; fault-only-first load'lar da bu benchmark'larda yer almıyor. Gerçek etkiyi adım 2 gösterecek.
+- **Modelin sınırı:** yanıtların geliş anı sabit sayıldı ve CQ girişlerinin daha uzun dolu kalması hesaba katılmadı. `thrash_mix_modeA`'da hiç load yok; fault-only-first load'lar da bu benchmark'larda yer almıyor. Gerçek etki aşağıda, adım 2 sonucunda.
 
 **Geri basınç kullanılmamalı.** vL1D `mem_rsp_ready = 0`'ı destekliyor, ama HPDCache yolu desteklemiyor: `vlsu_hpdcache_adapter.sv:64` o çevrimdeki yanıtı düşürür, load hiç tamamlanmaz. Bunun yerine TID ile indekslenen 14 × 64 bitlik bir yanıt tamponu konur (~50 LUT [T]). Her load'un yeri istek anında ayrılmış olduğundan tampon taşmaz ve iki arka uç da çalışır. CQ girişi son yazmayla bırakılır.
 
 **`pending_cnt` ne zaman azalmalı:** son yazmanın **seçildiği** çevrimde, yazma bittikten sonra değil. Bugün yanıt `t`'de, `ld_done` `t+1`'de, scoreboard kilidi `t+2`'de açılıyor; `t+1`'de yapılan register'lı yazma buna yetişir ve 0 çevrim ekler [T]. Azaltma bir çevrim geç yapılırsa her load 1 çevrim uzar: en kötü durumda `spmv` +%4,2, `reuse_8K_x8` +%5,5, `short_vl2_m1` +%8,7 [Ö, load sayısından].
+
+### Adım 2 sonucu [Ö]
+
+`vlsu_core` artık 2 × 64 bitlik yazma portu kullanıyor. Eski VRF, VALU, vL1D ve HPDCache değişmedi.
+
+**Hız (L0, 50 satır):** en kötü fark **+1 çevrim**. 48 satır bütün sayaçlarıyla aynı; `rgb2gray` 8.919 -> 8.920, `transpose` 16.319 -> 16.320 (+%0,01). %2 kuralını aşan yok, hizasız unit-stride bölgelerinde de fark sıfır.
+
+**Nasıl çalışıyor:**
+
+- **Seçme, `t`:** yanıtın ilk iki VRF word'ü, istek CQ'ya girerken hesaplanıp saklanıyor. Geç gelen yanıt TID'i yalnızca bir mux'ı sürüyor. Son word'ler seçilince `pending_cnt` azalıyor ve CQ girişi boşalıyor.
+- **Yazma, `t+1`:** veri tampondan okunuyor, aynı word'e giden elemanlar birleşiyor. Veri VRF'te scoreboard kilidi açılırken (`t+2`) hazır.
+- **İkiden çok word gerekirse** yanıt sonraki çevrimlerde sürüyor; o sırada gelen yanıtlar tamponda sırasını bekliyor.
+- İki port aynı çevrimde hiçbir zaman aynı bankaya yazmıyor. Adım 4 buna dayanacak; kural assertion ile denetleniyor.
+
+**Yavaşlayan tek yer, segmented fault-only-first load.** Bir elemanın alanları eskiden tek çevrimde yazılıyordu, şimdi çevrimde iki alan: 8 alanda eleman başına +3 çevrim. Bu erişimi yoğun kullanan yeni stress testi vL1D'de %2,0, HPDCache'te %1,3 uzadı. Benchmark'larda bu erişim yok.
+
+**Doğrulama:** stress iki arka uçta 92/92, order-sync, SoC L0 testleri iki arka uçta 14/14, vL1D satırlarında DRAM farkı 0. Eski stress testleri yeni yolun bazı köşe durumlarına hiç girmiyordu (bölünmüş FOF elemanı, ikiden çok alan, `EMUL = 4`), bu yüzden S22 ve S23 eklendi; ikisi eski RTL'de de geçiyor. Yeni yol için mutant yazılmadı, mevcut 47 mutant da yeniden koşulmadı.
+
+**Açık risk:** üç ve daha çok çevrim süren yanıtlarda sıradaki word'ün seçimi, yazma register'ından `pending_cnt`'e giden uzun bir mantık zinciri. Kritik yol olup olmadığını sentez gösterecek [T]; olursa yalnızca bu nadir duruma bir çevrim eklenerek kesilebilir.
 
 ## Karar 3: zincirleme ve zamanlama kesimleri
 
@@ -106,12 +125,12 @@ Yani yeni VRF tek başına 45,5 MHz'i yükseltmez; A yine gerekir. Kazanç şu: 
 
 ## Uygulama sırası
 
-Her adım ayrı yerel commit. 2. adımdan itibaren `vlsu_core.sv` değişir, yani ayrı onay gerekir.
+Her adım ayrı yerel commit ve ayrı onay.
 
 | Adım | İş | Bitiş ölçütü |
 |---|---|---|
 | **1** | RTL'siz ölçüm: yanıt başına farklı VRF word'ü, banka çakışması, hizasız beat oranı | **Bitti**, sonuç Karar 2'de |
-| **2** | Yanıt tamponu, 2 yazma portu ve aynı word'ü birleştirme, eski VRF ile | Testler iki arka uçta geçer; hız bugünkü tabana göre ölçülür (%2 kuralı) |
+| **2** | Yanıt tamponu, 2 yazma portu ve aynı word'ü birleştirme, eski VRF ile | **Bitti**, en kötü +%0,01; sonuç Karar 2'de |
 | **3** | 64 bitlik VALU ve çarpıcı, eski VRF ve register kilidiyle; bugünkü 10 işlem | Testler geçer; sonuç datapath'in yeni hız tabanı olur, %2 kuralı oradan sürer |
 | **4** | Bankalı LUTRAM VRF, senkron okuma, indeks ve operand kuyrukları | `vlsu_ooc_top` 200T'de sentezlenir: ilk gerçek Fmax |
 | **5** | A kesimi | WNS ≥ 0 (SoC'de bağlı olmayan `vlsu_st_addr_o` hariç), deadlock testleri geçer |

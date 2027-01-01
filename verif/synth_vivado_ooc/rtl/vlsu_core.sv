@@ -23,6 +23,9 @@
 //                      element path keeps strided, indexed, segmented and fault-only-first ops.
 //                - F2: Store beats combine the current and previous 8 B source words (residue
 //                      register) through one byte rotator, so no beat needs two VRF reads.
+//                - W1: Two 64-bit VRF write ports instead of one per waiter. Responses go through a
+//                      TID-indexed buffer, and elements of one response that share a VRF word are
+//                      written together (section 8).
 
 module vlsu_core
   import vpu_pkg::*;
@@ -63,7 +66,7 @@ module vlsu_core
     output logic [VLSU_CMD_ID_W-1:0]        vlsu_st_done_cmd_id_o,
     output logic                            vlsu_busy_o,
 
-    // Shared VRF byte-granular scatter write ports (EARTH fan-out)
+    // Shared VRF write ports: one aligned 64-bit word each, never both in the same bank (see vrf_bank)
     output logic [VLSU_WR_PORTS-1:0]        vrf_wr_en_o,
     output logic [VLSU_WR_PORTS-1:0][4:0]   vrf_wr_vreg_o,
     output logic [VLSU_WR_PORTS-1:0][5:0]   vrf_wr_boff_o,
@@ -101,7 +104,7 @@ module vlsu_core
   localparam int unsigned ST_TID_BASE     = CQ_DEPTH;
   localparam int unsigned ST_SLOT_W       = (ST_MAX_INFLIGHT > 1) ? $clog2(ST_MAX_INFLIGHT) : 1;
   localparam int unsigned ST_CNT_W        = $clog2(ST_MAX_INFLIGHT + 1);
-  localparam int unsigned MAX_WAITERS     = VLSU_WR_PORTS; // 8
+  localparam int unsigned MAX_WAITERS     = 8; // elements (or beats) that can share one response
   localparam int unsigned WORD_W          = ADDR_W - 3;
 
   // ---------------------------------------------------------------------------
@@ -145,8 +148,14 @@ module vlsu_core
   typedef enum logic [1:0] {
     CQ_FREE     = 2'd0,
     CQ_OPEN     = 2'd1,
-    CQ_INFLIGHT = 2'd2
+    CQ_INFLIGHT = 2'd2,
+    CQ_WRITE    = 2'd3   // response arrived, some of its VRF words are not selected yet
   } cq_state_e;
+
+  typedef struct packed {
+    logic [4:0] vreg;
+    logic [2:0] word;
+  } vrf_word_t;
 
   typedef struct packed {
     logic       valid;
@@ -173,6 +182,10 @@ module vlsu_core
     logic [WORD_W-1:0]            word_addr;
     logic [3:0]                   wait_cnt;
     logic [3:0]                   waiter_cnt;
+    vrf_word_t                    word0;         // W1: VRF words of the first write cycle, in different banks
+    vrf_word_t                    word1;
+    logic                         word1_valid;
+    logic                         more_words;    // W1: the waiters may need more than word0 and word1
     cq_waiter_t [MAX_WAITERS-1:0] waiters;
   } cq_entry_t;
 
@@ -207,9 +220,7 @@ module vlsu_core
   } sq_entry_t;
 
   typedef struct packed {
-    logic        valid;
-    logic [4:0]  vreg;
-    logic [5:0]  boff;
+    vrf_word_t   word;
     logic [7:0]  be;
     logic [63:0] data;
   } ff_seg_slot_t;
@@ -252,16 +263,19 @@ module vlsu_core
   logic [1:0] sq_alloc_ptr_q;
   logic [1:0] sq_exec_ptr_q;
 
-  // Fault-only-first split-element hold buffer (non-segmented crossing elements)
+  // Fault-only-first split-element hold buffer (non-segmented crossing elements): the memory word with the
+  // lower piece, which is written together with the upper piece once that one has succeeded
   logic        ff_hold_valid_q;
-  logic [4:0]  ff_hold_vreg_q;
-  logic [5:0]  ff_hold_boff_q;
-  logic [7:0]  ff_hold_be_q;
+  logic [2:0]  ff_hold_mem_boff_q; // the lower piece is bytes mem_boff..7 of the held word
+  logic [7:0]  ff_hold_be_q;       // its lanes in the VRF word that both pieces share
   logic [63:0] ff_hold_data_q;
 
-  // Fault-only-first atomic 1-element multi-field staging buffer (segmented vlseg*ff.v)
-  ff_seg_slot_t ff_seg_buf_q [MAX_WAITERS];
+  // Fault-only-first 1-element multi-field staging buffer (segmented vlseg*ff.v), one VRF word per field.
+  // It is written only when every field of the element has succeeded, two fields per cycle.
+  ff_seg_slot_t ff_seg_buf_q [8];
   logic         ff_seg_commit_q;
+  logic [1:0]   ff_seg_iq_q;
+  logic [1:0]   ff_seg_cnt_q;
 
   // Performance & FF diagnostic counters (simulation / debug)
   logic [63:0] vlsu_elem_req_cnt; // element pieces, or 8 B beats for F1 loads
@@ -309,6 +323,16 @@ module vlsu_core
       EEW_64:  return w64;
       default: return 64'd0;
     endcase
+  endfunction
+
+  // W1: VRF bank of a word. Consecutive words and the same word of consecutive registers (fields with
+  // EMUL <= 1) are in different banks.
+  function automatic logic [1:0] vrf_bank(input vrf_word_t w);
+    return w.vreg[1:0] + w.word[1:0];
+  endfunction
+
+  function automatic logic [7:0] rotl8(input logic [7:0] b, input logic [2:0] n);
+    return 8'({b, b} >> (4'd8 - {1'b0, n}));
   endfunction
 
   function automatic logic [4:0] calc_field_vreg_off(
@@ -544,6 +568,8 @@ module vlsu_core
   logic [3:0]        exp_beat_bytes; // F1: bytes consumed by this beat, active or not
   logic [4:0]        exp_vreg;
   logic [5:0]        exp_vrf_boff;
+  vrf_word_t         exp_vrf_word;   // W1: VRF word of this piece (does not depend on the AGU)
+  logic              exp_vrf_cross;  // W1: a beat that also reaches into the next word of the register
   logic              exp_last_piece;
 
   always_comb begin
@@ -628,6 +654,9 @@ module vlsu_core
       exp_vreg       = ce.vd + {2'b00, ce.expand_cnt[8:6]};
       exp_last_piece = 1'b1;
     end
+    exp_vrf_word.vreg = exp_vreg;
+    exp_vrf_word.word = ce.beat ? ce.expand_cnt[5:3] : tot_boff[5:3];
+    exp_vrf_cross     = ce.beat && (({1'b0, ce.expand_cnt[2:0]} + exp_beat_bytes) > 4'd8);
 
     // Single SQ_DEPTH (4-entry) RAW comparator
     rblk = 1'b0;
@@ -675,13 +704,12 @@ module vlsu_core
   logic [CQ_DEPTH-1:0] cq_merge_cand;
   logic [CQ_DEPTH-1:0] cq_merge_oh;
   logic                cq_merge_any;
+  logic [CQ_DEPTH-1:0] cq_exp_word_hit;
   logic                exp_do_merge;
   logic                exp_do_alloc;
   cq_waiter_t          exp_waiter_pkt;
 
   always_comb begin
-    automatic logic [3:0] max_w = (exp_is_ff && !exp_is_ff_seg && ff_hold_valid_q) ? 4'(MAX_WAITERS - 1) : 4'(MAX_WAITERS);
-
     for (int i = 0; i < CQ_DEPTH; i++) begin
       // Free vector depends ONLY on registered cq_q[i].state (independent of exp_word_addr!)
       cq_free_vec[i] = (cq_q[i].state == CQ_FREE);
@@ -690,7 +718,7 @@ module vlsu_core
       cq_merge_cand[i] = 1'b0;
       if (ENABLE_VLSU_COALESCE && exp_valid && !exp_is_ordered && !exp_is_ff_seg &&
           (cq_q[i].word_addr == exp_word_addr) &&
-          (cq_q[i].waiter_cnt < max_w)) begin
+          (cq_q[i].waiter_cnt < 4'(MAX_WAITERS))) begin
         if (exp_is_ff) begin
           if (cq_q[i].is_ff && !cq_q[i].is_ff_seg &&
               (cq_q[i].ff_iq_idx == exp_iq_idx) && (cq_q[i].state == CQ_OPEN)) begin
@@ -704,6 +732,12 @@ module vlsu_core
           end
         end
       end
+    end
+
+    // W1: is the VRF word of the new piece already one of the two words of the entry?
+    for (int i = 0; i < CQ_DEPTH; i++) begin
+      cq_exp_word_hit[i] = (exp_vrf_word == cq_q[i].word0) ||
+                           (cq_q[i].word1_valid && (exp_vrf_word == cq_q[i].word1));
     end
 
     // Lowest-index 1-hot isolation via single CARRY4 (x & (~x + 1))
@@ -883,7 +917,8 @@ module vlsu_core
       end
 
       for (int c = 0; c < CQ_DEPTH; c++) begin
-        has_older_waiter = (cq_q[c].state != CQ_FREE) && (|(cq_q[c].iq_mask & sc.older_iq_mask));
+        // An entry in CQ_WRITE has its data already, so a store to the same word can go
+        has_older_waiter = (cq_q[c].state inside {CQ_OPEN, CQ_INFLIGHT}) && (|(cq_q[c].iq_mask & sc.older_iq_mask));
         if (has_older_waiter) begin
           if (cq_q[c].word_addr == st_sub_word_addr) begin
             st_war_blocked = 1'b1;
@@ -1005,86 +1040,223 @@ module vlsu_core
   assign load_req_fire  = sel_load_req  && mem_req_ready_i;
 
   // ---------------------------------------------------------------------------
-  // 8. EARTH Load Fan-Out to Shared VRF, 4-Bit Popcount & Completion Selection
+  // 8. W1: Response Buffer, VRF Word Merge, Two Write Ports & 4-Bit Popcount
   // ---------------------------------------------------------------------------
-  logic [IQ_DEPTH-1:0][3:0]    iq_rsp_dec;
-  logic [MAX_WAITERS-1:0][63:0] rsp_shifted_data;
-  logic        ff_split0_hit;
-  logic [4:0]  ff_split0_vreg;
-  logic [5:0]  ff_split0_boff;
-  logic [7:0]  ff_split0_be;
-  logic [63:0] ff_split0_data;
+  // A response is never stalled (mem_rsp_ready_o = 1): its data goes to rsp_buf_q, which has one place per load
+  // TID, so it cannot overflow. The VRF is then written in two steps.
+  //   Select (cycle t, can be the response cycle): picks up to two VRF words of one response, in different banks.
+  //     The first two are precomputed in the CQ entry, so the late response TID only drives a mux. When the last
+  //     words are selected, the entry is freed and pending_cnt drops.
+  //   Write (t+1): merges all waiters of the response that hit these words and drives the ports. Everything here
+  //     starts from registers.
+  // The scoreboard sees vlsu_ld_done_valid_o in t+1 and releases the registers in t+2, when the VRF holds the data,
+  // so a response with up to two words takes no extra cycle.
+  logic                 load_rsp_new;
+  logic [DATA_W-1:0]    rsp_buf_q [CQ_DEPTH];
+  logic [CQ_DEPTH-1:0]  rsp_err_q;
+  logic [TID_W-1:0]     rspq_q [1 << TID_W]; // responses that found the select stage busy, oldest first
+  logic [TID_W-1:0]     rspq_wptr_q, rspq_rptr_q;
+  logic                 rspq_empty, rspq_push, rspq_pop;
 
+  logic                 sel_valid;           // VRF words of a response
+  logic                 sel_last;            // no more words of this response after these
+  logic                 sel_err;
+  logic [TID_W-1:0]     sel_idx;
+  logic                 sel_ff_seg;          // staged fields of a segmented fault-only-first element instead
+  logic                 sel_ff_seg_last;
+  vrf_word_t [1:0]      sel_word;
+  logic [1:0]           sel_word_valid;
+  logic [IQ_DEPTH-1:0][3:0] iq_rsp_dec;
+
+  logic                 wr_valid_q;
+  logic                 wr_more_q;           // the response in the write stage still has words to select
+  logic                 wr_err_q;
+  logic                 wr_ff_seg_q;
+  logic [TID_W-1:0]     wr_idx_q;
+  vrf_word_t [1:0]      wr_word_q;           // for staged fields, word[0].word[1:0] holds the slot pair
+  logic [1:0]           wr_word_valid_q;
+  logic [MAX_WAITERS-1:0][1:0] wr_done_q;    // pieces written in earlier cycles
+
+  // A waiter has one piece, or two if it is a beat that crosses a word boundary ([w][1] is the next word)
+  logic      [1:0][MAX_WAITERS-1:0][1:0] wr_hit;      // per port
+  logic      [MAX_WAITERS-1:0][1:0]      wr_piece;
+  vrf_word_t [MAX_WAITERS-1:0][1:0]      wr_piece_word;
+  logic      [MAX_WAITERS-1:0][1:0][7:0] wr_piece_be; // VRF byte lanes
+  logic      [1:0][7:0]                  wr_be;
+  logic      [1:0][63:0]                 wr_data;
+  logic                                  wr_split0_hit;
+  logic      [2:0]                       wr_split0_mem_boff;
+  logic      [7:0]                       wr_split0_be;
+  vrf_word_t [1:0]                       pick_word;
+  logic      [1:0]                       pick_valid;
+  logic                                  pick_last;
+
+  // Response side
+  assign load_rsp_new = load_rsp_fire && (cq_q[load_rsp_idx].state == CQ_INFLIGHT);
+  assign rspq_empty   = (rspq_wptr_q == rspq_rptr_q);
+  assign rspq_pop     = !wr_more_q && !ff_seg_commit_q && !rspq_empty;
+  assign rspq_push    = load_rsp_new && (wr_more_q || ff_seg_commit_q || !rspq_empty);
+
+  // Select stage
   always_comb begin
-    automatic cq_waiter_t wt    = '0;
+    automatic cq_entry_t  se    = '0;
+    automatic logic       m4    = (iq_q[ff_seg_iq_q].regs_per_field == 4'd4);
     automatic logic [3:0] cnt_i = 4'd0;
-    vrf_wr_en_o      = '0;
-    vrf_wr_vreg_o    = '0;
-    vrf_wr_boff_o    = '0;
-    vrf_wr_be_o      = '0;
-    vrf_wr_data_o    = '0;
-    rsp_shifted_data = '0;
-    iq_rsp_dec       = '0;
-    ff_split0_hit    = 1'b0;
-    ff_split0_vreg   = 5'd0;
-    ff_split0_boff   = 6'd0;
-    ff_split0_be     = 8'd0;
-    ff_split0_data   = 64'd0;
 
-    if (load_rsp_fire && (cq_q[load_rsp_idx].state == CQ_INFLIGHT)) begin
+    sel_idx   = wr_more_q ? wr_idx_q : !rspq_empty ? rspq_q[rspq_rptr_q] : load_rsp_idx;
+    sel_err   = wr_more_q ? wr_err_q : !rspq_empty ? rsp_err_q[rspq_q[rspq_rptr_q]] : mem_rsp_i.error;
+    sel_valid = wr_more_q || (!ff_seg_commit_q && (!rspq_empty || load_rsp_new));
+    se        = cq_q[sel_idx];
+    sel_last  = wr_more_q ? pick_last : !se.more_words;
+
+    // Staged fields: two per cycle, or one with EMUL = 4, whose two fields are in the same bank
+    sel_ff_seg      = ff_seg_commit_q && !wr_more_q;
+    sel_ff_seg_last = m4 ? ff_seg_cnt_q[0] : ({ff_seg_cnt_q, 1'b1} >= iq_q[ff_seg_iq_q].nf);
+
+    if (sel_ff_seg) begin
+      sel_word          = '0;
+      sel_word[0].word  = m4 ? 3'd0 : {1'b0, ff_seg_cnt_q};
+      sel_word_valid[0] = !m4 || !ff_seg_cnt_q[0];
+      sel_word_valid[1] = m4 ? ff_seg_cnt_q[0] : ({ff_seg_cnt_q, 1'b1} <= iq_q[ff_seg_iq_q].nf);
+    end else if (wr_more_q) begin
+      sel_word       = pick_word;
+      sel_word_valid = pick_valid;
+    end else begin
+      sel_word       = {se.word1, se.word0};
+      sel_word_valid = {se.word1_valid, 1'b1};
+    end
+
+    // D3: 4-bit popcount per IQ (replaces 8-stage 10-bit adder cascade)
+    iq_rsp_dec = '0;
+    for (int i = 0; i < IQ_DEPTH; i++) begin
+      cnt_i = 4'd0;
       for (int w = 0; w < MAX_WAITERS; w++) begin
-        wt = cq_q[load_rsp_idx].waiters[w];
-        rsp_shifted_data[w] = mem_rsp_i.rdata[DATA_W-1:0] >> ({3'd0, wt.mem_boff} * 6'd8);
-        if (wt.valid) begin
-          // Segmented FF stages into ff_seg_buf_q and commits atomically on element completion
-          if (!cq_q[load_rsp_idx].is_ff_seg && !iq_q[wt.iq_idx].killed && !mem_rsp_i.error) begin
-            if (wt.is_ff_split0) begin
-              // Hold lower piece of an unaligned non-seg FF element until its upper piece succeeds
-              ff_split0_hit  = 1'b1;
-              ff_split0_vreg = wt.vreg;
-              ff_split0_boff = wt.vrf_boff;
-              ff_split0_be   = wt.be;
-              ff_split0_data = rsp_shifted_data[w];
-            end else begin
-              vrf_wr_en_o[w]   = 1'b1;
-              vrf_wr_vreg_o[w] = wt.vreg;
-              vrf_wr_boff_o[w] = wt.vrf_boff;
-              vrf_wr_be_o[w]   = wt.be;
-              vrf_wr_data_o[w] = rsp_shifted_data[w];
-            end
-          end
+        if (se.waiters[w].valid && (se.waiters[w].iq_idx == 2'(i))) begin
+          cnt_i = cnt_i + 4'd1;
         end
       end
+      if (sel_valid && sel_last) iq_rsp_dec[i] = cnt_i;
+    end
+  end
 
-      // D3: 4-bit popcount per IQ (replaces 8-stage 10-bit adder cascade)
-      for (int i = 0; i < IQ_DEPTH; i++) begin
-        cnt_i = 4'd0;
-        for (int w = 0; w < MAX_WAITERS; w++) begin
-          if (cq_q[load_rsp_idx].waiters[w].valid && (cq_q[load_rsp_idx].waiters[w].iq_idx == 2'(i))) begin
-            cnt_i = cnt_i + 4'd1;
-          end
+  // Write stage: waiter pieces of the response, their match with the selected words, and the merged data
+  always_comb begin
+    automatic cq_entry_t   we      = cq_q[wr_idx_q];
+    automatic logic        hold    = we.is_ff && !we.is_ff_seg && ff_hold_valid_q;
+    automatic logic [63:0] mem     = rsp_buf_q[wr_idx_q];
+    automatic logic [2:0]  rot     = 3'd0;
+    automatic logic [7:0]  lanes   = 8'd0;
+    automatic logic [7:0]  lo_mask = 8'd0;
+    automatic logic [7:0]  be_p    = 8'd0;
+    automatic logic [1:0][7:0][2:0] src = '0;
+
+    // The lower piece of a split element and the bytes that this response writes never share a memory lane:
+    // elements are contiguous, so bytes mem_boff..7 belong to the next split element, if to any
+    for (int m = 0; m < 8; m++) begin
+      if (hold && (3'(m) >= ff_hold_mem_boff_q)) mem[m*8 +: 8] = ff_hold_data_q[m*8 +: 8];
+    end
+
+    wr_hit             = '0;
+    wr_piece           = '0;
+    wr_piece_word      = '0;
+    wr_piece_be        = '0;
+    wr_be              = '0;
+    wr_data            = '0;
+    wr_split0_hit      = 1'b0;
+    wr_split0_mem_boff = 3'd0;
+    wr_split0_be       = 8'd0;
+
+    for (int w = 0; w < MAX_WAITERS; w++) begin
+      lanes   = rotl8(we.waiters[w].be, we.waiters[w].vrf_boff[2:0]);
+      lo_mask = 8'hFF << we.waiters[w].vrf_boff[2:0];
+      rot     = we.waiters[w].vrf_boff[2:0] - we.waiters[w].mem_boff; // VRF lane minus memory lane
+
+      wr_piece_word[w][0].vreg = we.waiters[w].vreg;
+      wr_piece_word[w][0].word = we.waiters[w].vrf_boff[5:3];
+      wr_piece_word[w][1].vreg = we.waiters[w].vreg;
+      wr_piece_word[w][1].word = we.waiters[w].vrf_boff[5:3] + 3'd1;
+      wr_piece_be[w][0]        = lanes & lo_mask;
+      wr_piece_be[w][1]        = lanes & ~lo_mask;
+      if (hold && (we.waiters[w].ff_bshift != 3'd0)) begin
+        wr_piece_be[w][0] = wr_piece_be[w][0] | ff_hold_be_q; // upper piece: same VRF word, same rotation
+      end
+      wr_piece[w][0] = we.waiters[w].valid && !we.waiters[w].is_ff_split0;
+      wr_piece[w][1] = wr_piece[w][0] && (|wr_piece_be[w][1]);
+
+      if (we.waiters[w].valid && we.waiters[w].is_ff_split0) begin
+        wr_split0_hit      = 1'b1;
+        wr_split0_mem_boff = we.waiters[w].mem_boff;
+        wr_split0_be       = lanes;
+      end
+
+      for (int p = 0; p < 2; p++) begin
+        be_p = 8'd0;
+        for (int h = 0; h < 2; h++) begin
+          wr_hit[p][w][h] = wr_word_valid_q[p] && wr_piece[w][h] && (wr_piece_word[w][h] == wr_word_q[p]);
+          if (wr_hit[p][w][h]) be_p = be_p | wr_piece_be[w][h];
         end
-        iq_rsp_dec[i] = cnt_i;
+        wr_be[p] = wr_be[p] | be_p;
+        for (int b = 0; b < 8; b++) begin
+          if (be_p[b]) src[p][b] = src[p][b] | (3'(b) - rot); // one waiter per byte lane (a_wr_lane_once)
+        end
       end
+    end
 
-      // Commit previously held non-seg FF split0 piece once its upper piece succeeds on port MAX_WAITERS-1
-      if (cq_q[load_rsp_idx].is_ff && !cq_q[load_rsp_idx].is_ff_seg && ff_hold_valid_q &&
-          !iq_q[cq_q[load_rsp_idx].ff_iq_idx].killed && !mem_rsp_i.error) begin
-        vrf_wr_en_o[MAX_WAITERS-1]   = 1'b1;
-        vrf_wr_vreg_o[MAX_WAITERS-1] = ff_hold_vreg_q;
-        vrf_wr_boff_o[MAX_WAITERS-1] = ff_hold_boff_q;
-        vrf_wr_be_o[MAX_WAITERS-1]   = ff_hold_be_q;
-        vrf_wr_data_o[MAX_WAITERS-1] = ff_hold_data_q;
+    for (int p = 0; p < 2; p++) begin
+      for (int b = 0; b < 8; b++) wr_data[p][b*8 +: 8] = mem[{src[p][b], 3'b000} +: 8];
+    end
+
+    // VRF ports: merged response words, or staged fields of a segmented fault-only-first element
+    vrf_wr_en_o   = '0;
+    vrf_wr_vreg_o = '0;
+    vrf_wr_boff_o = '0;
+    vrf_wr_be_o   = '0;
+    vrf_wr_data_o = '0;
+    for (int p = 0; p < 2; p++) begin
+      if (wr_ff_seg_q) begin
+        vrf_wr_en_o[p]   = wr_word_valid_q[p];
+        vrf_wr_vreg_o[p] = ff_seg_buf_q[{wr_word_q[0].word[1:0], 1'(p)}].word.vreg;
+        vrf_wr_boff_o[p] = {ff_seg_buf_q[{wr_word_q[0].word[1:0], 1'(p)}].word.word, 3'b000};
+        vrf_wr_be_o[p]   = ff_seg_buf_q[{wr_word_q[0].word[1:0], 1'(p)}].be;
+        vrf_wr_data_o[p] = ff_seg_buf_q[{wr_word_q[0].word[1:0], 1'(p)}].data;
+      end else begin
+        vrf_wr_en_o[p]   = wr_valid_q && !wr_err_q && !we.is_ff_seg && (|wr_be[p]);
+        vrf_wr_vreg_o[p] = wr_word_q[p].vreg;
+        vrf_wr_boff_o[p] = {wr_word_q[p].word, 3'b000};
+        vrf_wr_be_o[p]   = wr_be[p];
+        vrf_wr_data_o[p] = wr_data[p];
       end
-    end else if (ff_seg_commit_q) begin
-      // Atomic 1-cycle multi-field VRF commit for completed vlseg*ff.v element
-      for (int f = 0; f < MAX_WAITERS; f++) begin
-        if (ff_seg_buf_q[f].valid) begin
-          vrf_wr_en_o[f]   = 1'b1;
-          vrf_wr_vreg_o[f] = ff_seg_buf_q[f].vreg;
-          vrf_wr_boff_o[f] = ff_seg_buf_q[f].boff;
-          vrf_wr_be_o[f]   = ff_seg_buf_q[f].be;
-          vrf_wr_data_o[f] = ff_seg_buf_q[f].data;
+    end
+  end
+
+  // Words for the next cycle of a response that needs more than two: the first piece that is left, and the
+  // first one in another bank
+  always_comb begin
+    automatic logic [MAX_WAITERS-1:0][1:0] left = wr_piece & ~wr_done_q & ~wr_hit[0] & ~wr_hit[1];
+    pick_word  = '0;
+    pick_valid = 2'b00;
+    for (int w = MAX_WAITERS-1; w >= 0; w--) begin
+      for (int h = 1; h >= 0; h--) begin
+        if (left[w][h]) begin
+          pick_word[0]  = wr_piece_word[w][h];
+          pick_valid[0] = 1'b1;
+        end
+      end
+    end
+    for (int w = MAX_WAITERS-1; w >= 0; w--) begin
+      for (int h = 1; h >= 0; h--) begin
+        if (left[w][h] && (vrf_bank(wr_piece_word[w][h]) != vrf_bank(pick_word[0]))) begin
+          pick_word[1]  = wr_piece_word[w][h];
+          pick_valid[1] = 1'b1;
+        end
+      end
+    end
+    pick_last = 1'b1;
+    for (int w = 0; w < MAX_WAITERS; w++) begin
+      for (int h = 0; h < 2; h++) begin
+        if (left[w][h] && (wr_piece_word[w][h] != pick_word[0]) &&
+            !(pick_valid[1] && (wr_piece_word[w][h] == pick_word[1]))) begin
+          pick_last = 1'b0;
         end
       end
     end
@@ -1133,12 +1305,21 @@ module vlsu_core
       sq_exec_ptr_q      <= 2'd0;
       st_res_valid_q     <= 1'b0;
       ff_hold_valid_q    <= 1'b0;
-      ff_hold_vreg_q     <= 5'd0;
-      ff_hold_boff_q     <= 6'd0;
+      ff_hold_mem_boff_q <= 3'd0;
       ff_hold_be_q       <= 8'd0;
-      ff_hold_data_q     <= 64'd0;
       ff_seg_commit_q    <= 1'b0;
-      for (int f = 0; f < MAX_WAITERS; f++) ff_seg_buf_q[f] <= '0;
+      ff_seg_iq_q        <= 2'd0;
+      ff_seg_cnt_q       <= 2'd0;
+      rspq_wptr_q        <= '0;
+      rspq_rptr_q        <= '0;
+      wr_valid_q         <= 1'b0;
+      wr_more_q          <= 1'b0;
+      wr_ff_seg_q        <= 1'b0;
+      wr_err_q           <= 1'b0;
+      wr_idx_q           <= '0;
+      wr_word_q          <= '0;
+      wr_word_valid_q    <= 2'b00;
+      wr_done_q          <= '0;
       vlsu_elem_req_cnt  <= 64'd0;
       vlsu_l1d_req_cnt   <= 64'd0;
       vlsu_coalesced_cnt <= 64'd0;
@@ -1150,12 +1331,32 @@ module vlsu_core
       for (int i = 0; i < SQ_DEPTH; i++) sq_q[i] <= '0;
       for (int t = 0; t < ST_MAX_INFLIGHT; t++) st_inflight_q[t] <= '0;
     end else begin
-      // 0) Clear segmented FF staging buffer after its atomic 1-cycle VRF commit
-      if (ff_seg_commit_q && !(load_rsp_fire && (cq_q[load_rsp_idx].state == CQ_INFLIGHT))) begin
-        ff_seg_commit_q <= 1'b0;
-        for (int f = 0; f < MAX_WAITERS; f++) begin
-          ff_seg_buf_q[f].valid <= 1'b0;
-        end
+      // 0) W1: response queue, select -> write stage register, fault-only-first staging
+      if (rspq_push) rspq_wptr_q <= rspq_wptr_q + TID_W'(1);
+      if (rspq_pop)  rspq_rptr_q <= rspq_rptr_q + TID_W'(1);
+
+      wr_valid_q  <= sel_valid;
+      wr_more_q   <= sel_valid && !sel_last;
+      wr_ff_seg_q <= sel_ff_seg;
+      if (sel_valid) begin
+        wr_idx_q <= sel_idx;
+        wr_err_q <= sel_err;
+      end
+      wr_word_q       <= sel_word;
+      wr_word_valid_q <= sel_word_valid;
+      wr_done_q       <= wr_more_q ? (wr_done_q | (wr_hit[0] | wr_hit[1])) : '0;
+
+      if (sel_ff_seg) begin
+        ff_seg_cnt_q <= ff_seg_cnt_q + 2'd1;
+        if (sel_ff_seg_last) ff_seg_commit_q <= 1'b0;
+      end
+
+      // A split element waits here for its upper piece. The entry with the upper piece takes the hold over
+      // in its (last) write cycle and can leave the lower piece of the next split element behind.
+      if (wr_valid_q && !wr_more_q && !wr_err_q && cq_q[wr_idx_q].is_ff && !cq_q[wr_idx_q].is_ff_seg) begin
+        ff_hold_valid_q    <= wr_split0_hit;
+        ff_hold_mem_boff_q <= wr_split0_mem_boff;
+        ff_hold_be_q       <= wr_split0_be;
       end
 
       // 1) Age wait_cnt for OPEN CQ entries
@@ -1217,9 +1418,6 @@ module vlsu_core
             if (iq_q[i].is_ff) begin
               ff_hold_valid_q <= 1'b0;
               ff_seg_commit_q <= 1'b0;
-              for (int f = 0; f < MAX_WAITERS; f++) begin
-                ff_seg_buf_q[f].valid <= 1'b0;
-              end
             end
             for (int s = 0; s < SQ_DEPTH; s++) begin
               sq_q[s].older_iq_mask[i] <= 1'b0;
@@ -1236,78 +1434,44 @@ module vlsu_core
         end
       end
 
-      // 4) Load response frees CQ entry & handles Fault-Only-First (vle*ff / vlseg*ff)
-      if (load_rsp_fire && (cq_q[load_rsp_idx].state == CQ_INFLIGHT)) begin
-        cq_q[load_rsp_idx].state      <= CQ_FREE;
-        cq_q[load_rsp_idx].is_ordered <= 1'b0;
-        cq_q[load_rsp_idx].is_ff      <= 1'b0;
-        cq_q[load_rsp_idx].is_ff_seg  <= 1'b0;
-        cq_q[load_rsp_idx].iq_mask    <= '0;
-        cq_q[load_rsp_idx].waiter_cnt <= 4'd0;
-        cq_q[load_rsp_idx].wait_cnt   <= 4'd0;
-        for (int w = 0; w < MAX_WAITERS; w++) begin
-          cq_q[load_rsp_idx].waiters[w].valid <= 1'b0;
-        end
+      // 4) The CQ entry of a response is free as soon as its last VRF words are selected. The write stage still
+      //    reads the waiters in the next cycle, which is before a new allocation can change them.
+      if (load_rsp_new) begin
+        cq_q[load_rsp_idx].state <= CQ_WRITE;
+      end
+      if (sel_valid && sel_last) begin
+        cq_q[sel_idx].state      <= CQ_FREE;
+        cq_q[sel_idx].is_ordered <= 1'b0;
+        cq_q[sel_idx].iq_mask    <= '0;
+        cq_q[sel_idx].waiter_cnt <= 4'd0;
+        cq_q[sel_idx].wait_cnt   <= 4'd0;
 
-        if (cq_q[load_rsp_idx].is_ff) begin
-          automatic logic [1:0] fiq = cq_q[load_rsp_idx].ff_iq_idx;
-          if (mem_rsp_i.error) begin
+        // Fault-Only-First (vle*ff / vlseg*ff)
+        if (cq_q[sel_idx].is_ff) begin
+          automatic logic [1:0] fiq = cq_q[sel_idx].ff_iq_idx;
+          if (sel_err) begin
             // Halt remaining expansion on fault; discard partial element state; truncate vl if elem > 0
             ff_hold_valid_q <= 1'b0;
-            ff_seg_commit_q <= 1'b0;
-            for (int f = 0; f < MAX_WAITERS; f++) begin
-              ff_seg_buf_q[f].valid <= 1'b0;
-            end
             if (iq_q[fiq].valid && !iq_q[fiq].killed) begin
               iq_q[fiq].expand_cnt <= iq_q[fiq].vl;
               iq_q[fiq].has_more   <= 1'b0;
               iq_q[fiq].field_cnt  <= 3'd0;
               iq_q[fiq].sub_phase  <= 1'b0;
-              if (cq_q[load_rsp_idx].ff_first_elem == 10'd0) begin
+              if (cq_q[sel_idx].ff_first_elem == 10'd0) begin
                 iq_q[fiq].ff_exc <= 1'b1;
                 vlsu_ff_exc_cnt  <= vlsu_ff_exc_cnt + 64'd1;
               end else begin
                 iq_q[fiq].ff_trunc  <= 1'b1;
-                iq_q[fiq].ff_new_vl <= cq_q[load_rsp_idx].ff_first_elem;
+                iq_q[fiq].ff_new_vl <= cq_q[sel_idx].ff_first_elem;
                 vlsu_ff_trunc_cnt   <= vlsu_ff_trunc_cnt + 64'd1;
               end
             end
-          end else if (cq_q[load_rsp_idx].is_ff_seg) begin
-            // D1: Single-waiter update (is_ff_seg bypasses CQ merge -> only waiters[0] is valid)
-            automatic cq_waiter_t wt0 = cq_q[load_rsp_idx].waiters[0];
-            if (iq_q[fiq].valid && !iq_q[fiq].killed && wt0.valid) begin
-              automatic logic [2:0]  fslot   = wt0.ff_field;
-              automatic logic [63:0] sd0     = rsp_shifted_data[0];
-              automatic logic [7:0]  bm0     = wt0.be;
-              automatic logic [7:0]  bm_sh   = bm0 << wt0.ff_bshift;
-              automatic logic [63:0] sd_sh   = sd0 << ({3'd0, wt0.ff_bshift} * 6'd8);
-              if (wt0.ff_bshift == 3'd0) begin
-                ff_seg_buf_q[fslot].valid <= 1'b1;
-                ff_seg_buf_q[fslot].vreg  <= wt0.vreg;
-                ff_seg_buf_q[fslot].boff  <= wt0.vrf_boff;
-                ff_seg_buf_q[fslot].be    <= bm0;
-                ff_seg_buf_q[fslot].data  <= sd0;
-              end else begin
-                ff_seg_buf_q[fslot].valid <= 1'b1;
-                ff_seg_buf_q[fslot].be    <= ff_seg_buf_q[fslot].be | bm_sh;
-                for (int b = 0; b < 8; b++) begin
-                  if (bm_sh[b]) begin
-                    ff_seg_buf_q[fslot].data[b*8 +: 8] <= sd_sh[b*8 +: 8];
-                  end
-                end
-              end
-              if (wt0.is_ff_elem_last) begin
-                ff_seg_commit_q <= 1'b1;
-              end
-            end
-          end else if (ff_split0_hit) begin
-            ff_hold_valid_q <= 1'b1;
-            ff_hold_vreg_q  <= ff_split0_vreg;
-            ff_hold_boff_q  <= ff_split0_boff;
-            ff_hold_be_q    <= ff_split0_be;
-            ff_hold_data_q  <= ff_split0_data;
-          end else if (ff_hold_valid_q) begin
-            ff_hold_valid_q <= 1'b0;
+          end else if (cq_q[sel_idx].is_ff_seg && cq_q[sel_idx].waiters[0].is_ff_elem_last &&
+                       iq_q[fiq].valid && !iq_q[fiq].killed) begin
+            // Every field of the element has succeeded: write the staged words
+            ff_seg_commit_q <= 1'b1;
+            ff_seg_iq_q     <= fiq;
+            ff_seg_cnt_q    <= 2'd0;
           end
         end
       end
@@ -1324,6 +1488,17 @@ module vlsu_core
           cq_q[c].waiters[cq_q[c].waiter_cnt[2:0]] <= exp_waiter_pkt;
           cq_q[c].iq_mask[exp_iq_idx]              <= 1'b1;
           cq_q[c].waiter_cnt                       <= cq_q[c].waiter_cnt + 4'd1;
+          // W1: a beat that crosses a word boundary merges only with waiters of another load
+          if (exp_vrf_cross) begin
+            cq_q[c].more_words <= 1'b1;
+          end else if (!cq_exp_word_hit[c]) begin
+            if (!cq_q[c].word1_valid && (vrf_bank(exp_vrf_word) != vrf_bank(cq_q[c].word0))) begin
+              cq_q[c].word1       <= exp_vrf_word;
+              cq_q[c].word1_valid <= 1'b1;
+            end else begin
+              cq_q[c].more_words <= 1'b1;
+            end
+          end
         end else if (exp_do_alloc && cq_alloc_oh[c]) begin
           cq_q[c].state         <= CQ_OPEN;
           cq_q[c].no_wait       <= exp_no_wait;
@@ -1336,6 +1511,11 @@ module vlsu_core
           cq_q[c].word_addr     <= exp_word_addr;
           cq_q[c].wait_cnt      <= 4'd0;
           cq_q[c].waiter_cnt    <= 4'd1;
+          cq_q[c].word0         <= exp_vrf_word;
+          cq_q[c].word1.vreg    <= exp_vrf_word.vreg;
+          cq_q[c].word1.word    <= exp_vrf_word.word + 3'd1;
+          cq_q[c].word1_valid   <= exp_vrf_cross;
+          cq_q[c].more_words    <= 1'b0;
           cq_q[c].waiters[0]    <= exp_waiter_pkt;
           for (int w = 1; w < MAX_WAITERS; w++) begin
             cq_q[c].waiters[w].valid <= 1'b0;
@@ -1511,6 +1691,26 @@ module vlsu_core
     end
   end
 
+  // W1: reset-free payload: response buffer and its queue, fault-only-first hold and staging data
+  always_ff @(posedge clk_i) begin
+    if (load_rsp_fire) begin
+      rsp_buf_q[load_rsp_idx] <= mem_rsp_i.rdata[DATA_W-1:0];
+      rsp_err_q[load_rsp_idx] <= mem_rsp_i.error;
+    end
+    if (rspq_push) rspq_q[rspq_wptr_q] <= load_rsp_idx;
+    if (wr_valid_q && !wr_more_q && wr_split0_hit) ff_hold_data_q <= rsp_buf_q[wr_idx_q];
+    // A field of a segmented fault-only-first element: one waiter, so its word is on port 0
+    if (wr_valid_q && !wr_err_q && cq_q[wr_idx_q].is_ff && cq_q[wr_idx_q].is_ff_seg) begin
+      automatic logic [2:0] fslot = cq_q[wr_idx_q].waiters[0].ff_field;
+      ff_seg_buf_q[fslot].word <= wr_word_q[0];
+      ff_seg_buf_q[fslot].be   <= (cq_q[wr_idx_q].waiters[0].ff_bshift == 3'd0) ? wr_be[0]
+                                                                                 : (ff_seg_buf_q[fslot].be | wr_be[0]);
+      for (int b = 0; b < 8; b++) begin
+        if (wr_be[0][b]) ff_seg_buf_q[fslot].data[b*8 +: 8] <= wr_data[0][b*8 +: 8];
+      end
+    end
+  end
+
   // F2: reset-free residue payload
   always_ff @(posedge clk_i) begin
     if (st_advance) st_res_q <= st_src_data;
@@ -1519,7 +1719,54 @@ module vlsu_core
 `ifndef SYNTHESIS
   initial begin
     if (ST_TIDS < 2 || ST_TIDS > 4) $fatal(1, "[vlsu_core] ST_TIDS must be 2, 3 or 4");
+    if (VLSU_WR_PORTS != 2) $fatal(1, "[vlsu_core] the write stage is built for VLSU_WR_PORTS = 2");
   end
+
+  // W1: the two write ports never address the same bank, so a banked VRF can take both
+  a_wr_banks : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      (&vrf_wr_en_o) |-> ((vrf_wr_vreg_o[0][1:0] + vrf_wr_boff_o[0][4:3]) != (vrf_wr_vreg_o[1][1:0] + vrf_wr_boff_o[1][4:3])))
+  else $error("[vlsu_core] both VRF write ports in one bank");
+
+  // W1: every byte lane of a merged word comes from one waiter, and a finished response leaves no piece behind
+  logic wr_lane_twice, wr_piece_lost;
+  always_comb begin
+    automatic logic [1:0][7:0] seen = '0;
+    wr_lane_twice = 1'b0;
+    for (int p = 0; p < 2; p++) begin
+      for (int w = 0; w < MAX_WAITERS; w++) begin
+        for (int h = 0; h < 2; h++) begin
+          if (wr_hit[p][w][h]) begin
+            if (|(seen[p] & wr_piece_be[w][h])) wr_lane_twice = 1'b1;
+            seen[p] = seen[p] | wr_piece_be[w][h];
+          end
+        end
+      end
+    end
+    wr_piece_lost = |(wr_piece & ~wr_done_q & ~wr_hit[0] & ~wr_hit[1]);
+  end
+  a_wr_lane_once : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      (wr_valid_q && !wr_err_q) |-> !wr_lane_twice)
+  else $error("[vlsu_core] two waiters write the same VRF byte");
+  a_wr_complete : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      (wr_valid_q && !wr_more_q) |-> !wr_piece_lost)
+  else $error("[vlsu_core] CQ entry freed with VRF words left to write");
+
+  // W1: a load reports completion only when no response of it is outstanding or still has words to select
+  logic ld_done_early;
+  always_comb begin
+    ld_done_early = 1'b0;
+    for (int c = 0; c < CQ_DEPTH; c++) begin
+      if ((cq_q[c].state != CQ_FREE) && cq_q[c].iq_mask[ld_done_iq_idx]) ld_done_early = 1'b1;
+    end
+  end
+  a_ld_done_after_select : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      ld_done_sel |-> !ld_done_early)
+  else $error("[vlsu_core] load completed before its last VRF words were selected");
+
+  // W1: waiters exist only for committed loads, which can no longer be killed
+  a_no_killed_waiter : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      (wr_valid_q && cq_q[wr_idx_q].waiters[0].valid) |-> !iq_q[cq_q[wr_idx_q].waiters[0].iq_idx].killed)
+  else $error("[vlsu_core] VRF write of a killed load");
 
   // F2: a spanning beat must combine with exactly the source word before the one on the read port
   logic [6:0] st_res_word_q;

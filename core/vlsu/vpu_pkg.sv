@@ -17,7 +17,7 @@ package vpu_pkg;
   localparam int unsigned NUM_VREGS     = 32;
   localparam int unsigned VL_W          = 10;       // holds 0..512 (VLMAX for e8,m8)
   localparam int unsigned VLSU_CMD_ID_W = 4;        // up to 16 internal cmd IDs
-  localparam int unsigned VLSU_WR_PORTS = 8;        // 1 narrow scatter port per CQ waiter
+  localparam int unsigned VLSU_WR_PORTS = 2;        // 64-bit VRF write ports of vlsu_core
   localparam int unsigned PLEN_MAX      = 56;
 
   typedef enum logic [2:0] {

@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 # Copyright 2026
 # SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
-"""Generate deterministic RVV programs for the 8 B beat path of vlsu_core (S13-S18).
+"""Generate deterministic RVV programs for the 8 B beat path of vlsu_core (S13-S21) and its two VRF write ports (S22-S23).
 
   S13  every EEW x base offset 0..7, loads then stores, whole groups and vstart resumes
   S14  masked stores and loads whose masks leave runs of empty 8 B words, across LMUL registers
   S15  vstart scaling of vs<n>r, vl<n>re<eew>, vlm and vsm under unrelated vtype.vsew settings
   S16+ random mix: any EEW/EMUL/vl/vstart/mask/offset, overlapping RAW/WAR/WAW streams, slow-path
        strided ops, VALU producers and speculative kills
+  S22  fault-only-first loads at every base offset, with and without segments (2-8 fields, EMUL 1-4), masks and
+       faults in the middle of an element; an older strided load is often still in flight
+  S23  responses that need several write cycles: segmented loads (unit, strided, indexed), gathers that read the same
+       memory bytes more than once, and load pairs that share their memory words; stores to the same words follow
 
 Each loaded register group is dumped with vs<n>r into a log area, so a wrong byte is visible even
 if a later instruction overwrites the register.
@@ -18,7 +22,8 @@ from pathlib import Path
 
 BASE = 0x80010000
 WORK, WORK_END = 0x0800, 0x1800   # sources and store targets
-LOG, LOG_END = 0x1800, 0x3780     # register dumps (ends below the S11 fault window)
+LOG, LOG_END = 0x1800, 0x3780     # register dumps (ends below the fault window)
+FAULT = 0x3800                    # start of the fault window, used by programs with "fault_only_first" in their name
 SEW_ENC = {1: "e8", 2: "e16", 4: "e32", 8: "e64"}
 VLENB = 64
 
@@ -211,9 +216,93 @@ def rand_mix(seed, cases=110):                                        # S16+
     return g
 
 
+def field_regs(g, nf, lm):
+    """Random register group v8..v31 for nf fields of EMUL = 2**lm."""
+    n = 1 << lm
+    return g.r.randrange(8, 32 - nf * n + 1, n)
+
+
+def dump_all(g, vd, n):
+    for v in range(vd, vd + n):
+        g.dump(v, 1)
+
+
+def maybe_mask(g, prob=0.35):
+    vm = g.r.random() >= prob
+    if not vm:
+        g.rand_mask()
+    return vm
+
+
+def fault_only_first(seed, cases=120):                                # S22
+    g = Prog(seed)
+    r = g.r
+    for k in range(cases):
+        eew = (1, 2, 4, 8)[k % 4]
+        nf = 1 if k % 3 == 0 else r.randint(2, 8)
+        lm = r.choice([x for x in range(3) if nf << x <= 8])
+        vlmax = (VLENB << lm) // eew
+        vl = g.vtype(eew, lm, min(r.randint(1, vlmax) if nf == 1 else r.randint(1, 9), 320 // (nf * eew)))
+        vm = maybe_mask(g)
+        size = vl * nf * eew
+        if r.random() < 0.5:                                          # the fault window starts inside the access
+            addr = FAULT - r.randint(0, min(size, 255))
+        else:
+            addr = r.randint(WORK, WORK_END - size)
+        vd = field_regs(g, nf, lm)
+        if r.random() < 0.5:                                          # its responses compete for the write ports
+            g.p(f"li a1, {BASE + r.randint(WORK, WORK_END - 0x808):#x}")
+            g.p(f"li a2, {r.choice([x for x in (eew, 3 * eew, 24, 72) if x * vl <= 0x800])}")
+            g.p(f"vlse{eew * 8}.v v{r.randrange(1 << lm, 8, 1 << lm)}, (a1), a2")
+        g.p(f"li a1, {BASE + addr:#x}")
+        g.label(0)
+        g.p(f"vl{'e' if nf == 1 else f'seg{nf}e'}{eew * 8}ff.v v{vd}, (a1){'' if vm else ', v0.t'}")
+        dump_all(g, vd, nf << lm)
+    return g
+
+
+def write_ports(seed, cases=130):                                     # S23
+    g = Prog(seed)
+    r = g.r
+    for k in range(cases):
+        eew = r.choice([1, 1, 2, 4, 8])
+        kind = k % 4
+        nf = r.randint(2, 8) if kind < 3 else 1
+        lm = r.choice([x for x in range(3) if nf << x <= 8])
+        vl = g.vtype(eew, lm, min((VLENB << lm) // eew, r.randint(1, 24)))
+        g.p(f"li a1, {BASE + WORK + r.randrange(0x400):#x}")
+        vd = field_regs(g, nf, lm)
+        seg = f"seg{nf}" if nf > 1 else ""
+        if kind == 0:                                                 # unit-stride segments
+            g.p(f"vl{seg}e{eew * 8}.v v{vd}, (a1){'' if maybe_mask(g) else ', v0.t'}")
+        elif kind == 1:                                               # strided segments, stride 0 and overlap included
+            g.p(f"li a2, {r.choice([0, 1, nf * eew, nf * eew + 1, 8, 24])}")
+            g.p(f"vls{seg}e{eew * 8}.v v{vd}, (a1), a2{'' if maybe_mask(g) else ', v0.t'}")
+        else:                                                         # indexed: few distinct indices, any order
+            g.p(f"li t3, {sum(r.randrange(16) << (8 * i) for i in range(8)):#x}")
+            g.vtype(8, 0)
+            g.p("vmv.v.x v4, t3")
+            g.vtype(eew, lm, vl)
+            vm = maybe_mask(g)
+            g.p(f"v{r.choice(['lux', 'lox'])}{seg}ei8.v v{vd}, (a1), v4{'' if vm else ', v0.t'}")
+        if r.random() < 0.5:                                          # a store to the words the load has just read
+            g.ls(True, eew, 4, WORK + r.randrange(0x400))
+        dump_all(g, vd, nf << lm)
+        if r.random() < 0.5:                                          # two misaligned loads share every memory word
+            a = WORK + r.randrange(0x400)
+            vl = g.vtype(1, 1, r.randint(1, 128))
+            g.ls(False, 1, 8, a)
+            g.ls(False, 1, 12, a + r.choice([0, 0, 1, 3]))
+            g.p(f"li a1, {BASE + a:#x}")
+            g.p("vse8.v v16, (a1)")                                   # WAR
+            dump_all(g, 8, 6)
+    return g
+
+
 PROGRAMS = [("S13_beat_matrix", matrix, 13), ("S14_beat_masked_holes", masked, 14),
             ("S15_beat_vstart_scaling", scaling, 15)] + \
-           [(f"S{16 + k}_beat_random{k}", rand_mix, 1600 + k) for k in range(6)]
+           [(f"S{16 + k}_beat_random{k}", rand_mix, 1600 + k) for k in range(6)] + \
+           [("S22_beat_fault_only_first", fault_only_first, 22), ("S23_beat_write_ports", write_ports, 23)]
 
 
 def write_programs(out: Path):
