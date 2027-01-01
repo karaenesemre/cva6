@@ -20,7 +20,6 @@ module vlsu_ooc_top
 #(
     parameter bit          ENABLE_VLSU_COALESCE   = 1'b1,
     parameter int unsigned VLSU_COALESCE_WAIT     = 4,
-    parameter int unsigned VALU_LATENCY           = 1,
     parameter bit          ENABLE_HOST_ORDER_SYNC = 1'b1,
     parameter int unsigned VL1D_SIZE_BYTES        = 16384,
     parameter int unsigned VL1D_WAYS              = 4,
@@ -199,7 +198,6 @@ module vlsu_ooc_top
   vpu_portable_top #(
       .ENABLE_VLSU_COALESCE   (ENABLE_VLSU_COALESCE),
       .VLSU_COALESCE_WAIT     (VLSU_COALESCE_WAIT),
-      .VALU_LATENCY           (VALU_LATENCY),
       .ENABLE_HOST_ORDER_SYNC (ENABLE_HOST_ORDER_SYNC),
       .XLEN                   (XLEN),
       .ADDR_W                 (ADDR_W),

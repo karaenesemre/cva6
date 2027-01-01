@@ -6,6 +6,7 @@
 // You may obtain a copy of the License at https://solderpad.org/licenses/
 //
 // Description: Minimal Configurable-Latency Behavioral Integer VALU (Phase 3A + Phase 4)
+//              Reference model of tb_vpu_valu.sv. The design uses core/vlsu/vpu_valu.sv.
 //              - Consumes pre-decoded valu_uop_t micro-ops from vpu_sequencer.
 //              - Supports SEW = 8/16/32/64, LMUL = mf8..m8 (nregs = 1/2/4/8),
 //                v0.t masking (tail & inactive lanes undisturbed), and

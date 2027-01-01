@@ -6,7 +6,7 @@
 // You may obtain a copy of the License at https://solderpad.org/licenses/
 //
 // Description: Host-Agnostic & Memory-Backend-Agnostic RVV 1.0 VPU / VLSU Top.
-//              Instantiates vpu_sequencer, vpu_vrf, vlsu_core, and vpu_valu_behav
+//              Instantiates vpu_sequencer, vpu_vrf, vlsu_core, and vpu_valu
 //              using ONLY the three generic interfaces from vlsu_if_pkg:
 //                1. Host control interface (issue / commit / result)
 //                2. Memory backend request / response interface
@@ -19,7 +19,6 @@ module vpu_portable_top
     parameter bit          ENABLE_VLSU_COALESCE   = 1'b1,
     parameter int unsigned VLSU_COALESCE_WAIT     = 4,
     parameter int unsigned VLSU_ST_TIDS           = 2, // in-flight store TIDs (2..4)
-    parameter int unsigned VALU_LATENCY           = 1,
     parameter bit          ENABLE_HOST_ORDER_SYNC = 1'b0,
     parameter int unsigned XLEN                   = VLSU_HOST_XLEN,
     parameter int unsigned ADDR_W                 = VLSU_ADDR_W,
@@ -119,16 +118,19 @@ module vpu_portable_top
   logic                           valu_done_valid;
   logic [VLSU_CMD_ID_W-1:0]       valu_done_cmd_id;
 
-  logic                           vrf_valu_wr_en;
-  logic [4:0]                     vrf_valu_wr_vreg;
-  logic [VLENB-1:0]               vrf_valu_wr_be;
-  logic [VLEN-1:0]                vrf_valu_wr_data;
-  logic [4:0]                     vrf_valu_rd0_vreg;
-  logic [VLEN-1:0]                vrf_valu_rd0_data;
-  logic [4:0]                     vrf_valu_rd1_vreg;
-  logic [VLEN-1:0]                vrf_valu_rd1_data;
-  logic [4:0]                     vrf_valu_rd2_vreg;
-  logic [VLEN-1:0]                vrf_valu_rd2_data;
+  logic [2:0]                     valu_rd_req_valid;  // 0 = vs2, 1 = vs1, 2 = vd
+  logic [2:0]                     valu_rd_req_ready;
+  vrf_dword_t [2:0]               valu_rd_req;
+  logic [2:0]                     valu_rd_rsp_valid_q;
+  logic [2:0]                     valu_rd_rsp_ready;
+  logic [2:0][DLEN-1:0]           valu_rd_rsp_data_q;
+  logic [2:0][VLEN-1:0]           vrf_valu_rd_data;
+  logic                           valu_wr_valid;
+  vrf_dword_t                     valu_wr;
+  logic [DLENB-1:0]               valu_wr_be;
+  logic [DLEN-1:0]                valu_wr_data;
+  logic                           valu_wr_note_valid; // for chaining (Phase 5, step 6), not used yet
+  vrf_wr_note_t                   valu_wr_note;
 
   // ---------------------------------------------------------------------------
   // 1. Centralized VPU Sequencer & Scoreboard
@@ -199,10 +201,10 @@ module vpu_portable_top
       .seq_wr_vreg_i   (vrf_seq_wr_vreg),
       .seq_wr_be_i     (vrf_seq_wr_be),
       .seq_wr_data_i   (vrf_seq_wr_data),
-      .valu_wr_en_i    (vrf_valu_wr_en),
-      .valu_wr_vreg_i  (vrf_valu_wr_vreg),
-      .valu_wr_be_i    (vrf_valu_wr_be),
-      .valu_wr_data_i  (vrf_valu_wr_data),
+      .valu_wr_en_i    (valu_wr_valid),
+      .valu_wr_vreg_i  (valu_wr.vreg),
+      .valu_wr_be_i    (VLENB'(valu_wr_be) << {valu_wr.word, $clog2(DLENB)'(0)}),
+      .valu_wr_data_i  ({(VLEN / DLEN) {valu_wr_data}}),
       .vlsu_rd0_vreg_i (vrf_vlsu_rd0_vreg),
       .vlsu_rd0_data_o (vrf_vlsu_rd0_data),
       .vlsu_rd1_vreg_i (vrf_vlsu_rd1_vreg),
@@ -211,12 +213,12 @@ module vpu_portable_top
       .vlsu_rd2_data_o (vrf_vlsu_rd2_data),
       .seq_rd_vreg_i   (vrf_seq_rd_vreg),
       .seq_rd_data_o   (vrf_seq_rd_data),
-      .valu_rd0_vreg_i (vrf_valu_rd0_vreg),
-      .valu_rd0_data_o (vrf_valu_rd0_data),
-      .valu_rd1_vreg_i (vrf_valu_rd1_vreg),
-      .valu_rd1_data_o (vrf_valu_rd1_data),
-      .valu_rd2_vreg_i (vrf_valu_rd2_vreg),
-      .valu_rd2_data_o (vrf_valu_rd2_data),
+      .valu_rd0_vreg_i (valu_rd_req[0].vreg),
+      .valu_rd0_data_o (vrf_valu_rd_data[0]),
+      .valu_rd1_vreg_i (valu_rd_req[1].vreg),
+      .valu_rd1_data_o (vrf_valu_rd_data[1]),
+      .valu_rd2_vreg_i (valu_rd_req[2].vreg),
+      .valu_rd2_data_o (vrf_valu_rd_data[2]),
       .v0_mask_o       (vrf_v0_mask)
   );
 
@@ -277,11 +279,26 @@ module vpu_portable_top
   );
 
   // ---------------------------------------------------------------------------
-  // 4. Minimal Behavioral Integer VALU
+  // 4. Integer VALU
   // ---------------------------------------------------------------------------
-  vpu_valu_behav #(
-      .VALU_LATENCY (VALU_LATENCY)
-  ) i_vpu_valu_behav (
+  // Read ports: the flip-flop VRF answers in the same cycle. One register per port makes it look like the
+  // synchronous-read VRF that the handshakes of vpu_valu are made for. Writes are always taken.
+  for (genvar p = 0; p < 3; p++) begin : gen_valu_rd
+    assign valu_rd_req_ready[p] = !valu_rd_rsp_valid_q[p] || valu_rd_rsp_ready[p];
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni)                                          valu_rd_rsp_valid_q[p] <= 1'b0;
+      else if (valu_rd_req_valid[p] && valu_rd_req_ready[p]) valu_rd_rsp_valid_q[p] <= 1'b1;
+      else if (valu_rd_rsp_ready[p])                        valu_rd_rsp_valid_q[p] <= 1'b0;
+    end
+    always_ff @(posedge clk_i) begin
+      if (valu_rd_req_valid[p] && valu_rd_req_ready[p]) begin
+        valu_rd_rsp_data_q[p] <= vrf_valu_rd_data[p][valu_rd_req[p].word * DLEN +: DLEN];
+      end
+    end
+  end
+
+  vpu_valu i_vpu_valu (
       .clk_i               (clk_i),
       .rst_ni              (rst_ni),
       .valu_disp_valid_i   (valu_disp_valid),
@@ -295,17 +312,20 @@ module vpu_portable_top
       .valu_done_valid_o   (valu_done_valid),
       .valu_done_cmd_id_o  (valu_done_cmd_id),
       .valu_busy_o         (valu_busy_o),
-      .vrf_rd0_vreg_o      (vrf_valu_rd0_vreg),
-      .vrf_rd0_data_i      (vrf_valu_rd0_data),
-      .vrf_rd1_vreg_o      (vrf_valu_rd1_vreg),
-      .vrf_rd1_data_i      (vrf_valu_rd1_data),
-      .vrf_rd2_vreg_o      (vrf_valu_rd2_vreg),
-      .vrf_rd2_data_i      (vrf_valu_rd2_data),
+      .vrf_rd_req_valid_o  (valu_rd_req_valid),
+      .vrf_rd_req_ready_i  (valu_rd_req_ready),
+      .vrf_rd_req_o        (valu_rd_req),
+      .vrf_rd_rsp_valid_i  (valu_rd_rsp_valid_q),
+      .vrf_rd_rsp_ready_o  (valu_rd_rsp_ready),
+      .vrf_rd_rsp_data_i   (valu_rd_rsp_data_q),
       .v0_mask_i           (vrf_v0_mask),
-      .vrf_wr_en_o         (vrf_valu_wr_en),
-      .vrf_wr_vreg_o       (vrf_valu_wr_vreg),
-      .vrf_wr_be_o         (vrf_valu_wr_be),
-      .vrf_wr_data_o       (vrf_valu_wr_data)
+      .vrf_wr_valid_o      (valu_wr_valid),
+      .vrf_wr_ready_i      (1'b1),
+      .vrf_wr_o            (valu_wr),
+      .vrf_wr_be_o         (valu_wr_be),
+      .vrf_wr_data_o       (valu_wr_data),
+      .vrf_wr_note_valid_o (valu_wr_note_valid),
+      .vrf_wr_note_o       (valu_wr_note)
   );
 
 endmodule

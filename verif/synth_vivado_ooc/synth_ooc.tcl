@@ -55,7 +55,8 @@ set sv_files [list \
     [file join $rtl_dir vlsu_if_pkg.sv] \
     [file join $rtl_dir vpu_pkg.sv] \
     [file join $rtl_dir vpu_vrf.sv] \
-    [file join $rtl_dir vpu_valu_behav.sv] \
+    [file join $rtl_dir vpu_mul64.sv] \
+    [file join $rtl_dir vpu_valu.sv] \
     [file join $rtl_dir vlsu_core.sv] \
     [file join $rtl_dir vpu_sequencer.sv] \
     [file join $rtl_dir vpu_portable_top.sv] \

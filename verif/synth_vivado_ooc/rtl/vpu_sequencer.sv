@@ -453,7 +453,7 @@ module vpu_sequencer
   logic                 dec_accept;
   logic                 dec_is_local;    // vset*, vmv.x.s, vmv.s.x, VEXT, or vl==0 no-op
   logic                 dec_is_vlsu;     // dispatches to vlsu_core
-  logic                 dec_is_valu;     // dispatches to vpu_valu_behav
+  logic                 dec_is_valu;     // dispatches to vpu_valu
   logic                 dec_writeback;
   logic [1:0]           dec_reg_read;
   logic                 dec_rs_ready;

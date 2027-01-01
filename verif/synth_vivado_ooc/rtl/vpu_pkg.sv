@@ -15,6 +15,9 @@ package vpu_pkg;
   localparam int unsigned ELEN          = 64;
   localparam int unsigned VLENB         = VLEN / 8; // 64 bytes per vector register
   localparam int unsigned NUM_VREGS     = 32;
+  localparam int unsigned DLEN          = 64;       // VALU datapath width per cycle (64, 128 or 256)
+  localparam int unsigned DLENB         = DLEN / 8;
+  localparam int unsigned DWORD_W       = $clog2(VLEN / DLEN);
   localparam int unsigned VL_W          = 10;       // holds 0..512 (VLMAX for e8,m8)
   localparam int unsigned VLSU_CMD_ID_W = 4;        // up to 16 internal cmd IDs
   localparam int unsigned VLSU_WR_PORTS = 2;        // 64-bit VRF write ports of vlsu_core
@@ -67,7 +70,19 @@ package vpu_pkg;
     logic [7:0]               host_id;        // host transaction ID
   } vlsu_uop_t;
 
-  // Behavioral Vector ALU operation & source mode enums (Phase 3A + Phase 4)
+  // DLEN-bit word of the VRF
+  typedef struct packed {
+    logic [4:0]         vreg;
+    logic [DWORD_W-1:0] word;
+  } vrf_dword_t;
+
+  // Notification that an op is finished with one DLEN-bit word of its destination
+  typedef struct packed {
+    logic [VLSU_CMD_ID_W-1:0] cmd_id;
+    vrf_dword_t               dst;
+  } vrf_wr_note_t;
+
+  // Vector ALU operation & source mode enums (Phase 3A + Phase 4)
   typedef enum logic [3:0] {
     VALU_ADD    = 4'd0,
     VALU_SUB    = 4'd1,

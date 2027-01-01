@@ -10,7 +10,6 @@ module tb_vlsu_vl1d_stress_wrap
     parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
     parameter int unsigned VLSU_COALESCE_WAIT   = 4,
     parameter int unsigned VLSU_ST_TIDS         = 2,
-    parameter int unsigned VALU_LATENCY         = 1,
     parameter int unsigned VL1D_SIZE_BYTES      = 16384,
     parameter int unsigned VL1D_WAYS            = 4,
     parameter int unsigned VL1D_LINE_BYTES      = 64,
@@ -185,7 +184,6 @@ module tb_vlsu_vl1d_stress_wrap
       .ENABLE_VLSU_COALESCE   (ENABLE_VLSU_COALESCE),
       .VLSU_COALESCE_WAIT     (VLSU_COALESCE_WAIT),
       .VLSU_ST_TIDS           (VLSU_ST_TIDS),
-      .VALU_LATENCY           (VALU_LATENCY),
       .ENABLE_HOST_ORDER_SYNC (1'b0)
   ) i_vpu_portable_top (
       .clk_i                (clk_i),

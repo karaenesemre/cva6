@@ -7,8 +7,7 @@ module tb_vlsu_stress_wrap
 #(
     parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
     parameter int unsigned VLSU_COALESCE_WAIT   = 4,
-    parameter int unsigned VLSU_ST_TIDS         = 2,
-    parameter int unsigned VALU_LATENCY         = 1
+    parameter int unsigned VLSU_ST_TIDS         = 2
 ) (
     input  logic        clk_i,
     input  logic        rst_ni,
@@ -211,7 +210,6 @@ module tb_vlsu_stress_wrap
       .ENABLE_VLSU_COALESCE   (ENABLE_VLSU_COALESCE),
       .VLSU_COALESCE_WAIT     (VLSU_COALESCE_WAIT),
       .VLSU_ST_TIDS           (VLSU_ST_TIDS),
-      .VALU_LATENCY           (VALU_LATENCY),
       .ENABLE_HOST_ORDER_SYNC (1'b0),
       .NrRgprPorts            (NrRgprPorts),
       .XLEN                   (XLEN),
@@ -329,9 +327,9 @@ module tb_vlsu_stress_wrap
       dbg_vrf_vlsu_wr_be_o[w*8 +: 8]   = i_vlsu_top.i_vpu_portable_top.vrf_vlsu_wr_be[w];
     end
   end
-  assign dbg_vrf_valu_wr_en_o  = i_vlsu_top.i_vpu_portable_top.vrf_valu_wr_en;
-  assign dbg_vrf_valu_wr_vreg_o = i_vlsu_top.i_vpu_portable_top.vrf_valu_wr_vreg;
-  assign dbg_vrf_valu_wr_be_o   = i_vlsu_top.i_vpu_portable_top.vrf_valu_wr_be;
+  assign dbg_vrf_valu_wr_en_o   = i_vlsu_top.i_vpu_portable_top.valu_wr_valid;
+  assign dbg_vrf_valu_wr_vreg_o = i_vlsu_top.i_vpu_portable_top.valu_wr.vreg;
+  assign dbg_vrf_valu_wr_be_o   = i_vlsu_top.i_vpu_portable_top.i_vpu_vrf.valu_wr_be_i;
 
   assign dbg_vstart_o          = i_vlsu_top.i_vpu_portable_top.i_vpu_sequencer.vstart_q;
   assign dbg_ff_trunc_cnt_o    = i_vlsu_top.i_vpu_portable_top.i_vlsu_core.vlsu_ff_trunc_cnt;

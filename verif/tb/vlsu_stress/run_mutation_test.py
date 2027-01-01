@@ -829,7 +829,8 @@ def build_stress_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, Opti
         rtl_dir / "vpu_pkg.sv",
         rtl_dir / "vlsu_if_pkg.sv",
         rtl_dir / "vpu_vrf.sv",
-        rtl_dir / "vpu_valu_behav.sv",
+        rtl_dir / "vpu_mul64.sv",
+        rtl_dir / "vpu_valu.sv",
         rtl_dir / "vlsu_core.sv",
         rtl_dir / "vpu_sequencer.sv",
         rtl_dir / "vpu_portable_top.sv",
@@ -871,7 +872,8 @@ def build_order_sync_tb(rtl_dir: Path, obj_dir: Path, jobs: int) -> Tuple[bool, 
         rtl_dir / "vpu_pkg.sv",
         rtl_dir / "vlsu_if_pkg.sv",
         rtl_dir / "vpu_vrf.sv",
-        rtl_dir / "vpu_valu_behav.sv",
+        rtl_dir / "vpu_mul64.sv",
+        rtl_dir / "vpu_valu.sv",
         rtl_dir / "vlsu_core.sv",
         rtl_dir / "vpu_sequencer.sv",
         rtl_dir / "vpu_portable_top.sv",
@@ -909,7 +911,7 @@ def build_coherence_tb(rtl_dir: Path, obj_dir: Path, jobs: int, cpp: str = "tb_v
     if obj_dir.exists():
         shutil.rmtree(obj_dir)
     top = "tb_vlsu_vl1d_coherence_wrap"
-    names = ["vpu_pkg", "vlsu_if_pkg", "vpu_vrf", "vpu_valu_behav", "vlsu_core", "vpu_sequencer",
+    names = ["vpu_pkg", "vlsu_if_pkg", "vpu_vrf", "vpu_mul64", "vpu_valu", "vlsu_core", "vpu_sequencer",
              "vpu_portable_top"]
     cmd = (
         ["verilator", "--cc", "--exe", "--build", "--assert", "-j", str(jobs), "--Mdir", str(obj_dir), "--top-module", top,

@@ -134,7 +134,8 @@ ${CVA6_REPO_DIR}/core/vlsu/vlsu_if_pkg.sv
 ${CVA6_REPO_DIR}/core/vlsu/vpu_vrf.sv
 ${CVA6_REPO_DIR}/core/vlsu/vpu_sequencer.sv
 ${CVA6_REPO_DIR}/core/vlsu/vlsu_core.sv
-${CVA6_REPO_DIR}/core/vlsu/vpu_valu_behav.sv
+${CVA6_REPO_DIR}/core/vlsu/vpu_mul64.sv
+${CVA6_REPO_DIR}/core/vlsu/vpu_valu.sv
 ${CVA6_REPO_DIR}/core/vlsu/vpu_portable_top.sv
 ${CVA6_REPO_DIR}/core/vlsu/vlsu_cvxif_adapter.sv
 ${CVA6_REPO_DIR}/core/vlsu/vlsu_hpdcache_adapter.sv

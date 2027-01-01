@@ -8,7 +8,7 @@
 // Description: Pure VLSU + Private RO-vL1D Subsystem Vivado OOC Synthesis Top.
 //              Instantiates ONLY vlsu_core + vlsu_vl1d_axi_adapter connected via
 //              internal vlsu_mem_req_t / vlsu_mem_rsp_t (excluding vpu_vrf,
-//              vpu_valu_behav, and vpu_sequencer).
+//              vpu_valu, and vpu_sequencer).
 //
 //              All top-level ports are flattened to plain logic / logic [N-1:0]
 //              vectors and no functional inputs are tied to constants.
