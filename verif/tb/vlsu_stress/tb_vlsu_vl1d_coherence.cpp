@@ -34,6 +34,10 @@
 #include <unordered_map>
 #include <vector>
 
+#ifndef PREFETCH
+#define PREFETCH 0
+#endif
+
 static constexpr uint64_t MEM_BASE = 0x80010000ULL;
 static constexpr size_t   MEM_SIZE = 0x40000;  // 256 KiB (supports 4 KiB set-conflict stride)
 
@@ -180,6 +184,9 @@ struct CoherenceTB {
     std::deque<HostInvalPending> inval_q;
 
     uint64_t axi_ar_cnt = 0;
+    std::unordered_map<uint64_t, uint64_t> ar_of_line;
+    // Reads on AR so far; with the prefetcher only those of this line, because the next line may be read as well
+    uint64_t ar_cnt(uint64_t line) { return PREFETCH ? ar_of_line[line] : axi_ar_cnt; }
     uint64_t axi_aw_cnt = 0;
     uint64_t axi_b_cnt  = 0;
     std::vector<std::pair<uint64_t, uint8_t>> ar_log;  // (addr, len)
@@ -262,6 +269,7 @@ struct CoherenceTB {
         direct_rsps.clear();
         scalar_l1d.clear();
         axi_ar_cnt       = 0;
+        ar_of_line.clear();
         axi_aw_cnt       = 0;
         axi_b_cnt        = 0;
         pend_snoop_valid = false;
@@ -420,6 +428,7 @@ struct CoherenceTB {
         // Commit sampled AXI/inval state transitions
         if (ar_hs) {
             axi_ar_cnt++;
+            ar_of_line[ar_addr & ~63ULL]++;
             ar_log.push_back({ar_addr, ar_len});
             AxiRdTx rtx{ar_id, ar_addr, ar_len, ar_size, 0, cyc + uint64_t(fixed_rd_lat), {}, {}};
             for (int b = 0; b <= int(ar_len) && b < 8; ++b) {
@@ -1107,7 +1116,7 @@ static bool run_C6(CoherenceTB& tb) {
 
     tb.fixed_rd_lat = 12;
     tb.direct_rsps.clear();
-    uint64_t ar_before_err = tb.axi_ar_cnt;
+    uint64_t ar_before_err = tb.ar_cnt(L_err);
 
     // Issue 5 cacheable loads to beats 0..4 back-to-back (beat 0 misses -> 8-beat AR; beats 1..4 merge into same MSHR)
     for (int w = 0; w < 5; ++w) {
@@ -1120,9 +1129,9 @@ static bool run_C6(CoherenceTB& tb) {
         std::printf("[C6] FAIL: expected 5 responses for beats 0..4, got %zu\n", tb.direct_rsps.size());
         return false;
     }
-    if (tb.axi_ar_cnt != ar_before_err + 1) {
+    if (tb.ar_cnt(L_err) != ar_before_err + 1) {
         std::printf("[C6] FAIL: expected single merged 64B AR burst, got delta=%llu\n",
-                    (unsigned long long)(tb.axi_ar_cnt - ar_before_err));
+                    (unsigned long long)(tb.ar_cnt(L_err) - ar_before_err));
         return false;
     }
 
@@ -1150,13 +1159,13 @@ static bool run_C6(CoherenceTB& tb) {
     // Follow-up cacheable load to beat 0 MUST MISS vL1D (faulting 64 B line was NOT installed!)
     tb.slverr_en = false;
     tb.direct_rsps.clear();
-    uint64_t ar_before_recheck = tb.axi_ar_cnt;
+    uint64_t ar_before_recheck = tb.ar_cnt(L_err);
     tb.issue_direct_req(false, L_err, 3, 0xFF, 0, 7, true, true);
     for (int i = 0; i < 200 && tb.direct_rsps.empty(); ++i) tb.step_cycle();
-    if (tb.axi_ar_cnt != ar_before_recheck + 1 || tb.direct_rsps.empty() ||
+    if (tb.ar_cnt(L_err) != ar_before_recheck + 1 || tb.direct_rsps.empty() ||
         tb.direct_rsps[0].error || tb.direct_rsps[0].rdata != err_line[0]) {
         std::printf("[C6] FAIL [FAULTING_LINE_INSTALLED]: follow-up beat 0 load did not miss vL1D (ar_delta=%llu)\n",
-                    (unsigned long long)(tb.axi_ar_cnt - ar_before_recheck));
+                    (unsigned long long)(tb.ar_cnt(L_err) - ar_before_recheck));
         return false;
     }
 

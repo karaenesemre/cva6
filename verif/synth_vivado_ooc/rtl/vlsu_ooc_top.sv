@@ -30,6 +30,7 @@ module vlsu_ooc_top
     parameter int unsigned WCB_IDLE_FLUSH_CYC     = 96,
     parameter int unsigned WCB_FULL_FLUSH_CYC     = 8,
     parameter bit          ENABLE_HOST_INVAL      = 1'b1,
+    parameter bit          PREFETCH               = 1'b0,
     parameter int unsigned XLEN                   = VLSU_HOST_XLEN,
     parameter int unsigned ADDR_W                 = VLSU_ADDR_W,
     parameter int unsigned DATA_W                 = VLSU_DATA_W,
@@ -249,6 +250,7 @@ module vlsu_ooc_top
       .TID_W              (TID_W),
       .AXI_ID_W           (AXI_ID_W),
       .ENABLE_HOST_INVAL  (ENABLE_HOST_INVAL),
+      .PREFETCH           (PREFETCH),
       .mem_req_t          (vlsu_mem_req_t),
       .mem_rsp_t          (vlsu_mem_rsp_t)
   ) i_vlsu_vl1d_axi_adapter (
@@ -294,6 +296,7 @@ module vlsu_ooc_top
       .snoop_inval_valid_i    (snoop_inval_valid_i),
       .snoop_inval_addr_i     (snoop_inval_addr_i),
       .host_drain_wcb_i       (host_drain_wcb_i),
+      .host_stbuf_empty_i     (host_stbuf_empty_i),
       .host_st_valid_i        (host_st_valid_i),
       .host_st_addr_i         (host_st_addr_i),
       .host_st_conflict_o     (host_st_conflict_o),

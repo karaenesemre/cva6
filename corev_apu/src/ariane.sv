@@ -48,7 +48,8 @@ module ariane import ariane_pkg::*; #(
   // VLSU Coalescer & Memory Backend parameters
   parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
   parameter int unsigned VLSU_COALESCE_WAIT   = 4,
-  parameter bit          VLSU_MEM_BACKEND     = 1'b0  // 0=Shared HPDCache, 1=Private RO-vL1D AXI4
+  parameter bit          VLSU_MEM_BACKEND     = 1'b0, // 0=Shared HPDCache, 1=Private RO-vL1D AXI4
+  parameter bit          VLSU_VL1D_PREFETCH   = 1'b0  // Private RO-vL1D: next-line prefetch
 ) (
   input  logic                         clk_i,
   input  logic                         rst_ni,
@@ -206,6 +207,10 @@ module ariane import ariane_pkg::*; #(
         .VLSU_COALESCE_WAIT     ( VLSU_COALESCE_WAIT   ),
         .ENABLE_HOST_ORDER_SYNC ( 1'b1                 ),
         .MEM_BACKEND            ( VLSU_MEM_BACKEND     ),
+        .VL1D_PREFETCH          ( VLSU_VL1D_PREFETCH   ),
+        // The first cached region is the DRAM
+        .VL1D_PF_REGION_BASE    ( CVA6Cfg.CachedRegionAddrBase[0] ),
+        .VL1D_PF_REGION_LENGTH  ( CVA6Cfg.CachedRegionLength[0]   ),
         .NrRgprPorts            ( CVA6Cfg.NrRgprPorts  ),
         .XLEN                   ( CVA6Cfg.XLEN         ),
         .PLEN                   ( CVA6Cfg.PLEN         ),

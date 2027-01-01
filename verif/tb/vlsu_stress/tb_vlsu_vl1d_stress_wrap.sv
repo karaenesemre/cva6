@@ -17,7 +17,8 @@ module tb_vlsu_vl1d_stress_wrap
     parameter int unsigned MSHR_DEPTH           = 8,
     parameter int unsigned WCB_DEPTH            = 4,
     parameter int unsigned WCB_IDLE_FLUSH_CYC   = 96,
-    parameter int unsigned WCB_FULL_FLUSH_CYC   = 8
+    parameter int unsigned WCB_FULL_FLUSH_CYC   = 8,
+    parameter bit          PREFETCH             = 1'b0
 ) (
     input  logic        clk_i,
     input  logic        rst_ni,
@@ -220,7 +221,8 @@ module tb_vlsu_vl1d_stress_wrap
       .MSHR_DEPTH         (MSHR_DEPTH),
       .WCB_DEPTH          (WCB_DEPTH),
       .WCB_IDLE_FLUSH_CYC (WCB_IDLE_FLUSH_CYC),
-      .WCB_FULL_FLUSH_CYC (WCB_FULL_FLUSH_CYC)
+      .WCB_FULL_FLUSH_CYC (WCB_FULL_FLUSH_CYC),
+      .PREFETCH           (PREFETCH)
   ) i_vlsu_vl1d_axi_adapter (
       .clk_i                  (clk_i),
       .rst_ni                 (rst_ni),
@@ -264,6 +266,7 @@ module tb_vlsu_vl1d_stress_wrap
       .snoop_inval_valid_i    (snoop_inval_valid_i),
       .snoop_inval_addr_i     (snoop_inval_addr_i),
       .host_drain_wcb_i       (host_drain_wcb_i),
+      .host_stbuf_empty_i     (1'b1),
       .host_st_valid_i        (1'b0),
       .host_st_addr_i         ('0),
       .host_st_conflict_o     (),

@@ -32,6 +32,9 @@ module vlsu_top
     parameter int unsigned VL1D_WCB_DEPTH         = 4,
     parameter int unsigned VL1D_WCB_IDLE_FLUSH    = 96,
     parameter int unsigned VL1D_WCB_FULL_FLUSH    = 8,
+    parameter bit          VL1D_PREFETCH          = 1'b0,           // next-line prefetch of the private vL1D
+    parameter logic [63:0] VL1D_PF_REGION_BASE    = 64'h8000_0000,  // ... in this region only: ordinary memory
+    parameter logic [63:0] VL1D_PF_REGION_LENGTH  = 64'h4000_0000,
     // CVXIF Types
     parameter int unsigned NrRgprPorts            = 2,
     parameter int unsigned XLEN                   = 64,
@@ -374,6 +377,9 @@ module vlsu_top
           .TID_W              (DcacheIdWidth),
           .AXI_ID_W           (4),
           .ENABLE_HOST_INVAL  (1'b1),
+          .PREFETCH           (VL1D_PREFETCH),
+          .PF_REGION_BASE     (VL1D_PF_REGION_BASE),
+          .PF_REGION_LENGTH   (VL1D_PF_REGION_LENGTH),
           .mem_req_t          (vlsu_mem_req_t),
           .mem_rsp_t          (vlsu_mem_rsp_t)
       ) i_vlsu_vl1d_axi_adapter (
@@ -419,6 +425,7 @@ module vlsu_top
           .snoop_inval_valid_i    (snoop_inval_valid_i),
           .snoop_inval_addr_i     (snoop_inval_addr_i),
           .host_drain_wcb_i       (host_drain_wcb_i),
+          .host_stbuf_empty_i     (host_stbuf_empty_i),
           .host_st_valid_i        (host_st_valid_i),
           .host_st_addr_i         (host_st_addr_i),
           .host_st_conflict_o     (host_st_conflict_o),

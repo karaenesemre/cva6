@@ -39,6 +39,11 @@ module ariane_testharness #(
   parameter int unsigned AW_WATCHDOG_CYCLES   = 18,
   parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
   parameter int unsigned VLSU_COALESCE_WAIT   = 4,
+`ifdef VLSU_VL1D_PREFETCH
+  parameter bit          VLSU_VL1D_PREFETCH   = 1'b1,
+`else
+  parameter bit          VLSU_VL1D_PREFETCH   = 1'b0,
+`endif
 `ifdef VLSU_MEM_BACKEND_VL1D
   parameter bit          VLSU_MEM_BACKEND     = 1'b1
 `else
@@ -660,7 +665,8 @@ module ariane_testharness #(
     .noc_resp_t           ( ariane_axi::resp_t   ),
     .ENABLE_VLSU_COALESCE ( ENABLE_VLSU_COALESCE ),
     .VLSU_COALESCE_WAIT   ( VLSU_COALESCE_WAIT   ),
-    .VLSU_MEM_BACKEND     ( VLSU_MEM_BACKEND     )
+    .VLSU_MEM_BACKEND     ( VLSU_MEM_BACKEND     ),
+    .VLSU_VL1D_PREFETCH   ( VLSU_VL1D_PREFETCH   )
   ) i_ariane (
     .clk_i                ( clk_i               ),
     .rst_ni               ( ndmreset_n          ),

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
 Quick checks of the private vL1D: coherence C1-C12, replacement P1-P4 (1, 2, 4 and 8 ways), vl1d_wcb_core
-alone (also with PREFETCH=1: core_pf), and random traffic at the AXI4 port with a fixed seed. No mutants.
+alone, and random traffic at the AXI4 port with a fixed seed. No mutants. *_pf: the same bench with PREFETCH=1.
 
 The rules in vl1d_sva.sv are bound in every bench. The random traffic is repeated with spoiled read data, write
 data and snoops; each of these runs has to fail, which shows that its checks work.
 
-By default every bench but the standalone one also runs in lockstep with the adapter of LOCKSTEP_REF: one output
+By default every bench but the standalone one and *_pf also runs in lockstep with the adapter of LOCKSTEP_REF: one output
 bit that differs in one cycle fails the run. After an intended change of the adapter's timing use --no-lockstep,
 or --ref with a newer commit; all other checks stay on.
 """
@@ -44,10 +44,12 @@ def main() -> int:
     def bench(item):
         name, cpp, ways = item
         t0 = time.time()
+        prefetch = name.endswith("_pf")
+        ref = [] if prefetch or name == "core" else lockstep  # the reference has no prefetcher
         if name.startswith("core"):
-            ok, exe, log = mut.build_core_tb(mut.VLSU_SRC_DIR, out / f"obj_{name}", 4, "-O1", [SVA], prefetch=name == "core_pf")
+            ok, exe, log = mut.build_core_tb(mut.VLSU_SRC_DIR, out / f"obj_{name}", 4, "-O1", [SVA], prefetch)
         else:
-            ok, exe, log = mut.build_coherence_tb(mut.VLSU_SRC_DIR, out / f"obj_{name}", 4, cpp, ways, [SVA, *lockstep], "-O1")
+            ok, exe, log = mut.build_coherence_tb(mut.VLSU_SRC_DIR, out / f"obj_{name}", 4, cpp, ways, [SVA, *ref], "-O1", prefetch)
         (out / f"{name}.build.log").write_text(log, encoding="utf-8")
         if not ok:
             errors = [ln for ln in log.splitlines() if "%Error" in ln or "error:" in ln]
@@ -57,28 +59,28 @@ def main() -> int:
         if not ok:
             return name, False, fail["signature"], time.time() - t0
         # A checker that was not bound says nothing
-        for tag in ["[vl1d_sva]"] + (["[vl1d_lockstep] 0 differences"] if lockstep and not name.startswith("core") else []):
+        for tag in ["[vl1d_sva]"] + (["[vl1d_lockstep] 0 differences"] if ref else []):
             if tag not in log:
                 return name, False, f"{tag} did not report", time.time() - t0
         note = ([""] + [ln for ln in log.splitlines() if any(m in ln for m in ("[vl1d_lockstep] 0 differences", "result=PASS", "Result: "))])[-1]
-        if name == "fuzz":
+        if name.startswith("fuzz"):
             for what, message in SPOILED.items():
                 passed, _, log = mut.run_coherence_check(exe, a.timeout, name, [f"corrupt={what}"])
-                (out / f"fuzz_{what}.log").write_text(log, encoding="utf-8")
+                (out / f"{name}_{what}.log").write_text(log, encoding="utf-8")
                 if passed or message not in log:
                     return name, False, f"spoiled {what} was not noticed", time.time() - t0
             note += "; spoiled " + ", ".join(SPOILED) + " noticed"
         return name, True, note, time.time() - t0
 
-    items = [("coherence", "tb_vlsu_vl1d_coherence.cpp", 4)]
+    items = [(name, "tb_vlsu_vl1d_coherence.cpp", 4) for name in ("coherence", "coherence_pf")]
     items += [(name, "tb_vl1d_wcb_core.cpp", 4) for name in ("core", "core_pf")]
     items += [(f"plru_w{w}", "tb_vlsu_vl1d_plru.cpp", w) for w in mut.PLRU_WAYS]
-    items.append(("fuzz", "tb_vlsu_vl1d_fuzz.cpp", 4))
+    items += [(name, "tb_vlsu_vl1d_fuzz.cpp", 4) for name in ("fuzz", "fuzz_pf")]
     failed = False
     with ThreadPoolExecutor(a.j) as pool:
         for name, ok, note, dt in pool.map(bench, items):
             failed |= not ok
-            print(f"{name:<10} {'PASS' if ok else 'FAIL'}  {dt:5.1f}s  {note}", flush=True)
+            print(f"{name:<12} {'PASS' if ok else 'FAIL'}  {dt:5.1f}s  {note}", flush=True)
     return int(failed)
 
 

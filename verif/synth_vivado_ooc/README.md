@@ -30,6 +30,12 @@ vivado -mode batch -nojournal -nolog -source synth_ooc.tcl -tclargs xc7a200tfbg6
 vivado -mode batch -nojournal -nolog -source synth_ooc.tcl -tclargs xc7a200tfbg676-2 vlsu_ooc_top
 ```
 
+A third argument switches the next-line prefetcher of the vL1D on (`PREFETCH`, default 0). Reports always go to `reports/<top>/`, so copy the package to a new folder for each run that should be kept:
+
+```powershell
+vivado -mode batch -nojournal -nolog -source synth_ooc.tcl -tclargs xc7a100tcsg324-1 vlsu_subsys_ooc_top 1
+```
+
 ### Option 2: Vivado GUI Tcl Console
 
 ```tcl

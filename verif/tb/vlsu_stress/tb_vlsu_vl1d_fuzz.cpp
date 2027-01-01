@@ -7,7 +7,8 @@
 // uncached stores between WCB drains, interleaved R beats, B out of order, snoops and scalar stores on busy
 // lines, bus errors. The bench checks what the adapter answers and writes:
 //   - loads against the history of their word (vl1d_word_history.h), error bits against the bus
-//   - every write against the stores it has to contain, every read against the loads that wait for it
+//   - every write against the stores it has to contain, every read against the loads that wait for it (with PREFETCH
+//     also against earlier loads of the line before it in the same 4 KiB page)
 //   - a scalar store leaves only when the vector data of its line is complete
 //   - one host invalidation per written 16 B sector, and vl1d_st_busy_o until the last one is answered
 // vl1d_sva.sv adds the protocol rules. With vl1d_lockstep.sv the adapter is also compared with its reference in
@@ -32,6 +33,9 @@
 static constexpr uint64_t BASE = 0x80000000ULL;
 static constexpr unsigned UC = 4;            // AXI write ID of the uncached store, 0-3 are the WCB entries
 static constexpr unsigned INVAL_QUEUE = 16;  // entries in the invalidation queue of the bridge
+#ifndef PREFETCH
+#define PREFETCH 0
+#endif
 
 struct Fuzz : WordHistory {
     struct Tid   { bool busy = false, store = false, uc = false, cmpl = false, err = false; uint64_t addr = 0, snooped = 0, t = 0; unsigned size = 3, own = 0; };
@@ -53,6 +57,7 @@ struct Fuzz : WordHistory {
     std::deque<Burst>    bursts;   // complete data without its address
     Burst                burst;    // data burst under way
     std::deque<Snoop>    snoops;
+    std::unordered_map<uint64_t, bool> asked;  // lines loaded since the line after them was last prefetched
     std::deque<uint64_t> invals;   // cycles in which the host answers the invalidations it has taken
     std::unordered_map<uint64_t, unsigned> due;  // written sectors whose invalidation is still to come
     unsigned n_due = 0, open = 0;  // ... their number; stores that are answered but not complete
@@ -63,7 +68,7 @@ struct Fuzz : WordHistory {
     unsigned lines = 8, p_req = 80, p_store = 50, p_uc = 5, p_axi = 70, p_aw = 70, p_inval = 50, p_snoop = 5, p_ext = 5, p_rsp = 95, lat = 10;
     // Coverage
     uint64_t n_ld = 0, n_st = 0, n_uc_ld = 0, n_uc_st = 0, n_err = 0, n_rd = 0, n_wr = 0, n_mix = 0, n_b_ooo = 0, n_w_first = 0;
-    uint64_t n_ext = 0, n_held = 0, n_inval = 0, n_stall = 0, n_lost = 0, n_reuse = 0;
+    uint64_t n_ext = 0, n_held = 0, n_inval = 0, n_stall = 0, n_lost = 0, n_reuse = 0, n_pf = 0;
     int last_rid = -1;
 
     Fuzz(uint64_t seed, const char* c) : rng(seed), corrupt(c) {}
@@ -164,7 +169,12 @@ struct Fuzz : WordHistory {
         uint64_t t = ~0ULL;  // acceptance of the oldest load that waits for this read
         for (auto& x : tid)
             if (x.busy && !x.store && x.uc == r.uc && (r.uc ? x.addr == r.addr && x.size == dut->axi_arsize_o : (x.addr & ~63ULL) == r.addr)) t = std::min(t, x.t);
-        if (t == ~0ULL) fail("read 0x%llx (uncached=%d) without a load", ll(r.addr), r.uc);
+        if (t == ~0ULL) {
+            const uint64_t before = r.addr - 64;
+            if (!PREFETCH || r.uc || (r.addr & 4095) == 0 || !asked[before]) fail("read 0x%llx (uncached=%d) without a load", ll(r.addr), r.uc);
+            asked[before] = false; n_pf++;
+            for (auto& x : tid) asked[before] |= x.busy && !x.store && !x.uc && (x.addr & ~63ULL) == before;
+        }
         if (r.uc) {  // stays behind all older stores
             for (auto& l : pend) for (auto& s : l.second) if (s.t < t) fail("uncached read 0x%llx overtakes an older store", ll(r.addr));
             for (auto& w : writes) for (auto& s : w.stores) if (s.t < t) fail("uncached read 0x%llx overtakes an older store", ll(r.addr));
@@ -200,6 +210,7 @@ struct Fuzz : WordHistory {
         if (!ext && traffic && pct(p_ext)) { ext = ext_new = true; ext_word = host_addr(); }
         dut->tb_req_valid_i         = req;
         dut->tb_rsp_ready_i         = pct(p_rsp);
+        if (PREFETCH) dut->host_stbuf_empty_i = pct(90);
         dut->axi_arready_i          = pct(p_axi);
         dut->axi_awready_i          = pct(p_aw);
         dut->axi_wready_i           = pct(p_axi);
@@ -253,7 +264,7 @@ struct Fuzz : WordHistory {
             Word& x = word(rq.word); Tid& t = tid[rq.tid];
             t = Tid{}; t.busy = true; t.store = rq_store; t.uc = rq.uc; t.addr = rq_addr; t.size = rq_size;
             t.snooped = x.snooped; t.own = x.accepted; t.t = rq.t = cyc;
-            if (rq_store) accept(rq);
+            if (rq_store) accept(rq); else if (!rq.uc) asked[rq.word & ~63ULL] = true;
             (rq.uc ? (rq_store ? n_uc_st : n_uc_ld) : (rq_store ? n_st : n_ld))++;
             req = false;
         }
@@ -332,9 +343,10 @@ struct Fuzz : WordHistory {
             {"b_out_of_order", n_b_ooo}, {"tid_reused_at_once", n_reuse}, {"data_before_address", n_w_first}, {"scalar_stores", n_ext}, {"scalar_stores_held", n_held},
             {"host_invals", n_inval}, {"inval_stalls", n_stall}};
         for (auto& c : seen) if (c.second < 100) fail("the stimulus reaches %s only %llu times", c.first, ll(c.second));
+        if (PREFETCH && n_pf < 100) fail("only %llu prefetches", ll(n_pf));
         std::printf("vl1d_fuzz result=PASS cycles=%llu reads=%llu writes=%llu", ll(cyc), ll(n_rd), ll(n_wr));
         for (auto& c : seen) std::printf(" %s=%llu", c.first, ll(c.second));
-        std::printf(" uncached_invals_lost=%llu (known gap)\n", ll(n_lost));
+        std::printf(" prefetches=%llu uncached_invals_lost=%llu (known gap)\n", ll(n_pf), ll(n_lost));
     }
 };
 

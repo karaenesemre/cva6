@@ -29,6 +29,9 @@ module vlsu_vl1d_axi_adapter
     parameter int unsigned AXI_ID_W           = 4,
     parameter bit          ENABLE_HOST_INVAL  = 1'b1,
     parameter bit          REQ_SKID           = 1'b1, // 1 = 2-entry registered mem_req skid, 0 = combinational
+    parameter bit          PREFETCH           = 1'b0, // 1 = next-line prefetch, inside the region below only
+    parameter logic [63:0] PF_REGION_BASE     = 64'h8000_0000,  // ordinary memory, in whole 4 KiB pages
+    parameter logic [63:0] PF_REGION_LENGTH   = 64'h4000_0000,
     parameter type         mem_req_t          = vlsu_mem_req_t,
     parameter type         mem_rsp_t          = vlsu_mem_rsp_t
 ) (
@@ -92,6 +95,10 @@ module vlsu_vl1d_axi_adapter
     input  logic [ADDR_W-1:0]        snoop_inval_addr_i,
 
     input  logic                     host_drain_wcb_i,
+
+    // No committed scalar store is on its way to memory. Needed by the prefetcher: the snoop of a store comes before
+    // its data is in memory, so a line read in between would stay stale. Must not show a gap between the stages.
+    input  logic                     host_stbuf_empty_i,
 
     // Oldest retired scalar store / AMO that the host still holds back. It must not reach memory
     // before older vector data of the same 64 B line: host_st_conflict_o stays high until the AXI
@@ -169,6 +176,9 @@ module vlsu_vl1d_axi_adapter
       .DATA_W             (DATA_W),
       .TID_W              (TID_W),
       .REQ_SKID           (REQ_SKID),
+      .PREFETCH           (PREFETCH),
+      .PF_REGION_BASE     (PF_REGION_BASE),
+      .PF_REGION_LENGTH   (PF_REGION_LENGTH),
       .mem_req_t          (mem_req_t),
       .mem_rsp_t          (mem_rsp_t)
   ) i_core (
@@ -217,7 +227,7 @@ module vlsu_vl1d_axi_adapter
       .snp_rsp_valid_o     (snp_rsp_valid),
       .snp_rsp_ready_i     (snp_rsp_ready),
       .drain_i             (host_drain_wcb_i),
-      .pf_allow_i          (1'b0),
+      .pf_allow_i          (host_stbuf_empty_i),
       .ext_st_valid_i      (host_st_valid_i),
       .ext_st_addr_i       (host_st_addr_i),
       .ext_st_conflict_o   (host_st_conflict_o),

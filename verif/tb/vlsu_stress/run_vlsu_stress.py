@@ -196,8 +196,9 @@ def build_verilator(build_dir: Path, rebuild: bool = False, st_tids: int = 2) ->
     return exe
 
 
-def build_verilator_vl1d(build_dir: Path, rebuild: bool = False, st_tids: int = 2, lockstep: str = "") -> Path:
-    obj_dir = build_dir / ("obj_vl1d" + (f"_st{st_tids}" if st_tids != 2 else "") + ("_lockstep" if lockstep else ""))
+def build_verilator_vl1d(build_dir: Path, rebuild: bool = False, st_tids: int = 2, lockstep: str = "",
+                         prefetch: bool = False) -> Path:
+    obj_dir = build_dir / ("obj_vl1d" + (f"_st{st_tids}" if st_tids != 2 else "") + ("_lockstep" if lockstep else "") + ("_pf" if prefetch else ""))
     exe = obj_dir / "Vtb_vlsu_vl1d_stress_wrap"
     if exe.exists() and not rebuild:
         return exe
@@ -230,6 +231,7 @@ def build_verilator_vl1d(build_dir: Path, rebuild: bool = False, st_tids: int = 
         str(obj_dir),
         "--top-module",
         "tb_vlsu_vl1d_stress_wrap",
+        f"-GPREFETCH={int(prefetch)}",
         "-Wno-WIDTH",
         "-Wno-WIDTHEXPAND",
         "-Wno-WIDTHTRUNC",
@@ -332,13 +334,16 @@ def main() -> int:
     parser.add_argument("--st-tids", type=int, default=2, choices=[2, 3, 4], help="In-flight store TIDs (VLSU_ST_TIDS)")
     parser.add_argument("--lockstep", nargs="?", const=LOCKSTEP_REF, default="", metavar="COMMIT",
                         help="vl1d_axi only: compare the adapter in every cycle with the one of COMMIT (default %(const)s)")
+    parser.add_argument("--prefetch", action="store_true", help="vl1d_axi only: build the adapter with PREFETCH=1")
     args = parser.parse_args()
+    if args.prefetch and (args.backend != "vl1d_axi" or args.lockstep):
+        parser.error("--prefetch needs --backend vl1d_axi and no --lockstep")
     if args.lockstep and args.backend != "vl1d_axi":
         parser.error("--lockstep needs --backend vl1d_axi")
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     if args.backend == "vl1d_axi":
-        exe = build_verilator_vl1d(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids, lockstep=args.lockstep)
+        exe = build_verilator_vl1d(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids, lockstep=args.lockstep, prefetch=args.prefetch)
     else:
         exe = build_verilator(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids)
     init_mem = make_initial_memory()

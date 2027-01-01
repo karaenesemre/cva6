@@ -5,7 +5,8 @@
 # Usage (batch):
 #   vivado -mode batch -source synth_ooc.tcl
 #   vivado -mode batch -source synth_ooc.tcl -tclargs xc7a200tfbg676-2 vlsu_ooc_top
-#   Default: xc7a100tcsg324-1, vlsu_subsys_ooc_top then standalone vlsu_core
+#   vivado -mode batch -source synth_ooc.tcl -tclargs xc7a100tcsg324-1 vlsu_subsys_ooc_top 1   (with the prefetcher)
+#   Default: xc7a100tcsg324-1, vlsu_subsys_ooc_top then standalone vlsu_core, PREFETCH=0
 #
 # Usage (Vivado GUI Tcl Console):
 #   source <path>/verif/synth_vivado_ooc/synth_ooc.tcl
@@ -25,6 +26,11 @@ if {[info exists argc] && $argc >= 1 && [lindex $argv 0] ne ""} {
 }
 if {[info exists argc] && $argc >= 2 && [lindex $argv 1] ne ""} {
     set tops [split [lindex $argv 1] ","]
+}
+# 1 = build the private vL1D with its next-line prefetcher (not for the vlsu_core top)
+set prefetch 0
+if {[info exists argc] && $argc >= 3 && [lindex $argv 2] ne ""} {
+    set prefetch [lindex $argv 2]
 }
 set rpt_root $rpt_dir
 set summary  [list]
@@ -75,7 +81,8 @@ puts "INFO: Reading XDC file: $xdc_file"
 read_xdc $xdc_file
 
 # Out-of-Context synthesis
-synth_design -top $top -part $part -mode out_of_context -flatten_hierarchy rebuilt
+set generics [expr {$top eq "vlsu_core" ? [list] : [list -generic PREFETCH=$prefetch]}]
+synth_design -top $top -part $part -mode out_of_context -flatten_hierarchy rebuilt {*}$generics
 
 # Create reports directory & generate signoff reports
 file mkdir $rpt_dir
