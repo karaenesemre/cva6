@@ -220,6 +220,7 @@ module vl1d_core_sva #(
     parameter int unsigned WCB_DEPTH          = 4,
     parameter int unsigned WCB_IDLE_FLUSH_CYC = 96,
     parameter int unsigned WCB_FULL_FLUSH_CYC = 8,
+    parameter int unsigned VL1D_WAYS          = 4,
     parameter int unsigned SET_W              = 6,
     parameter int unsigned TAG_W              = 44,
     parameter logic [1:0]  MSHR_FREE          = 2'd0,  // state encodings of the core
@@ -236,6 +237,9 @@ module vl1d_core_sva #(
     input logic [SET_W+TAG_W-1:0] req_line,
     input logic                   snoop_fire,
     input logic [SET_W+TAG_W-1:0] snoop_line,
+    input logic                   rd_req_valid_o,
+    input logic                   rd_req_uncached_o,
+    input logic [MSHR_IDX_W-1:0]  rd_req_id_o,
     input logic                   rd_rsp_valid_i,
     input logic                   rd_rsp_last_i,
     input logic [MSHR_IDX_W-1:0]  rd_rsp_id_i,
@@ -280,6 +284,15 @@ module vl1d_core_sva #(
   // above again: it must still cover the install.
   `VL1D_RULE(a_install_at_last_beat, vl1d_install_en |-> rd_rsp_valid_i && rd_rsp_last_i && installing[rd_rsp_id_i],
       line installed outside the last beat of its MSHR)
+
+  // A line that is in the cache already is not read again. Two copies would be worse than a wasted read: a snoop or a
+  // store removes only one of them.
+  logic [VL1D_WAYS-1:0] read_cached;
+  for (genvar w = 0; w < VL1D_WAYS; w++) begin : gen_read_cached
+    assign read_cached[w] = vl1d_wcb_core.valid_q[fill_line[rd_req_id_o][SET_W-1:0]][w] &&
+                            (vl1d_wcb_core.gen_tag_way[w].tag_ram[fill_line[rd_req_id_o][SET_W-1:0]] == fill_line[rd_req_id_o][SET_W +: TAG_W]);
+  end
+  `VL1D_RULE(a_read_not_cached, (rd_req_valid_o && !rd_req_uncached_o) |-> (read_cached == '0), read of a line that is in the cache)
 
   // ---------------------------------------------------------------------------
   // WCB: while no entry is free, an idle one is offered to the bridge early
@@ -333,6 +346,7 @@ bind vl1d_wcb_core vl1d_core_sva #(
     .WCB_DEPTH          (WCB_DEPTH),
     .WCB_IDLE_FLUSH_CYC (WCB_IDLE_FLUSH_CYC),
     .WCB_FULL_FLUSH_CYC (WCB_FULL_FLUSH_CYC),
+    .VL1D_WAYS          (VL1D_WAYS),
     .SET_W              (SET_W),
     .TAG_W              (TAG_W),
     .MSHR_FREE          (MSHR_FREE),

@@ -72,11 +72,16 @@ module tb_vl1d_wcb_core_wrap
     input  logic [VLSU_ADDR_W-1:0]       ext_st_addr_i,
     output logic                         ext_st_conflict_o,
     output logic                         busy_o,
+    output logic [MSHR_DEPTH-1:0]        mshr_busy_o,   // taken MSHRs, read by hierarchical name
 
     output logic [63:0]                  cnt_rd_hit_o,
     output logic [63:0]                  cnt_rd_merge_o,
     output logic [63:0]                  cnt_no_install_o
 );
+
+  for (genvar m = 0; m < MSHR_DEPTH; m++) begin : gen_mshr_busy
+    assign mshr_busy_o[m] = (i_core.mshr_q[m].state != 2'd0);
+  end
 
   vlsu_mem_req_t req;
   vlsu_mem_rsp_t rsp;

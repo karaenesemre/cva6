@@ -7,9 +7,14 @@
 //     request is accepted or when the beat is sent.
 //   - Several writes are under way at once; data_done, cmpl and release come with independent delays.
 //   - Snoops use the full handshake: responses are held back, so requests are too.
+//   - An external store reaches memory before its snoop, or, like a scalar store in the SoC, long after it. In the
+//     second case the bench behaves like vlsu_core and sends no requests until the data is there.
+//
+// Every line read must be one that a load waits for, no line is read twice at a time, and no MSHR may be left at the
+// end. Half of the phases use lines on both sides of a 4 KiB page boundary.
 //
 // Loads and written lines are checked against the history of every word: vl1d_word_history.h.
-// Fixed seeds: the same binary always gives the same run.
+// Fixed seeds: the same binary always gives the same run. Argument: seeds=<first>:<last>, default 1:3.
 
 #include <verilated.h>
 #include "Vtb_vl1d_wcb_core_wrap.h"
@@ -42,13 +47,16 @@ struct Bench : WordHistory {
     Tid tid[16];
     // Current request, external store and held read request
     bool req = false; Store rq{}; bool rq_store = false, rq_uc = false; uint64_t rq_addr = 0;
-    bool ext = false; uint64_t ext_word = 0;
+    bool ext = false, ext_late = false; uint64_t ext_word = 0;
+    // External store whose snoop goes first: data on its way to memory, which it reaches in cycle t once the snoop is answered
+    struct { bool on = false, answered = false; uint64_t word = 0, data = 0, t = 0; uint8_t be = 0; } late;
+    uint64_t last_ld = BASE;
     bool rd_held = false; uint64_t rd_addr = 0; unsigned rd_id = 0;
     uint64_t credit_t = 0; std::deque<uint64_t> uc_t;  // last cycle with credit, acceptance of the uncached stores
     // Per phase
-    unsigned lines = 8, p_req = 80, p_store = 50, p_uc = 5, p_mem = 70, p_rsp = 90, p_ext = 5, p_snp = 70, p_credit = 90, lat = 10;
+    unsigned lines = 8, p_req = 80, p_store = 50, p_uc = 5, p_mem = 70, p_rsp = 90, p_ext = 5, p_snp = 70, p_credit = 90, lat = 10, p_late = 0, first = 0;
     // Coverage
-    uint64_t n_ld = 0, n_st = 0, n_ooo = 0, n_mix = 0, n_wr2 = 0, n_snp = 0, n_snp_stall = 0, n_conf = 0, n_ext = 0, n_err = 0, n_uc = 0, n_reuse = 0;
+    uint64_t n_ld = 0, n_st = 0, n_ooo = 0, n_mix = 0, n_wr2 = 0, n_snp = 0, n_snp_stall = 0, n_conf = 0, n_ext = 0, n_err = 0, n_uc = 0, n_reuse = 0, n_late = 0, n_page = 0;
 
     explicit Bench(uint64_t s) : rng(s), seed(s) {}
     ~Bench() { dut->final(); delete dut; }
@@ -61,12 +69,14 @@ struct Bench : WordHistory {
     }
     uint64_t addr() {  // few lines, some of them in the same set
         const uint64_t l = rng() % lines;
-        return BASE + ((l & 7) + (l >> 3) * SETS) * 64 + 8 * (rng() % 8);
+        return BASE + (first + (l & 7) + (l >> 3) * SETS) * 64 + 8 * (rng() % 8);
     }
     void phase() {
         lines = 2 + rng() % 60;   p_req = 20 + rng() % 81; p_store = rng() % 101;     p_uc = rng() % 3 ? rng() % 4 : rng() % 50;
         p_mem = 10 + rng() % 91;  p_ext = rng() % 25;      p_snp = 10 + rng() % 91;   p_credit = rng() % 3 ? 100 : 10 + rng() % 60;
         p_rsp = rng() % 3 ? 100 : 20 + rng() % 80;         lat = 1 + rng() % 40;
+        first = rng() % 2 ? 60 : 0;  // 60: four lines at the end of a page, four at the start of the next
+        p_late = rng() % 4 ? 0 : 80;
     }
 
     void new_request() {
@@ -114,14 +124,27 @@ struct Bench : WordHistory {
         for (auto& o : writes) if (o.st != Write::CMPL) for (auto& s : o.stores) older(s);
     }
 
+    void check_line_read(uint64_t line) {
+        for (auto& o : reads) if (!o.uc && o.addr == line) fail("line 0x%llx is read twice at the same time", (unsigned long long)line);
+        bool wanted = false;
+        for (auto& x : tid) wanted |= x.busy && !x.store && !x.uc && (x.word & ~63ULL) == line;
+        if (!wanted) fail("read of line 0x%llx that no load waits for", (unsigned long long)line);
+        n_page += (line & 4095) == 4032;
+    }
+
     // The write must be the merge of the oldest stores to its line; those stores belong to it from now on
     void match(Write& w) {
         if (!take(w.line, w.data, w.strb, w.uc, w.stores)) fail("write id=%u line=0x%llx is not the merge of the accepted stores", w.id, (unsigned long long)w.line);
     }
 
     void step(bool traffic) {
-        if (!req && traffic && pct(p_req)) new_request();
-        if (!ext && traffic && pct(p_ext)) { ext = true; ext_word = addr(); }
+        if (!req && traffic && !late.on && !(ext && ext_late) && pct(p_req)) new_request();
+        if (!ext && !late.on && traffic && pct(p_ext)) {
+            ext = true; ext_word = addr(); ext_late = pct(p_late);
+            if (ext_late && pct(60)) ext_word = (last_ld & ~63ULL) + 64 + (ext_word & 56);  // the line after the last load
+        }
+        // The host also announces stores to lines nobody reads here: they only take the lookup port
+        if (ext_late && (ext || late.on) && !late.answered && snoops.size() < 3 && pct(40)) snoops.push_front({addr() + 0x100000, 0, 0});
         dut->req_valid_i    = req;
         dut->rsp_ready_i    = pct(p_rsp);
         dut->rd_req_ready_i = pct(p_mem);
@@ -206,17 +229,28 @@ struct Bench : WordHistory {
             if (rq_store) {
                 accept(rq); n_st++;
                 if (rq_uc) uc_t.push_back(cyc);
-            } else n_ld++;
+            } else { n_ld++; if (!rq_uc) last_ld = rq.word; }
             n_uc += rq_uc; req = false;
         }
 
         // ---- External store: held back while a line of the core conflicts ----
         n_conf += ext && dut->ext_st_conflict_o;
-        if (ext && !dut->ext_st_conflict_o) {
+        bool ld_open = req;
+        for (auto& t : tid) ld_open |= t.busy && !t.store;
+        if (ext && !dut->ext_st_conflict_o && !(ext_late && ld_open)) {  // a scalar store retires after all older loads
             if (answered_store_open(ext_word & ~63ULL)) fail("external store to 0x%llx passes an own store", (unsigned long long)ext_word);
             const uint8_t be = uint8_t(1 + rng() % 255);
-            put(ext_word, be, fresh(ext_word, be, rng()));
-            snoops.push_back({ext_word, seq, cyc + rng() % 8}); ext = false; n_ext++;
+            const uint64_t d = fresh(ext_word, be, rng());
+            if (ext_late) {
+                late = {true, false, ext_word, d, 0, be}; snoops.push_back({ext_word, 0, cyc}); n_late++;
+            } else {
+                put(ext_word, be, d); snoops.push_back({ext_word, seq, cyc + rng() % 8});
+            }
+            ext = false; n_ext++;
+        } else if (late.on && !late.answered && snoops.empty() && snp_wait.empty()) {
+            late.answered = true; late.t = cyc + rng() % 60;
+        } else if (late.on && late.answered && late.t <= cyc) {
+            put(late.word, late.be, late.data); word(late.word).snooped = seq; late.on = late.answered = false;
         }
 
         // ---- Reads ----
@@ -227,6 +261,7 @@ struct Bench : WordHistory {
             Read r{unsigned(dut->rd_req_id_o), bool(dut->rd_req_uncached_o), dut->rd_req_addr_o, {0}, pct(50), {}, cyc + 1 + rng() % lat};
             for (auto& o : reads) if (o.id == r.id) fail("read id=%u used twice", r.id);
             if (!r.uc && (r.addr & 63)) fail("line read is not aligned");
+            if (!r.uc) check_line_read(r.addr);
             if (!r.uc) for (unsigned b = 1; b < 8; b++) r.beats.push_back(b);
             for (unsigned b : r.beats) r.data[b] = value((r.addr & ~7ULL) + 8 * b);
             if (r.uc) check_uc_order(r.addr & ~7ULL);
@@ -281,7 +316,7 @@ struct Bench : WordHistory {
 
     bool idle() {
         for (auto& t : tid) if (t.busy) return false;
-        return !req && !ext && reads.empty() && writes.empty() && snoops.empty() && snp_wait.empty() && !dut->busy_o;
+        return !req && !ext && !late.on && !dut->mshr_busy_o && reads.empty() && writes.empty() && snoops.empty() && snp_wait.empty() && !dut->busy_o;
     }
     void drain() {
         p_mem = p_rsp = p_snp = p_credit = 100;
@@ -305,21 +340,24 @@ struct Bench : WordHistory {
             if (p % 4 == 3) drain();
         }
         drain();
-        for (auto v : {n_ooo, n_mix, n_wr2, n_snp_stall, n_conf, n_err, n_uc, n_reuse, uint64_t(dut->cnt_rd_hit_o), uint64_t(dut->cnt_rd_merge_o),
+        for (auto v : {n_ooo, n_mix, n_wr2, n_snp_stall, n_conf, n_err, n_uc, n_reuse, n_late, n_page, uint64_t(dut->cnt_rd_hit_o), uint64_t(dut->cnt_rd_merge_o),
                        uint64_t(dut->cnt_no_install_o)})
             if (v < 100) fail("the stimulus does not cover everything it should");
         std::printf("vl1d_core seed=%llu cycles=%llu loads=%llu stores=%llu uncached=%llu hits=%llu merges=%llu no_install=%llu beats_out_of_order=%llu "
-                    "writes_overlapping=%llu snoops=%llu snoop_stalls=%llu ext_stores=%llu ext_held=%llu errors=%llu\n",
+                    "writes_overlapping=%llu snoops=%llu snoop_stalls=%llu ext_stores=%llu ext_held=%llu late_data=%llu page_end_reads=%llu errors=%llu\n",
                     (unsigned long long)seed, (unsigned long long)cyc, (unsigned long long)n_ld, (unsigned long long)n_st, (unsigned long long)n_uc,
                     (unsigned long long)dut->cnt_rd_hit_o, (unsigned long long)dut->cnt_rd_merge_o, (unsigned long long)dut->cnt_no_install_o,
                     (unsigned long long)n_ooo, (unsigned long long)n_wr2, (unsigned long long)n_snp, (unsigned long long)n_snp_stall,
-                    (unsigned long long)n_ext, (unsigned long long)n_conf, (unsigned long long)n_err);
+                    (unsigned long long)n_ext, (unsigned long long)n_conf, (unsigned long long)n_late,
+                    (unsigned long long)n_page, (unsigned long long)n_err);
     }
 };
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
-    for (uint64_t seed : {1, 2, 3}) { Bench b(seed); b.run(200); }
+    unsigned long long lo = 1, hi = 3;
+    for (int i = 1; i < argc; i++) std::sscanf(argv[i], "seeds=%llu:%llu", &lo, &hi);
+    for (unsigned long long seed = lo; seed <= hi; seed++) { Bench b(seed); b.run(200); }
     std::printf("vl1d_core result=PASS\n");
     return 0;
 }
