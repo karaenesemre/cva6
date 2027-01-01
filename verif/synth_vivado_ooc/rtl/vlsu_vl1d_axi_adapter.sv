@@ -29,7 +29,7 @@ module vlsu_vl1d_axi_adapter
     parameter int unsigned AXI_ID_W           = 4,
     parameter bit          ENABLE_HOST_INVAL  = 1'b1,
     parameter bit          REQ_SKID           = 1'b1, // 1 = 2-entry registered mem_req skid, 0 = combinational
-    parameter bit          PREFETCH           = 1'b0, // 1 = next-line prefetch, inside the region below only
+    parameter bit          PREFETCH           = 1'b1, // 1 = next-line prefetch, inside the region below only
     parameter logic [63:0] PF_REGION_BASE     = 64'h8000_0000,  // ordinary memory, in whole 4 KiB pages
     parameter logic [63:0] PF_REGION_LENGTH   = 64'h4000_0000,
     parameter type         mem_req_t          = vlsu_mem_req_t,

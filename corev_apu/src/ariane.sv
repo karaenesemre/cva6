@@ -49,7 +49,7 @@ module ariane import ariane_pkg::*; #(
   parameter bit          ENABLE_VLSU_COALESCE = 1'b1,
   parameter int unsigned VLSU_COALESCE_WAIT   = 4,
   parameter bit          VLSU_MEM_BACKEND     = 1'b0, // 0=Shared HPDCache, 1=Private RO-vL1D AXI4
-  parameter bit          VLSU_VL1D_PREFETCH   = 1'b0  // Private RO-vL1D: next-line prefetch
+  parameter bit          VLSU_VL1D_PREFETCH   = 1'b1  // Private RO-vL1D: next-line prefetch
 ) (
   input  logic                         clk_i,
   input  logic                         rst_ni,

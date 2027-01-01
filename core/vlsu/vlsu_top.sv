@@ -32,7 +32,7 @@ module vlsu_top
     parameter int unsigned VL1D_WCB_DEPTH         = 4,
     parameter int unsigned VL1D_WCB_IDLE_FLUSH    = 96,
     parameter int unsigned VL1D_WCB_FULL_FLUSH    = 8,
-    parameter bit          VL1D_PREFETCH          = 1'b0,           // next-line prefetch of the private vL1D
+    parameter bit          VL1D_PREFETCH          = 1'b1,           // next-line prefetch of the private vL1D
     parameter logic [63:0] VL1D_PF_REGION_BASE    = 64'h8000_0000,  // ... in this region only: ordinary memory
     parameter logic [63:0] VL1D_PF_REGION_LENGTH  = 64'h4000_0000,
     // CVXIF Types

@@ -4,7 +4,8 @@
 #
 # Build the full-SoC Verilator model used by run_vlsu_bench.py.
 #   build_sim.sh <mdir> [vl1d|shared]     (JOBS=4 by default; SPIKE=<spike install prefix>;
-#   VFLAGS=-DVLSU_PRE_SKID_RTL when core/vlsu is checked out from before the mem_req skid)
+#   VFLAGS=-DVLSU_PRE_SKID_RTL when core/vlsu is checked out from before the mem_req skid;
+#   VFLAGS=-DVLSU_VL1D_NO_PREFETCH for a vL1D without its next-line prefetcher)
 set -euo pipefail
 R=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 MDIR=${1:?usage: build_sim.sh <mdir> [vl1d|shared]}

@@ -41,7 +41,7 @@ module vl1d_wcb_core
     parameter int unsigned DATA_W             = VLSU_DATA_W,
     parameter int unsigned TID_W              = VLSU_TID_W,
     parameter bit          REQ_SKID           = 1'b1, // 1 = 2-entry registered mem_req skid, 0 = combinational
-    parameter bit          PREFETCH           = 1'b0, // 1 = next-line prefetch
+    parameter bit          PREFETCH           = 1'b1, // 1 = next-line prefetch
     // Ordinary memory, in whole 4 KiB pages: nothing outside is prefetched, because a read there can have side effects
     parameter logic [63:0] PF_REGION_BASE     = 64'h8000_0000,
     parameter logic [63:0] PF_REGION_LENGTH   = 64'h4000_0000,

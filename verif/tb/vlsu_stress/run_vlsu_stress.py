@@ -197,8 +197,8 @@ def build_verilator(build_dir: Path, rebuild: bool = False, st_tids: int = 2) ->
 
 
 def build_verilator_vl1d(build_dir: Path, rebuild: bool = False, st_tids: int = 2, lockstep: str = "",
-                         prefetch: bool = False) -> Path:
-    obj_dir = build_dir / ("obj_vl1d" + (f"_st{st_tids}" if st_tids != 2 else "") + ("_lockstep" if lockstep else "") + ("_pf" if prefetch else ""))
+                         prefetch: bool = True) -> Path:
+    obj_dir = build_dir / ("obj_vl1d" + (f"_st{st_tids}" if st_tids != 2 else "") + ("_lockstep" if lockstep else "") + ("" if prefetch else "_nopf"))
     exe = obj_dir / "Vtb_vlsu_vl1d_stress_wrap"
     if exe.exists() and not rebuild:
         return exe
@@ -333,17 +333,19 @@ def main() -> int:
     )
     parser.add_argument("--st-tids", type=int, default=2, choices=[2, 3, 4], help="In-flight store TIDs (VLSU_ST_TIDS)")
     parser.add_argument("--lockstep", nargs="?", const=LOCKSTEP_REF, default="", metavar="COMMIT",
-                        help="vl1d_axi only: compare the adapter in every cycle with the one of COMMIT (default %(const)s)")
-    parser.add_argument("--prefetch", action="store_true", help="vl1d_axi only: build the adapter with PREFETCH=1")
+                        help="vl1d_axi only: compare the adapter in every cycle with the one of COMMIT (default %(const)s), "
+                             "which has no prefetcher, so this implies --no-prefetch")
+    parser.add_argument("--no-prefetch", action="store_true", help="vl1d_axi only: build the adapter with PREFETCH=0")
     args = parser.parse_args()
-    if args.prefetch and (args.backend != "vl1d_axi" or args.lockstep):
-        parser.error("--prefetch needs --backend vl1d_axi and no --lockstep")
+    if args.no_prefetch and args.backend != "vl1d_axi":
+        parser.error("--no-prefetch needs --backend vl1d_axi")
     if args.lockstep and args.backend != "vl1d_axi":
         parser.error("--lockstep needs --backend vl1d_axi")
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     if args.backend == "vl1d_axi":
-        exe = build_verilator_vl1d(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids, lockstep=args.lockstep, prefetch=args.prefetch)
+        exe = build_verilator_vl1d(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids, lockstep=args.lockstep,
+                                   prefetch=not (args.no_prefetch or args.lockstep))
     else:
         exe = build_verilator(BUILD_DIR, rebuild=args.rebuild, st_tids=args.st_tids)
     init_mem = make_initial_memory()

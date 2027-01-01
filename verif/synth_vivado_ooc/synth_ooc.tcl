@@ -5,8 +5,8 @@
 # Usage (batch):
 #   vivado -mode batch -source synth_ooc.tcl
 #   vivado -mode batch -source synth_ooc.tcl -tclargs xc7a200tfbg676-2 vlsu_ooc_top
-#   vivado -mode batch -source synth_ooc.tcl -tclargs xc7a100tcsg324-1 vlsu_subsys_ooc_top 1   (with the prefetcher)
-#   Default: xc7a100tcsg324-1, vlsu_subsys_ooc_top then standalone vlsu_core, PREFETCH=0
+#   vivado -mode batch -source synth_ooc.tcl -tclargs xc7a100tcsg324-1 vlsu_subsys_ooc_top 0   (without the prefetcher)
+#   Default: xc7a100tcsg324-1, vlsu_subsys_ooc_top then standalone vlsu_core, PREFETCH=1
 #
 # Usage (Vivado GUI Tcl Console):
 #   source <path>/verif/synth_vivado_ooc/synth_ooc.tcl
@@ -28,7 +28,7 @@ if {[info exists argc] && $argc >= 2 && [lindex $argv 1] ne ""} {
     set tops [split [lindex $argv 1] ","]
 }
 # 1 = build the private vL1D with its next-line prefetcher (not for the vlsu_core top)
-set prefetch 0
+set prefetch 1
 if {[info exists argc] && $argc >= 3 && [lindex $argv 2] ne ""} {
     set prefetch [lindex $argv 2]
 }

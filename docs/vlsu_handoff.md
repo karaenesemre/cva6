@@ -1,6 +1,6 @@
 # VLSU Devir Notu (Phase 4B ve bellek sıralama düzeltmeleri sonu)
 
-**Tarih:** 1 Ocak 2027. **Branch:** `exp/vlsu-portable-vl1d`. **Son RTL değişikliği:** vL1D'ye next-line prefetch (`d7a136099` ve sonrası), varsayılanı kapalı.
+**Tarih:** 1 Ocak 2027. **Branch:** `exp/vlsu-portable-vl1d`. **Son RTL değişikliği:** vL1D'nin next-line prefetch'i (`d7a136099` ve sonrası) artık varsayılan olarak açık.
 
 Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içindir. Sayıların tamamı [`vlsu_phase4b_report.md`](vlsu_phase4b_report.md) dosyasında, sıralama düzeltmeleri [`vlsu_memory_ordering_report.md`](vlsu_memory_ordering_report.md) dosyasında, önceki fazın sonuçları [`vlsu_phase4a_baseline.md`](vlsu_phase4a_baseline.md) dosyasındadır.
 
@@ -14,8 +14,9 @@ Bu dosya, işe başka bir bilgisayarda veya yeni bir konuşmada devam etmek içi
 - **Store kapısı yeniden yazıldı, davranış aynı.** Sıralama düzeltmeleriyle gelen `sel_store_req = req_store_valid && !host_order_stall` satırı alt sistemi 45,8'den 39,9 MHz'e düşürmüştü. Aynı koşul artık `req_store_valid` içinde.
 - **vL1D adaptörü ikiye ayrıldı, davranış aynı.** Dış portları ve parametreleri değişmedi; hızlı testlerin her cycle'ında `2ab40bc95` ile bütün çıkışları aynı. Adaptörün 7 mutantı yakalandı; L0 ve L80 benchmark'larında 742 değerin hepsi aynı. Ayrıntılar aşağıda, sentez bölüm 5, madde 1'de.
 - **vL1D denetimi lockstep'ten bağımsız.** Rastgele trafik her load'u kelimenin geçmişiyle, her AXI4 yazmasını kabul edilen store'larla karşılaştırıyor. `vl1d_sva.sv` AXI4, MSHR, WCB ve skaler store kurallarını denetliyor. Adaptörün zamanlaması bilerek değişince de geçerli kalıyorlar: repo dışındaki erken cevap ve next-line prefetch prototipleri bu denetimlerden geçti, bozuk veri orada da yakalandı.
-- **vL1D'de next-line prefetch var, varsayılanı kapalı (`PREFETCH = 0`).** Kapalıyken adaptörün çıkışları hızlı testlerin her cycle'ında `2ab40bc95` ile aynı. Açıkken hızlı testler ve SoC `L0` testleri geçiyor, denetimde DRAM'den farklı satır çıkmadı. Benchmark ve sentez ölçütleri tuttu (bölüm 6, madde 1); varsayılanı açma kararı kullanıcıda. Kurallar ve kısıt aşağıda.
-- **Sıradaki iş:** `PREFETCH = 1` ile SoC testleri `L20`-`L80`'de, sonra varsayılanı açma kararı (bölüm 6).
+- **vL1D'nin next-line prefetch'i varsayılan olarak açık (`PREFETCH = 1`, 1 Ocak 2027).** SoC testleri (14 program ve 10 rastgele seed) `L20`, `L40`, `L80` `serial` ve `L80` `pipelined`'da 96/96 geçti; `L0`'da 14/14. Hiçbirinde DRAM'den farklı cache satırı çıkmadı. Ortalama kazanç %2,2 ile %10,9 arasında, WNS değişmedi (bölüm 6, madde 1). Kurallar ve kısıt aşağıda.
+- **`PREFETCH = 0` desteklenmeye devam ediyor.** Adaptörün çıkışları hızlı testlerin her cycle'ında `2ab40bc95` ile aynı. Lockstep testleri bu yüzden prefetch kapalı koşar.
+- **Sıradaki iş:** kullanıcı kararı bekleniyor (bölüm 6, madde 1).
 
 ### vL1D modülleri
 
@@ -39,10 +40,10 @@ Bir load satırı ıskaladığında, ya da önceden getirilmiş bir satırı ilk
 
 | Yer | Parametre |
 |---|---|
-| `vlsu_vl1d_axi_adapter` | `PREFETCH` (0), `PF_REGION_BASE` (`0x8000_0000`), `PF_REGION_LENGTH` (`0x4000_0000`) |
+| `vlsu_vl1d_axi_adapter` | `PREFETCH` (1), `PF_REGION_BASE` (`0x8000_0000`), `PF_REGION_LENGTH` (`0x4000_0000`) |
 | `vlsu_top` | `VL1D_PREFETCH`, `VL1D_PF_REGION_BASE`, `VL1D_PF_REGION_LENGTH`, aynı varsayılanlarla |
-| `ariane` | `VLSU_VL1D_PREFETCH` (0). Bölgeyi `CVA6Cfg`'nin ilk cached bölgesinden alır; bu SoC'de DRAM'in kendisi |
-| SoC simülatörü | `VFLAGS=-DVLSU_VL1D_PREFETCH` ile açılır |
+| `ariane` | `VLSU_VL1D_PREFETCH` (1). Bölgeyi `CVA6Cfg`'nin ilk cached bölgesinden alır; bu SoC'de DRAM'in kendisi |
+| SoC simülatörü | Açık; `VFLAGS=-DVLSU_VL1D_NO_PREFETCH` ile kapatılır |
 
 Prefetch yalnızca şu koşullarda yapılır:
 
@@ -99,6 +100,7 @@ Seçilmiş sonuçlar (cycle, seri gecikme):
 | Cache, WCB ve MSHR boyutları değişmedi | Küçültme Phase 6'ya bırakıldı |
 | Next-line prefetch seçildi; stream buffer ve AXI4 `WRAP` iptal | Prototip ölçümlerine göre (1 Ocak 2027) |
 | Prefetch için %2 sınırının tek istisnası `short_vl1_m1` | Kullanıcı kabul etti; diğer testlerde sınır geçerli |
+| Prefetch varsayılan olarak açık | Kullanıcı onayladı (1 Ocak 2027); benchmark, sentez ve `L0`-`L80` SoC testleri temiz |
 | Early restart prefetch'in benchmark ve sentezinden sonra | `mask_e32_50` kaybının nedeni de o adımda incelenecek |
 
 ## 4. Çalışma kuralları
@@ -130,15 +132,16 @@ Süre tahmini için ölçülen değerler (30 Aralık 2026, 16 GB RAM, i7-12700H,
 
 1. **Zamanlama (en önemlisi).** Vivado 2023.2, `xc7a100tcsg324-1`, 20 ns, yalnızca sentez sonrası, `vlsu_subsys_ooc_top`:
 
-   | | 4A | 4B | Sıralama + Tree-PLRU | Yeni store kapısı | vL1D ayrımı |
-   |---|---:|---:|---:|---:|---:|
-   | WNS (ns) | -2,216 | -1,845 | -5,078 | -1,960 | **-1,987** |
-   | Tahmini Fmax (MHz) | 45,0 | 45,8 | 39,9 | 45,5 | **45,5** |
-   | Hatalı endpoint | 4.522 | 4.626 | 6.021 | 5.272 | **5.637** |
-   | LUT | 20.105 | 21.818 | 23.432 | 23.240 | **23.266** |
-   | Flip-flop | 16.570 | 17.102 | 17.093 | 17.106 | **17.126** |
+   | | 4A | 4B | Sıralama + Tree-PLRU | Yeni store kapısı | vL1D ayrımı | Prefetch açık |
+   |---|---:|---:|---:|---:|---:|---:|
+   | WNS (ns) | -2,216 | -1,845 | -5,078 | -1,960 | -1,987 | **-1,987** |
+   | Tahmini Fmax (MHz) | 45,0 | 45,8 | 39,9 | 45,5 | 45,5 | **45,5** |
+   | Hatalı endpoint | 4.522 | 4.626 | 6.021 | 5.272 | 5.637 | **5.637** |
+   | LUT | 20.105 | 21.818 | 23.432 | 23.240 | 23.266 | **22.997** |
+   | Flip-flop | 16.570 | 17.102 | 17.093 | 17.106 | 17.126 | **17.377** |
 
-   - En kötü iç yol: `iq_q` -> `cq_q[waiters]`, -1,987 ns. `vlsu_core` -> skid +2,367 ns, bellek yanıtı -> skid +6,718 ns, skid -> cache/WCB +9,803 ns.
+   - Ayrımda en kötü iç yol: `iq_q` -> `cq_q[waiters]`, -1,987 ns. `vlsu_core` -> skid +2,367 ns, bellek yanıtı -> skid +6,718 ns, skid -> cache/WCB +9,803 ns.
+   - "Prefetch açık" sütununda yanıt yolunun payı azaldı: bellek yanıtı -> skid +5,817 ns, vL1D -> `vlsu_core` +0,194 ns (ayrımda +1,095). LUT farkı sentezin oynaklığı; aynı davranıştaki `PREFETCH = 0` 24.144 LUT çıktı.
    - vL1D ayrımı en kötü yolu değiştirmedi: yol değişmeyen `vlsu_core` içinde, mantık gecikmesi aynı, 0,027 ns fark tahmini kablo gecikmesinden. TNS -6.514'ten -6.380 ns'ye iyileşti. Hatalı endpoint'lerdeki 365 artışın yeri incelenmedi; kullanıcı farkı kabul etti.
    - Kapının eski yazımında Vivado `st_war_blocked` hesabını seri bir LUT zinciri olarak kuruyor. Kapı kaldırılınca WNS 4B ile birebir aynı oluyor, yani neden kesin.
    - Kazanç Vivado'nun sentez kararına bağlı. `vlsu_core` tek başına sentezlenirken kapı kapalı olduğu için sorunu göstermiyor; her RTL değişikliğinden sonra `vlsu_subsys_ooc_top` sonucuna da bakılmalı.
@@ -157,15 +160,15 @@ Süre tahmini için ölçülen değerler (30 Aralık 2026, 16 GB RAM, i7-12700H,
 
 ## 6. Sıradaki adımlar
 
-1. **Prefetch'in varsayılanına karar ver (kullanıcı onayı bekliyor).** Ölçütler `e80dfcb0f` RTL'i ile tuttu:
+1. **Prefetch kapandı, sonraki ana adıma karar ver (kullanıcı onayı bekliyor).** Ölçümler `e80dfcb0f` RTL'i ile, varsayılan dışında aynı kod:
    - **Benchmark (50 test, `PREFETCH = 1`'in `0`'a göre ortalaması):** L0 -%2,2, L20 -%7,9, L40 -%5,7, L80 `serial` -%3,0, L80 `pipelined` -%10,9. %2'yi aşan tek yavaşlama kabul edilen `short_vl1_m1`: en fazla +%10,7 (L40, 96 cycle).
    - **Sentez:** WNS iki durumda da -1,987 ns. Flip-flop +250. TNS -6.734'ten -6.985 ns'ye kötüleşti; fark MSHR'dan VRF'e giden yanıt yolunda.
-   - **Eksik:** bu RTL'de SoC testleri `PREFETCH = 1` ile yalnızca L0'da koşuldu. Varsayılan açılmadan önce L20-L80 (20-40 dakika).
-   - Kapandıktan sonra `mask_e32_50` iz incelemesi, ardından early restart.
-2. **RTL değişince Vivado sentezini yenile.** `verif/synth_vivado_ooc/` son RTL ile senkron ve tek başına yeterli. İkinci komut prefetch açık; raporlar aynı klasöre yazıldığı için paketi her koşuda yeni bir klasöre kopyala:
+   - **SoC testleri:** `L20`-`L80`'de 96/96, 0 DRAM farkı.
+   - Seçenekler: vL1D'yi dondurup gerçek VRF ve datapath'e geçmek, ya da önce `mask_e32_50` iz incelemesi ve early restart.
+2. **RTL değişince Vivado sentezini yenile.** `verif/synth_vivado_ooc/` son RTL ile senkron ve tek başına yeterli. Prefetch açık gelir, ikinci komut kapalısı; raporlar aynı klasöre yazıldığı için paketi her koşuda yeni bir klasöre kopyala:
    ```powershell
    vivado -mode batch -nojournal -nolog -source synth_ooc.tcl
-   vivado -mode batch -nojournal -nolog -source synth_ooc.tcl -tclargs xc7a100tcsg324-1 vlsu_subsys_ooc_top 1
+   vivado -mode batch -nojournal -nolog -source synth_ooc.tcl -tclargs xc7a100tcsg324-1 vlsu_subsys_ooc_top 0
    ```
    Önce `reports/summary.txt`, sonra `reports/vlsu_subsys_ooc_top/timing_skid_paths.rpt` ve `reports/vlsu_core/timing_summary.rpt` dosyalarına bak.
 3. **Sonucu bölüm 5, madde 1'deki tabloyla karşılaştır.**
@@ -198,17 +201,16 @@ python3 verif/tb/vlsu_stress/run_vlsu_stress.py --rebuild --backend direct
 # Rastgele trafik ayrıca bozuk okuma verisi, bozuk yazma verisi ve atlanan snoop ile koşulur; bu üç koşunun hata vermesi beklenir.
 # _pf ile bitenler PREFETCH=1; onlarda referans RTL'de prefetch olmadığı için lockstep yok.
 python3 verif/tb/vlsu_stress/run_vl1d_quick.py
-# Aynı karşılaştırma stress içinde: run_vlsu_stress.py --rebuild --backend vl1d_axi --lockstep. Prefetch açık: --prefetch (lockstep ile birlikte olmaz)
+# Aynı karşılaştırma stress içinde: run_vlsu_stress.py --rebuild --backend vl1d_axi --lockstep (prefetch'i kapatır). Yalnızca kapatmak için: --no-prefetch
 # Order-sync (yaklaşık 1 dakika, result=PASS beklenir)
 PYTHONPATH=verif/tb/vlsu_stress python3 -c 'import run_mutation_test as m; ok, exe, log = m.build_order_sync_tb(m.VLSU_SRC_DIR, m.REPO_DIR / "build/order_sync", 4); print(exe if ok else log)'
 build/order_sync/Vtb_vlsu_order_sync
-# SoC L0 fonksiyonel testleri (14 program, rastgele seed yok; vL1D kuralları bağlı)
-VFLAGS="$PWD/verif/tb/vlsu_stress/vl1d_sva.sv" verif/tb/vlsu_bench/build_sim.sh build/sim_quick
+# SoC L0 fonksiyonel testleri (14 program, rastgele seed yok; vL1D kuralları bağlı, cache satırları DRAM ile karşılaştırılır).
+# Loglardaki [vl1d_dram] satırında bad=0 olmalı.
+VFLAGS="$PWD/verif/tb/vlsu_stress/vl1d_sva.sv $PWD/verif/tb/vlsu_bench/vl1d_dram_check.sv" verif/tb/vlsu_bench/build_sim.sh build/sim_quick
 python3 verif/tb/vlsu_bench/run_vlsu_bench.py --sim quick=build/sim_quick/Variane_testharness --out build/quick --lat 0 --set tests
-# Prefetch açık, cache satırları DRAM ile karşılaştırılarak: build_sim.sh'tan önce. Loglardaki [vl1d_dram] satırında bad=0 olmalı.
-export VFLAGS="-DVLSU_VL1D_PREFETCH $PWD/verif/tb/vlsu_stress/vl1d_sva.sv $PWD/verif/tb/vlsu_bench/vl1d_dram_check.sv"
 # Aynı testler SoC içinde lockstep ile (PREFETCH=0): build_sim.sh'tan önce
-export VFLAGS=$(python3 -c "import sys; sys.path.insert(0,'verif/tb/vlsu_stress'); import run_vlsu_stress as s; print(*s.lockstep_files(s.REPO_DIR / 'build/soc_lockstep'))")
+export VFLAGS="-DVLSU_VL1D_NO_PREFETCH $(python3 -c "import sys; sys.path.insert(0,'verif/tb/vlsu_stress'); import run_vlsu_stress as s; print(*s.lockstep_files(s.REPO_DIR / 'build/soc_lockstep'))")"
 ```
 
 Ağır testler (yalnızca kullanıcı isterse veya onaylarsa, bölüm 4):

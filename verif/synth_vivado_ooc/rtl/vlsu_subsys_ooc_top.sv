@@ -28,7 +28,7 @@ module vlsu_subsys_ooc_top
     parameter int unsigned WCB_IDLE_FLUSH_CYC     = 96,
     parameter int unsigned WCB_FULL_FLUSH_CYC     = 8,
     parameter bit          ENABLE_HOST_INVAL      = 1'b1,
-    parameter bit          PREFETCH               = 1'b0,
+    parameter bit          PREFETCH               = 1'b1,
     parameter int unsigned ADDR_W                 = VLSU_ADDR_W,
     parameter int unsigned DATA_W                 = VLSU_DATA_W,
     parameter int unsigned TID_W                  = VLSU_TID_W,
