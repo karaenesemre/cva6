@@ -40,6 +40,7 @@ module vl1d_wcb_core
     parameter int unsigned DATA_W             = VLSU_DATA_W,
     parameter int unsigned TID_W              = VLSU_TID_W,
     parameter bit          REQ_SKID           = 1'b1, // 1 = 2-entry registered mem_req skid, 0 = combinational
+    parameter bit          PREFETCH           = 1'b0, // 1 = next-line prefetch
     parameter type         mem_req_t          = vlsu_mem_req_t,
     parameter type         mem_rsp_t          = vlsu_mem_rsp_t,
     // Derived, do not override
@@ -126,6 +127,10 @@ module vl1d_wcb_core
     input  logic                              snp_rsp_ready_i,
 
     input  logic                              drain_i,            // write out all WCB lines now
+
+    // No accepted store of another agent is still on its way to memory. Such a store may have sent its snoop already,
+    // so nothing would remove an old line that a prefetch reads now. Demand loads are held back by the VLSU itself.
+    input  logic                              pf_allow_i,
 
     // Oldest retired store / AMO that another agent still holds back. It must not reach memory before older vector
     // data of the same line: conflict stays high until wr_cmpl_i of that line, and the line is drained at once.
@@ -414,7 +419,7 @@ module vl1d_wcb_core
   /* verilator lint_off UNUSEDSIGNAL */
   logic unused_subline_bits;
   assign unused_subline_bits = &{1'b0, snp_req_addr_i[BYTE_OFF_W-1:0],
-                                 ext_st_addr_i[BYTE_OFF_W-1:0], skid_req.bufferable};
+                                 ext_st_addr_i[BYTE_OFF_W-1:0], skid_req.bufferable, pf_allow_i};
   /* verilator lint_on UNUSEDSIGNAL */
 
   // Per-way 1D distributed tag RAM (2 async read ports, 1 reset-free sync write port)
@@ -1146,7 +1151,16 @@ module vl1d_wcb_core
       if (rd_rsp_valid_i) begin
         mshr_data_q[rd_rsp_id_i][rd_rsp_beat_i] <= rd_rsp_data_i;
         if (rd_rsp_err_i)  mshr_q[rd_rsp_id_i].err_mask[rd_rsp_beat_i] <= 1'b1;
-        if (rd_rsp_last_i) mshr_q[rd_rsp_id_i].state                 <= MSHR_DRAIN_RSP;
+        if (rd_rsp_last_i) begin
+          // A prefetch that no load has joined, not even in this cycle, has nothing to answer
+          if (PREFETCH && (mshr_q[rd_rsp_id_i].waiter_mask == '0) &&
+              !(load_merge_fire && (mshr_merge_idx == rd_rsp_id_i))) begin
+            mshr_q[rd_rsp_id_i].state      <= MSHR_FREE;
+            mshr_q[rd_rsp_id_i].no_install <= 1'b0;
+          end else begin
+            mshr_q[rd_rsp_id_i].state <= MSHR_DRAIN_RSP;
+          end
+        end
       end
 
       // -----------------------------------------------------------------------

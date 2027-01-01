@@ -151,6 +151,7 @@ struct Bench : WordHistory {
         dut->wr_req_ready_i = pct(p_mem);
         dut->uc_wr_credit_i = pct(p_credit);
         dut->drain_i        = pct(traffic ? 2 : 100);
+        dut->pf_allow_i     = !late.on && pct(90);
         dut->ext_st_valid_i = ext;
         dut->ext_st_addr_i  = ext ? ext_word : addr();
 

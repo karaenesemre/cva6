@@ -217,6 +217,7 @@ module vlsu_vl1d_axi_adapter
       .snp_rsp_valid_o     (snp_rsp_valid),
       .snp_rsp_ready_i     (snp_rsp_ready),
       .drain_i             (host_drain_wcb_i),
+      .pf_allow_i          (1'b0),
       .ext_st_valid_i      (host_st_valid_i),
       .ext_st_addr_i       (host_st_addr_i),
       .ext_st_conflict_o   (host_st_conflict_o),

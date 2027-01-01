@@ -68,6 +68,7 @@ module tb_vl1d_wcb_core_wrap
     input  logic                         snp_rsp_ready_i,
 
     input  logic                         drain_i,
+    input  logic                         pf_allow_i,
     input  logic                         ext_st_valid_i,
     input  logic [VLSU_ADDR_W-1:0]       ext_st_addr_i,
     output logic                         ext_st_conflict_o,
