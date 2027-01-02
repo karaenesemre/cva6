@@ -2,7 +2,7 @@
 # Copyright 2026
 # SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
 """Generate deterministic RVV programs for the 8 B beat path of vlsu_core (S13-S21), its two VRF write ports (S22-S23)
-and its operand reads (S24), and for the VRF accesses of the sequencer (S25).
+and its operand reads (S24), for the VRF accesses of the sequencer (S25), and for deadlocks (S26).
 
   S13  every EEW x base offset 0..7, loads then stores, whole groups and vstart resumes
   S14  masked stores and loads whose masks leave runs of empty 8 B words, across LMUL registers
@@ -17,6 +17,9 @@ and its operand reads (S24), and for the VRF accesses of the sequencer (S25).
        and kills, next to VALU work that reads the same banks; no two index words of a register are alike
   S25  vmv.x.s and vmv.s.x back to back with loads, stores and VALU work on the same few registers, with kills and
        vl = 0. The testbench compares the scalar result of every vmv.x.s
+  S26  chains of loads and stores in which every access overlaps the one before and so waits for it, with up to four
+       loads and four stores at once and no register in common. Many responses need several write cycles. A cycle in
+       the waiting ends in the deadlock timeout of the testbench
 
 Each loaded register group is dumped with vs<n>r into a log area, so a wrong byte is visible even
 if a later instruction overwrites the register.
@@ -393,11 +396,66 @@ def scalar_moves(seed, cases=120):                                    # S25
     return g
 
 
+def wait_chains(seed, cases=20):                                      # S26
+    g = Prog(seed)
+    r = g.r
+    # Table of byte offsets for the gathers and scatters, close together so that elements share their memory words
+    words = 24
+    g.vtype(8, 0, 1)
+    for w in range(words):
+        g.p(f"li t3, {sum(r.randrange(r.choice([4, 16, 48])) << k for k in range(0, 64, 8)):#x}")
+        g.p("vmv.v.x v4, t3")
+        g.p(f"li a1, {BASE + WORK + 8 * w:#x}")
+        g.p("vse64.v v4, (a1)")
+    for _ in range(cases):
+        g.vtype(8, 0)
+        g.p(f"li a1, {BASE + WORK + 8 * r.randrange(words - 7):#x}")
+        g.p("vle64.v v4, (a1)")
+        sew = r.choice([1, 1, 2, 4, 8])
+        vl = g.vtype(sew, 0, r.choice([VLENB // sew, VLENB // sew, r.randint(1, VLENB // sew)]))
+        if r.random() < 0.3:
+            g.rand_mask()
+        pos = r.randint(WORK + 0x200, WORK_END - 0x400)
+        n = r.randint(6, 12)
+        # The testbench follows an ordered load by its addresses only, so it must be the only load of its chain
+        ordered = r.randrange(n) if r.random() < 0.25 else None
+        for k in range(n):
+            load = (k % 2 == 0) if r.random() < 0.85 else r.random() < 0.5
+            if ordered is not None:
+                load = k == ordered
+            nf = r.choice([1, 2, 3, 4])
+            vreg = 8 + 4 * (k // 2 % 4) if load else 24 + r.randint(0, 8 - nf)
+            vm = "" if r.random() < 0.75 else ", v0.t"
+            seg = f"seg{nf}" if nf > 1 else ""
+            g.p(f"li a1, {BASE + pos:#x}")
+            kind = 6 if k == ordered else r.randrange(8)
+            if kind < 3:
+                ff = "ff" if load and r.random() < 0.4 else ""
+                op = f"v{'l' if load else 's'}{seg}e{sew * 8}{ff}.v v{vreg}, (a1){vm}"
+                span = nf * sew * vl
+            elif kind < 6:
+                st = r.choice([0, 1, sew, nf * sew, nf * sew + 1]) if load else r.choice([nf * sew, nf * sew + 1])
+                g.p(f"li a2, {st}")
+                op = f"v{'l' if load else 's'}s{seg}e{sew * 8}.v v{vreg}, (a1), a2{vm}"
+                span = st * (vl - 1) + nf * sew
+            else:
+                order = "ox" if k == ordered or not load and r.random() < 0.5 else "ux"
+                op = f"v{'l' if load else 's'}{order}{seg}ei8.v v{vreg}, (a1), v4{vm}"
+                span = 128
+            g.label(r.choice([1, 2, 6]) if r.random() < 0.05 else 0)
+            g.p(op)
+            pos = max(WORK + 8 * words, min(WORK_END - 0x240, pos + r.randint(-16, max(1, min(span, 64)))))
+        for v in (8, 12, 16, 20):
+            g.dump(v, 4)
+    return g
+
+
 PROGRAMS = [("S13_beat_matrix", matrix, 13), ("S14_beat_masked_holes", masked, 14),
             ("S15_beat_vstart_scaling", scaling, 15)] + \
            [(f"S{16 + k}_beat_random{k}", rand_mix, 1600 + k) for k in range(6)] + \
            [("S22_beat_fault_only_first", fault_only_first, 22), ("S23_beat_write_ports", write_ports, 23),
-            ("S24_beat_store_operands", store_operands, 24), ("S25_beat_scalar_moves", scalar_moves, 25)]
+            ("S24_beat_store_operands", store_operands, 24), ("S25_beat_scalar_moves", scalar_moves, 25),
+            ("S26_beat_wait_chains", wait_chains, 26)]
 
 
 def write_programs(out: Path):

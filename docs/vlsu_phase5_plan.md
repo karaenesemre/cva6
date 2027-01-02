@@ -1,6 +1,6 @@
 # Faz 5 karar notu: gerçek VRF ve vektör datapath'i
 
-**Tarih:** 2 Ocak 2027. **Durum:** dört karar onaylandı, adım 1-4 bitti. Adım 5 ayrı onay bekliyor. Tam VPU 200T'de 43,5 MHz (WNS -2,975 ns), 30.168 LUT. vL1D `a24ac6a7a`'da donduruldu. **Hız tabanı:** adım 3'ün L0 tablosu (aşağıda); ondan önceki karşılaştırmalar `a24ac6a7a`'ya göre.
+**Tarih:** 2 Ocak 2027. **Durum:** dört karar onaylandı, adım 1-5 bitti. Adım 6 ayrı onay bekliyor. Tam VPU'nun iç yolları 200T'de 50 MHz'i geçti (en kötüsü +0,920 ns, yalnızca sentez sonrası), 31.683 LUT. vL1D `a24ac6a7a`'da donduruldu. **Hız tabanı:** adım 3'ün L0 tablosu (aşağıda); ondan önceki karşılaştırmalar `a24ac6a7a`'ya göre.
 **[Ö]** ölçüm, **[T]** RTL okumasına dayanan tahmin. Hız sayıları SoC benchmark'larının L0 loglarından, `PREFETCH = 1`, bütün program.
 
 ## Onaylanan kararlar
@@ -205,6 +205,75 @@ L0 benchmark'larının tamamı (7 uygulama, 43 mikro bölge), `vlsu_core`'un yaz
 - **SoC L0** iki arka uçta 14/14, DRAM farkı 0, assertion hatası yok. 47 mutant koşulmadı; hepsinin çıpaları RTL'de yerinde.
 - **Bağımsız inceleme:** üç ajan kodu ayrı ayrı inceledi. `vlsu_core` değişikliğinde ve sonraki düzeltmelerde hata çıkmadı (ikincisi 450 rastgele programla eski RTL'e karşı da denendi). Yol üstünde bulunanlar düzeltildi: `host_issue_ready_o` üzerinden gerçek bir kombinasyonel döngü ve VRF birim testinde bir denetim boşluğu. Bu adımdan eski iki hata da bulundu, bu commit'te düzeltilmedi: maskeli fault-only-first load ve bekleyen `vstart` ile `vredsum` (`docs/vlsu_handoff.md`, bölüm 5, madde 10 ve 11).
 
+## Adım 5 sonucu: load yolunun zamanlama kesimleri [Ö]
+
+`vlsu_core.sv` ve `vpu_sequencer.sv` değişti. vL1D, HPDCache, VRF ve VALU değişmedi.
+
+### Kesim A
+
+- **Yanıtın bitişi (-2,975 ns'lik zincir):** bir yanıtın word'leri tek select çevrimine sığmıyorsa (ikiden çok VRF word'ü, ya da aynı bankada iki word) yalnızca "yanıt bitti" bilgisi register'dan geçer (`wr_fin_q`). CQ girişi ve `pend_zero` 1 çevrim geç açılır, word'lerin VRF'e yazılma hızı değişmez. Diğer yanıtlar ilk select çevriminde biter (`sel_fin`), gecikmeleri değişmedi.
+- **İstek zinciri (-1,137 ns):** `pending_cnt` yeni parçaları ve biten yanıtları bir çevrim sonra, register'dan alır. `pend_zero` yine de her çevrimde doğrudur: yeni parça varsa zaten 0'dır, yoksa o çevrimin yanıtı son parçaları getirdiyse 1 olur. Ek çevrim yok.
+
+### Çevrim eklemeyen kısaltmalar
+
+Kesim A tek başına yetmedi: ilk sentez -2,415 ns verdi. Adım 4'ün yol listesi her uç için yalnızca en kötü başlangıcı gösteriyordu, kesilen zincirin arkasındaki `iq_q -> expand_cnt` yolu (-0,459 ns) bu yüzden görülmemişti. Ayrıca Vivado, adım 4'te sınırda geçen yolları bu kez seri LUT zinciri olarak kurdu.
+
+| Yol | Yalnız kesim A | **Son** | Değişiklik |
+|---|---:|---:|---|
+| Komut -> store adres aralığı (`max_word`) | -2,415 | **> +1,5** | Micro-op alanları doğrudan komut bitlerinden; yasallık kontrolünü beklemez. İndeksli load'da register çakışması iki karşılaştırma, iki 32 bitlik maske değil |
+| `iq_q` -> adres hesabı -> `expand_cnt` | -2,307 | **> +1,5** | `iq_exp_active` tek LUT; her load'un indeks RAM'i seçimden önce okunur; store adres karşılaştırması paralel |
+| vL1D yanıtı -> `pending_cnt` | -1,520 | **> +1,5** | Yanıttaki parça sayısı load başına register'da (`iq_cnt`), popcount yok |
+| Komut -> scoreboard | -0,196 | **> +1,5** | Load/store register çakışması yasallığın arkasında değil, yanında hesaplanır |
+| Host girişi -> `host_issue_ready_o` | (-0,062, ikinci sentez) | **+1,726** | Aynı değişiklik |
+
+"> +1,5": sentez sorgusu 1,5 ns'den kısa kalan bütün iç uçları listeliyor, bunlar listede yok.
+
+### Hız (L0, `PREFETCH = 1`)
+
+| Uygulama | Adım 3 | Adım 4 | **Adım 5** | Adım 4'e göre | Adım 3'e göre |
+|---|---:|---:|---:|---:|---:|
+| `iaxpy` | 8.351 | 8.352 | **8.352** | 0 | +%0,01 |
+| `rgb2gray` | 9.014 | 9.014 | **9.015** | +1 (+%0,01) | +%0,01 |
+| `sparse_gcs` | 13.595 | 13.596 | **13.596** | 0 | +%0,01 |
+| `spmv` | 14.269 | 14.269 | **14.269** | 0 | %0,00 |
+| `thrash_mix_modeA` | 16.008 | 16.008 | **16.008** | 0 | %0,00 |
+| `thrash_mix_modeB` | 62.407 | 62.761 | **62.761** | 0 | +%0,57 |
+| `transpose` | 16.371 | 16.371 | **16.379** | +8 (+%0,05) | +%0,05 |
+
+- **Mikro testlerin 43 bölgesi adım 4 ile çevrimi çevrimine aynı.** `instret` her satırda aynı.
+- %2 sınırı (taban adım 3) aşılmadı; en büyük fark `thrash_mix_modeB`'de ve adım 4'ten geliyor.
+- `rgb2gray` ve `transpose`'daki küçük fark, tek select çevrimine sığmayan yanıtların ek çevriminden gelir; diğer değişiklikler çevrim eklemiyor.
+
+### Sentez
+
+`vlsu_ooc_top`, `xc7a200tsbg484-1`, 20 ns, tek iş parçacığı, yalnızca sentez sonrası (yerleştirme yapılmadı).
+
+| | Adım 4 | **Adım 5** |
+|---|---:|---:|
+| **En kötü iç yol** | -2,975 ns | **+0,920 ns** (yaklaşık 52,4 MHz) |
+| Hatalı iç endpoint | 468 | **0** |
+| Bütün endpoint'ler: WNS / TNS / hatalı | -2,975 / -577 ns / 525 | -1,420 / -79 ns / 57 |
+| LUT / LUTRAM | 30.168 / 1.812 | **31.683 / 1.944** (200T'nin %24'ü) |
+| FF | 20.969 | **20.979** |
+| BRAM / DSP | 7,5 / 10 | **7,5 / 10** |
+| Latch / kombinasyonel döngü | 0 / 0 | **0 / 0** |
+
+- **Kalan 57 hatalı uç SoC'de bağlı olmayan çıkışlar:** `vlsu_st_addr_o` (56) ve `vlsu_st_addr_valid_o` (1). OOC sarmalayıcısı onlara da 3 ns çıkış gecikmesi verdiği için görünüyorlar.
+- **Payı en az olan iç yollar:** kalan word seçimi -> `wr_more_q` / `wr_fin_q` +0,920 ns, store verisi kuyruğu (`sd_cnt_q`, `sd_rptr_q`) +1,215 ns, store `cur_addr` CE +1,468 ns. İlki daralırsa waiter'ların yazma aşamasına kopyalanması (yaklaşık 220 FF) yolu kısaltır.
+- **VRF aynı kaldı:** 288 RAM64M, 3 kopya × 4 bankanın her birinde tek yazma portu; 708 FF. LUTRAM artışı load başına ayrılan indeks RAM'lerinden.
+- **Pay yerleştirme için az.** Yerleştirme sonrası değer ölçülmedi; kartta CVA6 için zaten 25 MHz planlanıyor.
+
+### Doğrulama
+
+- **Çevrim eşitliği:** kısaltmalar davranışı değiştirmemeli. Stress'in 416 koşusunda (26 program × 4 tohum, iki arka uç, normal ve `--vrf-stall`) çevrim sayıları yalnız kesim A'lı RTL ile aynı. Eski ve yeni sequencer aynı rastgele girişlerle yan yana 12 milyon çevrim koştu; geçerli çıkışların hiçbirinde fark yok.
+- **Stress** dört yapılandırmada 104/104, VALU 12/12, VRF 4/4, order-sync geçti.
+- **Yeni S26 programı (deadlock):** birbirini bekleyen load ve store zincirleri, segment, stride, gather, fault-only-first, maske ve iptal ile. Load'un store'u, store'un daha eski load'u beklediği durum binlerce çevrim oluşuyor.
+- **Yeni assertion'lar:** `pending_cnt`, `pend_zero` ve `iq_cnt` CQ'daki waiter'larla karşılaştırılır; VRF beklerken yazma aşamasının verisi değişmemeli; isteği olmayan yanıt gelmemeli.
+- **Elle bozulan 18 kopyanın hepsi yakalandı** (6'sı yalnız kesim A'lı RTL'de, 12'si son RTL'de).
+- **SoC L0** iki arka uçta 14/14, DRAM farkı 0, assertion hatası yok.
+- **Mutantlar:** 47'lik paket koşulmadı. Çıpaları hepsinde yerinde; RTL yazımı değişen 5 mutantın tanımı güncellendi, yalnızca bu beşi koşuldu ve hepsi yakalandı.
+- **Bağımsız inceleme:** bir ajan kesim A'yı ve kısaltmaları, ikinci bir ajan sequencer değişikliğinin tamamını okudu; yeni hata bulmadılar. Adım 4'ten eski bir hata daha çıktı, düzeltilmedi: `vmv.s.x`, `vstart >= vl` iken de yazıyor (`docs/vlsu_handoff.md`, bölüm 5, madde 12).
+
 ## Karar 3: zincirleme ve zamanlama kesimleri
 
 | Seçenek | Getiri | Risk |
@@ -222,7 +291,7 @@ Döngü süreleri ve +0,930 ns, 4B ölçümüdür; diğerleri adım 2 sentezinin
 | **D** (store indeksi) | **Yarısı.** Senkron okuma 22,4 ns'lik indeks döngüsünü böler. Hazır bayraklar kalır, ama o yol ihlalde değil (+0,930 ns) |
 | **A** (load) | **Yalnızca indeks yarısı.** 25,2 ns'lik döngü bölünür. En kötü iç yol (`iq_q -> pend_zero`, -1,055 ns) `vlsu_core` içinde olduğu için **kalır** |
 
-Yani yeni VRF tek başına 50 MHz'e yetmez; A yine gerekir. Kazanç şu: A'nın yeri artık VRF döngüsüne bağlı değil, yeniden seçilebilir. Deadlock riski sürdüğü için ayrı bir adım olmalı.
+Yani yeni VRF tek başına 50 MHz'e yetmez; A yine gerekir (adım 5'te yapıldı). Kazanç şu: A'nın yeri artık VRF döngüsüne bağlı değil, yeniden seçilebilir. Deadlock riski sürdüğü için ayrı bir adım olmalı.
 
 ## Karar 4: hedef parça ve alan
 
@@ -249,9 +318,9 @@ Her adım ayrı yerel commit ve ayrı onay.
 | **2** | Yanıt tamponu, 2 yazma portu ve aynı word'ü birleştirme, eski VRF ile | **Bitti**, en kötü +%0,01, WNS -1,987 -> -1,673 ns; sonuç Karar 2'de |
 | **3** | 64 bitlik VALU ve çarpıcı, eski VRF ve register kilidiyle; bugünkü 10 işlem | **Bitti**; L0 tablosu datapath'in yeni hız tabanı, %2 kuralı oradan sürer. Sonuç Karar 3'ten önce |
 | **4** | Bankalı LUTRAM VRF, senkron okuma, indeks ve operand kuyrukları | **Bitti**, en kötü +%0,57, 200T'de WNS -2,975 ns (43,5 MHz); sonuç Karar 3'ten önce |
-| **5** | A kesimi | WNS ≥ 0 (SoC'de bağlı olmayan `vlsu_st_addr_o` hariç), deadlock testleri geçer |
+| **5** | A kesimi ve çevrim eklemeyen kısaltmalar | **Bitti**, en kötü iç yol +0,920 ns, deadlock testleri geçti; sonuç Karar 3'ten önce |
 | **6** | Zincirleme | `thrash_mix_modeB` kaybı kapanır |
 
-**Adım 5 için not:** kesilecek yol artık belli ve VRF'te değil. 200T'de iki zincir `pend_zero`'da bitiyor: yazma aşamasının kalan word seçimi (-2,975 ns) ve `iq_q`'dan başlayan load istek zinciri (-1,137 ns). İkisi de kesilmeli. İlki yalnızca ikiden çok word'lü yanıtlarda çalışıyor, o yüzden bir çevrim geciktirmenin bedeli `rgb2gray` ve `transpose`'da ölçülmeli; diğer yanıtlar etkilenmez [T]. Load'un indeks yarısı bu adımda, senkron okumayla bölündü.
+**Adım 6 için not:** en az pay kalan word seçiminde (+0,920 ns). Zincirleme, register kilidini word'lere böler ve `vpu_sequencer` ile `vlsu_core` arasına yeni sinyaller ekler; bu yüzden sentez tekrar alınmalı, her uç için başlangıç gruplarına göre de listelenmeli (`yolg.tcl`). `vpu_vrf`'in `{cmd_id, vreg, word}` bildirimi hazır.
 
-**Kaynaklar:** adım 1 sayacı, tablo betiği, adım 2, 3 ve 4 benchmark logları `~/vlsu_impl/faz5` (repo dışında); adım 2 ve 4 sentezleri `D:\cva6_synth\faz5_adim2` ve `faz5_adim4d` (önceki denemeler `faz5_adim4`, `faz5_adim4b`), adım 3 RTL'inin 200T karşılaştırması `faz5_adim3_200t`; `docs/vlsu_timing_plan.md` bölüm 3-5 (commit'siz); sentez logu `D:\cva6_synth\faz5_vrf\stdout.txt`; Ara `hardware/src/ara_soc.sv`. Flip-flop VRF'in ölçeklenmediği için çok portlu RAM'e geçilmesi yayında da var: [Vicuna, ECRTS 2021](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ECRTS.2021.1).
+**Kaynaklar:** adım 1 sayacı, tablo betiği, adım 2-5 benchmark logları ve adım 5'in sequencer karşılaştırması (`kilit`) `~/vlsu_impl/faz5` (repo dışında); adım 2 ve 4 sentezleri `D:\cva6_synth\faz5_adim2` ve `faz5_adim4d` (önceki denemeler `faz5_adim4`, `faz5_adim4b`), adım 3 RTL'inin 200T karşılaştırması `faz5_adim3_200t`; adım 5 sentezi `faz5_adim5c` (yalnız kesim A `faz5_adim5`, ikinci deneme `faz5_adim5b`); `docs/vlsu_timing_plan.md` bölüm 3-5 (commit'siz); sentez logu `D:\cva6_synth\faz5_vrf\stdout.txt`; Ara `hardware/src/ara_soc.sv`. Flip-flop VRF'in ölçeklenmediği için çok portlu RAM'e geçilmesi yayında da var: [Vicuna, ECRTS 2021](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ECRTS.2021.1).

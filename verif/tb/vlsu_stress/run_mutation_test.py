@@ -78,38 +78,13 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M2_mask_war_sb_drop",
         target_file="vpu_sequencer.sv",
-        target_line_hint="vpu_sequencer.sv:828,830,856,858,889,891",
+        target_line_hint="vpu_sequencer.sv:ls_vrf_rd_mask",
         suite="stress",
-        description="Omit v0 (bit 0) from dec_vrf_rd_mask on masked VLSU loads/stores",
+        description="Omit v0 (bit 0) from ls_vrf_rd_mask on masked VLSU loads/stores",
         edits=(
             EditSpec(
-                old="                dec_vrf_rd_mask = vm_bit ? 32'd0 : 32'h0000_0001; // v0 mask RAW",
-                new="                dec_vrf_rd_mask = 32'd0; // MUTANT: dropped v0 mask RAW",
-                count=1,
-            ),
-            EditSpec(
-                old="                dec_vrf_rd_mask = dec_vlsu_uop.vreg_mask | (vm_bit ? 32'd0 : 32'h0000_0001);",
-                new="                dec_vrf_rd_mask = dec_vlsu_uop.vreg_mask;",
-                count=1,
-            ),
-            EditSpec(
-                old="              dec_vrf_rd_mask = vm_bit ? 32'd0 : 32'h0000_0001;",
-                new="              dec_vrf_rd_mask = 32'd0;",
-                count=1,
-            ),
-            EditSpec(
-                old="              dec_vrf_rd_mask = dec_vlsu_uop.vreg_mask | (vm_bit ? 32'd0 : 32'h0000_0001);",
-                new="              dec_vrf_rd_mask = dec_vlsu_uop.vreg_mask;",
-                count=1,
-            ),
-            EditSpec(
-                old="              dec_vrf_rd_mask = idx_vs2_mask | (vm_bit ? 32'd0 : 32'h0000_0001);",
-                new="              dec_vrf_rd_mask = idx_vs2_mask;",
-                count=1,
-            ),
-            EditSpec(
-                old="              dec_vrf_rd_mask = idx_data_mask | idx_vs2_mask | (vm_bit ? 32'd0 : 32'h0000_0001);",
-                new="              dec_vrf_rd_mask = idx_data_mask | idx_vs2_mask;",
+                old="                                    | (dec_vlsu_uop.vm       ? 32'd0 : 32'h0000_0001);",
+                new="                                    | 32'd0; // MUTANT: dropped v0 mask RAW",
                 count=1,
             ),
         ),
@@ -145,34 +120,27 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M5_vl0_mem_guard_drop",
         target_file="vpu_sequencer.sv",
-        target_line_hint="vpu_sequencer.sv:812,821",
+        target_line_hint="vpu_sequencer.sv:unit-stride decode",
         suite="stress",
         description="Break vl == 0 zero-transaction guard on unit-stride loads/stores so vl == 0 dispatches element 0",
         edits=(
+            EditSpec(
+                old="    dec_vlsu_uop.vl             = vl_q;",
+                new="    dec_vlsu_uop.vl             = (vl_q == 10'd0) ? 10'd1 : vl_q;",
+                count=1,
+            ),
             EditSpec(
                 old=(
                     "            if ((vl_q == 10'd0) || (vstart_q >= vl_q)) begin\n"
                     "              dec_is_local = 1'b1; // vl == 0 no-op\n"
                     "            end else begin\n"
-                    "              dec_is_vlsu                 = 1'b1;\n"
-                    "              dec_vlsu_uop.is_store       = is_rvv_store_op;\n"
-                    "              dec_vlsu_uop.mode           = VLSU_UNIT;\n"
-                    "              dec_vlsu_uop.eew            = ls_eew;\n"
-                    "              dec_vlsu_uop.nf             = nf_field;\n"
-                    "              dec_vlsu_uop.regs_per_field = nregs;\n"
-                    "              dec_vlsu_uop.vl             = vl_q;"
+                    "              dec_is_vlsu = 1'b1;"
                 ),
                 new=(
                     "            if (vstart_q > vl_q) begin\n"
                     "              dec_is_local = 1'b1; // vl == 0 no-op\n"
                     "            end else begin\n"
-                    "              dec_is_vlsu                 = 1'b1;\n"
-                    "              dec_vlsu_uop.is_store       = is_rvv_store_op;\n"
-                    "              dec_vlsu_uop.mode           = VLSU_UNIT;\n"
-                    "              dec_vlsu_uop.eew            = ls_eew;\n"
-                    "              dec_vlsu_uop.nf             = nf_field;\n"
-                    "              dec_vlsu_uop.regs_per_field = nregs;\n"
-                    "              dec_vlsu_uop.vl             = (vl_q == 10'd0) ? 10'd1 : vl_q;"
+                    "              dec_is_vlsu = 1'b1;"
                 ),
                 count=1,
             ),
@@ -286,13 +254,16 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M13_vstart_whole_reg_zero",
         target_file="vpu_sequencer.sv",
-        target_line_hint="vpu_sequencer.sv:774",
+        target_line_hint="vpu_sequencer.sv:ls_whole",
         suite="stress",
         description="Hardcode dec_vlsu_uop.vstart = 10'd0 on whole-register loads/stores (vl*r/vs*r)",
         edits=(
             EditSpec(
-                old="                dec_vlsu_uop.vstart = vstart_q;",
-                new="                dec_vlsu_uop.vstart = 10'd0;",
+                old="      if (vstart_q == 10'd0) dec_vlsu_uop.eew = EEW_64;",
+                new=(
+                    "      if (vstart_q == 10'd0) dec_vlsu_uop.eew = EEW_64;\n"
+                    "      dec_vlsu_uop.vstart = 10'd0;"
+                ),
                 count=1,
             ),
         ),
@@ -300,13 +271,13 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M14_spec_load_commit_gate_drop",
         target_file="vlsu_core.sv",
-        target_line_hint="vlsu_core.sv:452",
+        target_line_hint="vlsu_core.sv:iq_exp_active",
         suite="stress",
         description="Bypass committed gate on iq_q loads so speculative loads issue/write VRF before deferred commit",
         edits=(
             EditSpec(
-                old="      iq_exp_active[i] = iq_q[i].valid && iq_q[i].committed && !iq_q[i].killed &&",
-                new="      iq_exp_active[i] = iq_q[i].valid && !iq_q[i].killed &&",
+                old="      iq_exp_active[i] = iq_q[i].committed && iq_q[i].init_done &&",
+                new="      iq_exp_active[i] = iq_q[i].valid && !iq_q[i].killed && iq_q[i].init_done &&",
                 count=1,
             ),
         ),
@@ -483,13 +454,21 @@ MUTANT_CATALOG: List[MutantSpec] = [
     MutantSpec(
         mutant_id="M28_whole_store_vstart_sew",
         target_file="vpu_sequencer.sv",
-        target_line_hint="vpu_sequencer.sv:vs<n>r decode",
+        target_line_hint="vpu_sequencer.sv:ls_whole",
         suite="stress",
         description="Resumed whole-register stores scale vstart with vtype.vsew instead of EEW=8",
         edits=(
             EditSpec(
-                old='                dec_vlsu_uop.eew    = ls_eew;\n                dec_vlsu_uop.vl     = w_evl;',
-                new="                dec_vlsu_uop.eew    = is_rvv_store_op ? eew_e'(vtype_q.vsew[1:0]) : ls_eew;\n                dec_vlsu_uop.vl     = w_evl >> (is_rvv_store_op ? vtype_q.vsew[1:0] : 2'd0);",
+                old=(
+                    "      if (vstart_q == 10'd0) dec_vlsu_uop.eew = EEW_64;\n"
+                    "      dec_vlsu_uop.vl             = (vstart_q == 10'd0) ? {3'b000, w_nregs, 3'b000} : w_evl;"
+                ),
+                new=(
+                    "      if (vstart_q == 10'd0) dec_vlsu_uop.eew = EEW_64;\n"
+                    "      else if (is_rvv_store_op) dec_vlsu_uop.eew = eew_e'(vtype_q.vsew[1:0]);\n"
+                    "      dec_vlsu_uop.vl             = (vstart_q == 10'd0) ? {3'b000, w_nregs, 3'b000} : (w_evl >> (is_rvv_store_op ? vtype_q.vsew[1:0] : 2'd0));"
+                ),
+                count=1,
             ),
         ),
     ),

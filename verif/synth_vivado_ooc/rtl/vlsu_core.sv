@@ -13,7 +13,7 @@
 //                - D2: Sever cq_ff_flush combinational loop from exp_valid/cq_merge_hit and
 //                      drop last_even_line_q+1 comparator tier.
 //                - D3: Single shared AGU + single SQ_DEPTH RAW check + cq_q.iq_mask[3:0]
-//                      WAR bitmask + 4-bit popcount iq_rsp_dec.
+//                      WAR bitmask + registered waiter counts per IQ (iq_cnt).
 //                - D5: Hierarchical EEW-aligned extractors + v0_mask_i muxes.
 //                - T1: Registered has_more / init_done / pend_zero flags per IQ entry.
 //                - T2: Direct 1-hot cq_merge_oh / cq_alloc_oh + local cq_q[c].waiter_cnt.
@@ -177,6 +177,7 @@ module vlsu_core
     logic [WORD_W-1:0]            word_addr;
     logic [3:0]                   wait_cnt;
     logic [3:0]                   waiter_cnt;
+    logic [IQ_DEPTH-1:0][3:0]     iq_cnt;        // waiter_cnt per IQ entry
     vrf_word_t                    word0;         // W1: VRF words of the first write cycle, in different banks
     vrf_word_t                    word1;
     logic                         word1_valid;
@@ -537,7 +538,8 @@ module vlsu_core
   logic                     li_disp;              // first index word of the load that is being dispatched
   logic                     li_push, li_pop;
   logic                     disp_first;           // dispatch of an access that starts with word 0 of its registers
-  (* ram_style = "distributed" *) logic [63:0] li_data_q [2*IQ_DEPTH];
+  logic [IQ_DEPTH-1:0][8:0]  iq_idx_boff;       // byte offset of the next index
+  logic [IQ_DEPTH-1:0][63:0] li_data;           // word with the next index, read before the expander selects a load
 
   always_comb begin
     for (int i = 0; i < IQ_DEPTH; i++) begin
@@ -624,9 +626,19 @@ module vlsu_core
   assign si_push = (vrf_rd_valid_o[2] && vrf_rd_ready_i[2]) || si_disp;
 
   always_ff @(posedge clk_i) begin
-    if (li_push || li_disp) li_data_q[(|li_req) ? {li_sel, li_word_q[li_sel][0]} : {iq_free_idx, 1'b0}] <= vrf_rd_data_i[1];
     if (sd_push) sd_data_q[sd_wptr_q] <= vrf_rd_data_i[0];
     if (si_push) si_data_q[si_wptr_q] <= vrf_rd_data_i[vrf_rd_valid_o[2] ? 2 : 1];
+  end
+
+  for (genvar i = 0; i < IQ_DEPTH; i++) begin : gen_li
+    (* ram_style = "distributed" *) logic [63:0] li_data_q [2];
+    always_ff @(posedge clk_i) begin
+      if ((li_push && (li_sel == 2'(i))) || (li_disp && (iq_free_idx == 2'(i)))) begin
+        li_data_q[li_push ? li_word_q[i][0] : 1'b0] <= vrf_rd_data_i[1];
+      end
+    end
+    assign iq_idx_boff[i] = elem_to_total_boff(iq_q[i].expand_cnt, iq_q[i].idx_eew);
+    assign li_data[i]     = li_data_q[iq_idx_boff[i][3]];
   end
 
   // ---------------------------------------------------------------------------
@@ -636,9 +648,9 @@ module vlsu_core
 
   always_comb begin
     for (int i = 0; i < IQ_DEPTH; i++) begin
-      // T1: Purely registered 1-bit flags (single LUT6, zero 10-bit comparators)
-      iq_exp_active[i] = iq_q[i].valid && iq_q[i].committed && !iq_q[i].killed &&
-                         iq_q[i].init_done && iq_q[i].has_more && li_ok_q[i] &&
+      // T1: Purely registered 1-bit flags (single LUT6, zero 10-bit comparators). A killed entry is never
+      // committed and a completed one has no more elements, so valid and killed are not needed (a_exp_active).
+      iq_exp_active[i] = iq_q[i].committed && iq_q[i].init_done && iq_q[i].has_more && li_ok_q[i] &&
                          (!iq_q[i].is_ordered || iq_q[i].pend_zero);
     end
   end
@@ -659,7 +671,7 @@ module vlsu_core
     endcase
 
     cand_elem_idx = iq_q[cand_iq_idx].expand_cnt;
-    cand_idx_boff = elem_to_total_boff(cand_elem_idx, iq_q[cand_iq_idx].idx_eew);
+    cand_idx_boff = iq_idx_boff[cand_iq_idx];
   end
 
   // Stage 4B: T3 flattened single-stage 56b AGU + single 4-entry RAW + single v0_mask_i mux
@@ -690,8 +702,8 @@ module vlsu_core
 
   always_comb begin
     automatic iq_entry_t         ce          = iq_q[cand_iq_idx];
-    automatic logic [63:0]       idx_off     = extract_aligned_elem(li_data_q[{cand_iq_idx, cand_idx_boff[3]}],
-                                                                    cand_idx_boff[2:0], ce.idx_eew);
+    automatic logic [63:0]       idx_off     = extract_aligned_elem(li_data[cand_iq_idx], cand_idx_boff[2:0],
+                                                                    ce.idx_eew);
     automatic logic [6:0]        cfboff      = calc_field_byte_off(ce.field_cnt, ce.eew);
     automatic logic [6:0]        small_off   = 7'd0;
     automatic logic [ADDR_W-1:0] base_plus_f = ce.base_addr + {{(ADDR_W-7){1'b0}}, cfboff};
@@ -705,7 +717,7 @@ module vlsu_core
     automatic logic [8:0]        tot_boff    = elem_to_total_boff(cand_elem_idx, ce.eew);
     automatic logic [5:0]        vboff0      = tot_boff[5:0];
     automatic logic [WORD_W-1:0] swa         = '0;
-    automatic logic              rblk        = 1'b0;
+    automatic logic [SQ_DEPTH-1:0] raw_hit   = '0;
     automatic logic [3:0]        b_mem       = 4'd8 - {1'b0, ce.cur_addr[2:0]};
     automatic logic [3:0]        b_reg       = (&ce.expand_cnt[5:3]) ? (4'd8 - {1'b0, ce.expand_cnt[2:0]}) : 4'd8;
     automatic logic [3:0]        b_len       = beat_bytes_left(ce.vl, ce.expand_cnt);
@@ -776,15 +788,11 @@ module vlsu_core
     exp_vrf_cross     = ce.beat && (({1'b0, ce.expand_cnt[2:0]} + exp_beat_bytes) > 4'd8);
 
     // Single SQ_DEPTH (4-entry) RAW comparator
-    rblk = 1'b0;
     for (int s = 0; s < SQ_DEPTH; s++) begin
-      if (ce.older_sq_mask[s] && sq_q[s].valid && !sq_q[s].killed) begin
-        if ((swa >= sq_q[s].min_word) && (swa <= sq_q[s].max_word)) begin
-          rblk = 1'b1;
-        end
-      end
+      raw_hit[s] = (ce.older_sq_mask[s] && sq_q[s].valid && !sq_q[s].killed)
+                 & (swa >= sq_q[s].min_word) & (swa <= sq_q[s].max_word);
     end
-    exp_raw_blocked  = rblk;
+    exp_raw_blocked  = |raw_hit;
     exp_ff_elem_last = exp_is_ff_seg && exp_last_piece && (ce.field_cnt == ce.nf);
     exp_valid        = cand_valid && !cand_mask_skip && !exp_raw_blocked;
   end
@@ -792,7 +800,7 @@ module vlsu_core
   // The index word is used up with its last element. The queue starts empty for a new load, so the word that stays
   // behind after the last element of a load does no harm.
   assign li_pop = cand_is_idx && elem_ends_word(cand_elem_idx[2:0], iq_q[cand_iq_idx].idx_eew) &&
-                  (cand_mask_skip_fire || ((exp_do_merge || exp_do_alloc) && exp_last_piece &&
+                  (cand_mask_skip_fire || (exp_fire && exp_last_piece &&
                                            (iq_q[cand_iq_idx].field_cnt == iq_q[cand_iq_idx].nf)));
 
   logic [VL_W-1:0]   st_cnt_step;
@@ -831,6 +839,8 @@ module vlsu_core
   logic                wr_stall;       // the write stage waits for its VRF banks (section 8)
   logic                exp_do_merge;
   logic                exp_do_alloc;
+  logic                exp_alloc_ok;
+  logic                exp_fire;       // the piece goes to the CQ: exp_do_merge or exp_do_alloc
   cq_waiter_t          exp_waiter_pkt;
 
   always_comb begin
@@ -840,7 +850,7 @@ module vlsu_core
 
       // Parallel per-entry merge eligibility (D1: bypasses merge on vlseg*ff)
       cq_merge_cand[i] = 1'b0;
-      if (ENABLE_VLSU_COALESCE && exp_valid && !exp_is_ordered && !exp_is_ff_seg &&
+      if (ENABLE_VLSU_COALESCE && !exp_is_ordered && !exp_is_ff_seg &&
           (cq_q[i].word_addr == exp_word_addr) &&
           (cq_q[i].waiter_cnt < 4'(MAX_WAITERS))) begin
         if (exp_is_ff) begin
@@ -887,8 +897,10 @@ module vlsu_core
   assign exp_do_merge = exp_valid && cq_merge_any;
   // FF loads issue strictly one 8 B word at a time (and wait for segmented element commit). The entry in the write
   // stage is free already, but must keep its waiters until they are written.
-  assign exp_do_alloc = exp_valid && !cq_merge_any && cq_has_free && !(wr_stall && cq_alloc_oh[wr_idx_q])
+  assign exp_alloc_ok = cq_has_free && !(wr_stall && cq_alloc_oh[wr_idx_q])
                      && (!exp_is_ff || (iq_q[exp_iq_idx].pend_zero && !ff_seg_commit_q));
+  assign exp_do_alloc = exp_valid && !cq_merge_any && exp_alloc_ok;
+  assign exp_fire     = exp_valid && (cq_merge_any || exp_alloc_ok);
 
   // ---------------------------------------------------------------------------
   // 6. WarpPool Store Bypass Path (Unaligned Splitter, WAR/WAW)
@@ -1182,11 +1194,13 @@ module vlsu_core
   // TID, so it cannot overflow. The VRF is then written in two steps.
   //   Select (cycle t, can be the response cycle): picks up to two VRF words of one response, in different banks.
   //     The first two are precomputed in the CQ entry, so the late response TID only drives a mux. When the last
-  //     words are selected, the entry is freed and pending_cnt drops.
+  //     words are selected, the entry is freed and pending_cnt drops (sel_fin). A response that needs more select
+  //     cycles finds its next words during the write of the previous ones, and knows late in the cycle whether they
+  //     are the last. It therefore finishes one cycle after the last select (wr_fin_q), its writes are not delayed.
   //   Write (t+1): merges all waiters of the response that hit these words and drives the ports. Everything here
   //     starts from registers.
   // The scoreboard sees vlsu_ld_done_valid_o in t+1 and releases the registers in t+2, when the VRF holds the data,
-  // so a response with up to two words takes no extra cycle.
+  // so a response with up to two words takes no extra cycle. With wr_fin_q both come one cycle later.
   // If the VRF does not take the words (wr_stall), the write stage keeps them, nothing is selected, and no load
   // reports completion. Responses that arrive meanwhile wait in rsp_buf_q.
   logic                 load_rsp_new;
@@ -1198,12 +1212,14 @@ module vlsu_core
 
   logic                 sel_valid;           // VRF words of a response
   logic                 sel_last;            // no more words of this response after these
+  logic                 sel_fin;             // the response is finished in its first select cycle
   logic                 sel_err;
   logic [TID_W-1:0]     sel_idx;
   logic                 sel_ff_seg;          // staged fields of a segmented fault-only-first element instead
   logic                 sel_ff_seg_last;
   vrf_word_t [1:0]      sel_word;
   logic [1:0]           sel_word_valid;
+  logic [IQ_DEPTH-1:0][3:0] sel_cnt;         // waiters of the selected response per IQ entry
   logic [IQ_DEPTH-1:0][3:0] iq_rsp_dec;
 
   logic                 wr_valid_q;
@@ -1214,6 +1230,10 @@ module vlsu_core
   vrf_word_t [1:0]      wr_word_q;           // for staged fields, word[0].word[1:0] holds the slot pair
   logic [1:0]           wr_word_valid_q;
   logic [MAX_WAITERS-1:0][1:0] wr_done_q;    // pieces written in earlier cycles
+  logic                 wr_fin_q;            // the response at wr_idx_q had its last select in the cycle before
+  logic                 sel_fin_q;           // sel_fin of the cycle before; never together with wr_fin_q
+  logic [IQ_DEPTH-1:0][3:0] sel_cnt_q;       // waiters per IQ entry of the response selected in the cycle before
+  logic [IQ_DEPTH-1:0]  exp_inc_q;           // expansion of the cycle before, not in pending_cnt yet
 
   // A waiter has one piece, or two if it is a beat that crosses a word boundary ([w][1] is the next word)
   logic      [1:0][MAX_WAITERS-1:0][1:0] wr_hit;      // per port
@@ -1240,13 +1260,13 @@ module vlsu_core
   always_comb begin
     automatic cq_entry_t  se    = '0;
     automatic logic       m4    = (iq_q[ff_seg_iq_q].regs_per_field == 4'd4);
-    automatic logic [3:0] cnt_i = 4'd0;
 
     sel_idx   = wr_more_q ? wr_idx_q : !rspq_empty ? rspq_q[rspq_rptr_q] : load_rsp_idx;
     sel_err   = wr_more_q ? wr_err_q : !rspq_empty ? rsp_err_q[rspq_q[rspq_rptr_q]] : mem_rsp_i.error;
     sel_valid = !wr_stall && (wr_more_q || (!ff_seg_commit_q && (!rspq_empty || load_rsp_new)));
     se        = cq_q[sel_idx];
     sel_last  = wr_more_q ? pick_last : !se.more_words;
+    sel_fin   = sel_valid && !wr_more_q && !se.more_words;
 
     // Staged fields: two per cycle, or one with EMUL = 4, whose two fields are in the same bank
     sel_ff_seg      = !wr_stall && ff_seg_commit_q && !wr_more_q;
@@ -1265,17 +1285,8 @@ module vlsu_core
       sel_word_valid = {se.word1_valid, 1'b1};
     end
 
-    // D3: 4-bit popcount per IQ (replaces 8-stage 10-bit adder cascade)
-    iq_rsp_dec = '0;
-    for (int i = 0; i < IQ_DEPTH; i++) begin
-      cnt_i = 4'd0;
-      for (int w = 0; w < MAX_WAITERS; w++) begin
-        if (se.waiters[w].valid && (se.waiters[w].iq_idx == 2'(i))) begin
-          cnt_i = cnt_i + 4'd1;
-        end
-      end
-      if (sel_valid && sel_last) iq_rsp_dec[i] = cnt_i;
-    end
+    sel_cnt    = se.iq_cnt;
+    iq_rsp_dec = sel_fin ? sel_cnt : '0;
   end
 
   // Write stage: waiter pieces of the response, their match with the selected words, and the merged data
@@ -1457,6 +1468,10 @@ module vlsu_core
       wr_word_q          <= '0;
       wr_word_valid_q    <= 2'b00;
       wr_done_q          <= '0;
+      wr_fin_q           <= 1'b0;
+      sel_fin_q          <= 1'b0;
+      sel_cnt_q          <= '0;
+      exp_inc_q          <= '0;
       li_more_q          <= '0;
       li_ok_q            <= '0;
       li_cnt_q           <= '0;
@@ -1504,6 +1519,9 @@ module vlsu_core
         wr_word_valid_q <= sel_word_valid;
         wr_done_q       <= wr_more_q ? (wr_done_q | (wr_hit[0] | wr_hit[1])) : '0;
       end
+      wr_fin_q     <= sel_valid && wr_more_q && pick_last; // a pulse, also if the write stage then has to wait
+      sel_fin_q    <= sel_fin;
+      sel_cnt_q    <= sel_cnt;
 
       if (sel_ff_seg) begin
         ff_seg_cnt_q <= ff_seg_cnt_q + 2'd1;
@@ -1552,8 +1570,10 @@ module vlsu_core
       // 3) Free completed or killed IQ entries, step DSP-free strided vstart, and update pending_cnt/pend_zero
       for (int i = 0; i < IQ_DEPTH; i++) begin
         if (iq_q[i].valid) begin
-          automatic logic            exp_inc_i = (exp_do_merge || exp_do_alloc) && (exp_iq_idx == 2'(i));
-          automatic logic [VL_W-1:0] nxt_pend  = iq_q[i].pending_cnt + {9'd0, exp_inc_i} - {6'd0, iq_rsp_dec[i]};
+          automatic logic            exp_inc_i = exp_fire && (exp_iq_idx == 2'(i));
+          // What the registers say about the pieces that are still out, before the responses of this cycle
+          automatic logic [VL_W-1:0] cur_pend  = iq_q[i].pending_cnt + {9'd0, exp_inc_q[i]}
+                                               - {6'd0, ((sel_fin_q || wr_fin_q) ? sel_cnt_q[i] : 4'd0)};
 
           // D6+T1: DSP-free strided vstart address pre-step (0 cycles when vstart == 0)
           if (!iq_q[i].killed && !iq_q[i].init_done) begin
@@ -1564,11 +1584,12 @@ module vlsu_core
             end
           end
 
-          // T1: Unified pending_cnt + pend_zero update (covers response dec & expansion inc simultaneously)
-          if (exp_inc_i || (iq_rsp_dec[i] != 4'd0)) begin
-            iq_q[i].pending_cnt <= nxt_pend;
-            iq_q[i].pend_zero   <= (nxt_pend == 10'd0);
-          end
+          // New pieces and finished responses are known late in the cycle, so pending_cnt takes both from registers
+          // one cycle later. pend_zero is exact all the same: with a new piece it is always 0, and without one it
+          // is set if the response of this cycle brings the last pieces.
+          exp_inc_q[i]        <= exp_inc_i;
+          iq_q[i].pending_cnt <= cur_pend;
+          iq_q[i].pend_zero   <= !exp_inc_i && (cur_pend == {6'd0, iq_rsp_dec[i]});
 
           // Release completed IQ (after pulsing vlsu_ld_done) or drained killed IQ
           if ((ld_done_sel && (ld_done_iq_idx == 2'(i))) ||
@@ -1593,19 +1614,24 @@ module vlsu_core
         end
       end
 
-      // 4) The CQ entry of a response is free as soon as its last VRF words are selected. The write stage still
-      //    reads the waiters in the next cycle, which is before a new allocation can change them.
+      // 4) The CQ entry of a response is free as soon as its last VRF words are selected, or one cycle later
+      //    (wr_fin_q). The write stage can still read the waiters of a free entry: an allocation changes them at
+      //    the end of the next cycle at the earliest, and not while the write stage waits (exp_do_alloc).
       if (load_rsp_new) begin
         cq_q[load_rsp_idx].state <= CQ_WRITE;
       end
-      if (sel_valid && sel_last) begin
-        cq_q[sel_idx].state      <= CQ_FREE;
-        cq_q[sel_idx].is_ordered <= 1'b0;
-        cq_q[sel_idx].iq_mask    <= '0;
-        cq_q[sel_idx].waiter_cnt <= 4'd0;
-        cq_q[sel_idx].wait_cnt   <= 4'd0;
-
-        // Fault-Only-First (vle*ff / vlseg*ff)
+      for (int c = 0; c < CQ_DEPTH; c++) begin
+        if ((sel_fin && (sel_idx == TID_W'(c))) || (wr_fin_q && (wr_idx_q == TID_W'(c)))) begin
+          cq_q[c].state      <= CQ_FREE;
+          cq_q[c].is_ordered <= 1'b0;
+          cq_q[c].iq_mask    <= '0;
+          cq_q[c].waiter_cnt <= 4'd0;
+          cq_q[c].iq_cnt     <= '0;
+          cq_q[c].wait_cnt   <= 4'd0;
+        end
+      end
+      if (sel_fin) begin
+        // Fault-Only-First (vle*ff / vlseg*ff): always finished in the first select cycle (a_ff_one_select)
         if (cq_q[sel_idx].is_ff) begin
           automatic logic [1:0] fiq = cq_q[sel_idx].ff_iq_idx;
           if (sel_err) begin
@@ -1647,6 +1673,7 @@ module vlsu_core
           cq_q[c].waiters[cq_q[c].waiter_cnt[2:0]] <= exp_waiter_pkt;
           cq_q[c].iq_mask[exp_iq_idx]              <= 1'b1;
           cq_q[c].waiter_cnt                       <= cq_q[c].waiter_cnt + 4'd1;
+          cq_q[c].iq_cnt[exp_iq_idx]               <= cq_q[c].iq_cnt[exp_iq_idx] + 4'd1;
           // W1: a beat that crosses a word boundary merges only with waiters of another load
           if (exp_vrf_cross) begin
             cq_q[c].more_words <= 1'b1;
@@ -1670,6 +1697,7 @@ module vlsu_core
           cq_q[c].word_addr     <= exp_word_addr;
           cq_q[c].wait_cnt      <= 4'd0;
           cq_q[c].waiter_cnt    <= 4'd1;
+          for (int i = 0; i < IQ_DEPTH; i++) cq_q[c].iq_cnt[i] <= {3'd0, exp_iq_idx == 2'(i)};
           cq_q[c].word0         <= exp_vrf_word;
           cq_q[c].word1.vreg    <= exp_vrf_word.vreg;
           cq_q[c].word1.word    <= exp_vrf_word.word + 3'd1;
@@ -1688,7 +1716,7 @@ module vlsu_core
         iq_q[cand_iq_idx].has_more   <= (nxt_exp < iq_q[cand_iq_idx].vl);
         iq_q[cand_iq_idx].cur_addr   <= iq_q[cand_iq_idx].cur_addr + exp_addr_step;
         rr_iq_ptr_q <= cand_iq_idx + 2'd1;
-      end else if (exp_do_merge || exp_do_alloc) begin
+      end else if (exp_fire) begin
         if (exp_last_piece) begin
           iq_q[exp_iq_idx].sub_phase <= 1'b0;
           if (iq_q[exp_iq_idx].field_cnt == iq_q[exp_iq_idx].nf) begin
@@ -1969,6 +1997,67 @@ module vlsu_core
   a_wr_complete : assert property (@(posedge clk_i) disable iff (!rst_ni)
       (wr_valid_q && !wr_more_q) |-> !wr_piece_lost)
   else $error("[vlsu_core] CQ entry freed with VRF words left to write");
+
+  // The elements of a fault-only-first response are neighbours, so they never need a second select cycle
+  a_ff_one_select : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      (sel_valid && cq_q[sel_idx].is_ff) |-> sel_fin)
+  else $error("[vlsu_core] a fault-only-first response with more than one select cycle");
+  a_fin_once : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      wr_fin_q |-> ((cq_q[wr_idx_q].state == CQ_WRITE) && !(sel_fin && (sel_idx == wr_idx_q)) && !sel_fin_q))
+  else $error("[vlsu_core] a response has finished twice");
+  // The write stage reads the waiters and the data of its entry until the VRF has taken the words, and the entry can
+  // be free by then. Only requests that are out get a response, else it would spoil that data.
+  logic                         wr_waited_q;
+  logic [DATA_W-1:0]            wr_mem_q;
+  cq_waiter_t [MAX_WAITERS-1:0] wr_waiters_q;
+  always_ff @(posedge clk_i) begin
+    wr_waited_q  <= rst_ni && wr_valid_q && wr_stall;
+    wr_mem_q     <= rsp_buf_q[wr_idx_q];
+    wr_waiters_q <= cq_q[wr_idx_q].waiters;
+  end
+  a_wr_source_hold : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      wr_waited_q |-> ((cq_q[wr_idx_q].waiters == wr_waiters_q) && (rsp_buf_q[wr_idx_q] == wr_mem_q)))
+  else $error("[vlsu_core] waiters or data have changed while the write stage waited");
+  a_rsp_inflight : assert property (@(posedge clk_i) disable iff (!rst_ni)
+      load_rsp_fire |-> (cq_q[load_rsp_idx].state == CQ_INFLIGHT))
+  else $error("[vlsu_core] response without a request");
+  // pend_zero is exact: no piece of the load is out, counting what is not in pending_cnt yet. The pieces that are out
+  // are the waiters of the CQ entries in use.
+  logic [IQ_DEPTH-1:0][VL_W-1:0] cq_pieces, iq_pieces;
+  logic [CQ_DEPTH-1:0][IQ_DEPTH-1:0][3:0] cq_cnt;
+  always_comb begin
+    cq_pieces = '0;
+    cq_cnt    = '0;
+    for (int i = 0; i < IQ_DEPTH; i++) begin
+      for (int c = 0; c < CQ_DEPTH; c++) begin
+        for (int w = 0; w < MAX_WAITERS; w++) begin
+          if ((cq_q[c].state != CQ_FREE) && cq_q[c].waiters[w].valid && (cq_q[c].waiters[w].iq_idx == 2'(i)))
+            cq_cnt[c][i] = cq_cnt[c][i] + 4'd1;
+        end
+        cq_pieces[i] = cq_pieces[i] + VL_W'(cq_cnt[c][i]);
+      end
+      iq_pieces[i] = iq_q[i].pending_cnt + VL_W'(exp_inc_q[i]) - VL_W'(sel_fin_q ? sel_cnt_q[i] : 4'd0);
+    end
+  end
+  for (genvar c = 0; c < CQ_DEPTH; c++) begin : gen_iq_cnt
+    a_iq_cnt : assert property (@(posedge clk_i) disable iff (!rst_ni)
+        (cq_q[c].state != CQ_FREE) |-> (cq_q[c].iq_cnt == cq_cnt[c]))
+    else $error("[vlsu_core] iq_cnt does not match the waiters");
+  end
+  for (genvar i = 0; i < IQ_DEPTH; i++) begin : gen_pend
+    a_pend_pieces : assert property (@(posedge clk_i) disable iff (!rst_ni)
+        iq_q[i].valid |-> (iq_pieces[i] == cq_pieces[i]))
+    else $error("[vlsu_core] pending_cnt does not match the waiters in the CQ");
+    a_pend_zero : assert property (@(posedge clk_i) disable iff (!rst_ni)
+        iq_q[i].valid |-> (iq_q[i].pend_zero == (iq_pieces[i] == '0)))
+    else $error("[vlsu_core] pend_zero does not match the pieces that are out");
+    a_pend_count : assert property (@(posedge clk_i) disable iff (!rst_ni)
+        iq_q[i].valid |-> (iq_pieces[i] >= (VL_W'(iq_rsp_dec[i]) + VL_W'(wr_fin_q ? sel_cnt_q[i] : 4'd0))))
+    else $error("[vlsu_core] more pieces finished than are out");
+    a_exp_active : assert property (@(posedge clk_i) disable iff (!rst_ni)
+        iq_exp_active[i] |-> (iq_q[i].valid && !iq_q[i].killed))
+    else $error("[vlsu_core] a free or killed load expands");
+  end
 
   // W1: a load reports completion only when no response of it is outstanding or still has words to select
   logic ld_done_early;
